@@ -4,6 +4,7 @@ rattle_library(
     name = "mesh_io",
     deps = [
         "//crates/img_dec",
+        "//crates/zstd_dec",
         "@rattle//library/std",
     ],
 )

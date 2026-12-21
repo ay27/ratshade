@@ -3,6 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.mesh_io.specs use all_valid_tris
 from Rattle.mesh_io.crate.given use
+    blend-finish_blend_mesh-given,
     glb-parse_glb_with_threads-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
     ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
     ply-parse_binary_le-given, ply-parse_header-given, stats-compute_stats-given,
@@ -211,5 +212,10 @@ glb-parse_glb_with_threads = record {
   loop-stack = λ _. ⊤;
   loop-pi = λ _. ⊤;
   loop-ci = λ _. ⊤;
+  loop-ti = λ now. all_valid_tris now.vlen now.checked_tris;
+}
+
+abbrev pub blend-finish_blend_mesh {𝓁} : blend-finish_blend_mesh-given {𝓁, _}
+blend-finish_blend_mesh = record {
   loop-ti = λ now. all_valid_tris now.vlen now.checked_tris;
 }

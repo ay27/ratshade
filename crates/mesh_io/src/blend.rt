@@ -1,0 +1,2214 @@
+//! Pure Rattle Blender `.blend` loader supporting Blender 2.8–3.6, 4.5, and 5.x.
+//!
+//! Handles uncompressed, Gzip, and single-/multi-frame/seekable Zstd containers,
+//! scene collection traversal, `obmat` (<=3.6) and recursive TRS/`parentinv` (4.5/5.x),
+//! Blender 5.x `AttributeStorage`, 3.4–4.5 `CustomData` generic attributes, and legacy
+//! `MVert`/`MPoly`/`MLoop`/`MLoopUV` meshes, Principled BSDF shader node graphs (including
+//! `SeparateColor`/`SeparateRGB`, `NormalMap`, `Mix`/`MixRGB` AO, and glTF Material Output
+//! Occlusion), packed PNG/JPEG textures (parallel decode via `std::thread::join`), and
+//! optional unpacked external texture references relative to `base_dir`.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use img_dec::{Image, decode_image};
+use std::fs;
+use std::thread;
+
+use crate::blend_sdna::{
+    BHeadBlock, BlendFile, CODE_IM, CODE_MA, CODE_ME, CODE_OB, CODE_SC, decompress_blend,
+    parse_blend_file, read_cstr_slice, slice_eq,
+};
+use crate::types::{
+    AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode,
+    compute_smooth_normals, default_material, f64_to_finite_f32, vec2_zero, vec3_default_up,
+    vec3_to_f64, vec3f64_cross, vec3f64_normalize_or, vec3f64_sub, vec4_zero,
+};
+
+const MAX_DEPTH: usize = 64;
+const OB_MESH: i64 = 1;
+const RESTRICT_RENDER: i64 = 4;
+const COLL_HIDE_RENDER: i64 = 8;
+const MA_BM_CLIP: u8 = 3;
+const MA_BM_HASHED: u8 = 4;
+const LINK_MUTED: i64 = 128;
+
+// CustomDataLayer types (Blender <=4.5)
+const CD_MVERT: i32 = 0;
+const CD_PROP_INT32: i32 = 11;
+const CD_MLOOPUV: i32 = 16;
+const CD_MPOLY: i32 = 25;
+const CD_MLOOP: i32 = 26;
+const CD_PROP_FLOAT3: i32 = 48;
+const CD_PROP_FLOAT2: i32 = 49;
+const CD_PROP_BOOL: i32 = 50;
+
+// Blender 5.x AttributeStorage enums
+const ATTR_DATA_BOOL: i64 = 0;
+const ATTR_DATA_INT32: i64 = 3;
+const ATTR_DATA_FLOAT2: i64 = 6;
+const ATTR_DATA_FLOAT3: i64 = 7;
+const ATTR_DOMAIN_POINT: i64 = 0;
+const ATTR_DOMAIN_FACE: i64 = 2;
+const ATTR_DOMAIN_CORNER: i64 = 3;
+const ATTR_STOR_ARRAY: i64 = 0;
+const ATTR_STOR_SINGLE: i64 = 1;
+
+#[derive(Clone, Copy, Drop)]
+struct Mat4 {
+    /// Column-major 4x4 matrix (`m[col * 4 + row]`).
+    m: [f64; 16],
+}
+
+fn mn64(x: f64) -> MaybeNan<f64> {
+    MaybeNan::<f64>::new(x)
+}
+
+fn f64_or_zero(m: MaybeNan<f64>) -> f64 {
+    if m.is_nan() {
+        0.0
+    } else {
+        let f = f64::from_bits(m.to_bits());
+        if f.is_finite() { f } else { 0.0 }
+    }
+}
+
+fn f64_add(a: f64, b: f64) -> f64 {
+    f64_or_zero(mn64(a) + mn64(b))
+}
+
+fn f64_sub(a: f64, b: f64) -> f64 {
+    f64_or_zero(mn64(a) - mn64(b))
+}
+
+fn f64_mul(a: f64, b: f64) -> f64 {
+    f64_or_zero(mn64(a) * mn64(b))
+}
+
+fn f64_div(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        0.0
+    } else {
+        f64_or_zero(mn64(a) / mn64(b))
+    }
+}
+
+fn f64_sin(x: f64) -> f64 {
+    if !x.is_finite() {
+        0.0
+    } else {
+        let out = x.sin();
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+fn f64_cos(x: f64) -> f64 {
+    if !x.is_finite() {
+        1.0
+    } else {
+        let out = x.cos();
+        if out.is_finite() { out } else { 1.0 }
+    }
+}
+
+fn f64_sqrt(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 { 0.0 } else { f64_or_zero(mn64(x).sqrt()) }
+}
+
+fn mat4_identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_is_zero(m: &[f64; 16]) -> bool {
+    let mut i: usize = 0;
+    while i < 16 {
+        if m[i] != 0.0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0_f64; 16];
+    let mut col: usize = 0;
+    while col < 4 {
+        let mut row: usize = 0;
+        while row < 4 {
+            let mut sum: f64 = 0.0;
+            let mut k: usize = 0;
+            while k < 4 {
+                sum = f64_add(sum, f64_mul(a.m[k * 4 + row], b.m[col * 4 + k]));
+                k += 1;
+            }
+            out[col * 4 + row] = sum;
+            row += 1;
+        }
+        col += 1;
+    }
+    Mat4 { m: out }
+}
+
+fn mat4_det3(m: &Mat4) -> f64 {
+    let a00 = m.m[0]; let a10 = m.m[1]; let a20 = m.m[2];
+    let a01 = m.m[4]; let a11 = m.m[5]; let a21 = m.m[6];
+    let a02 = m.m[8]; let a12 = m.m[9]; let a22 = m.m[10];
+    let c00 = f64_sub(f64_mul(a11, a22), f64_mul(a12, a21));
+    let c01 = f64_sub(f64_mul(a12, a20), f64_mul(a10, a22));
+    let c02 = f64_sub(f64_mul(a10, a21), f64_mul(a11, a20));
+    f64_add(f64_add(f64_mul(a00, c00), f64_mul(a01, c01)), f64_mul(a02, c02))
+}
+
+fn mat4_rot_x(a: f64) -> Mat4 {
+    let c = f64_cos(a);
+    let s = f64_sin(a);
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0,   c,   s, 0.0,
+            0.0,  -s,   c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_rot_y(a: f64) -> Mat4 {
+    let c = f64_cos(a);
+    let s = f64_sin(a);
+    Mat4 {
+        m: [
+              c, 0.0,  -s, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+              s, 0.0,   c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_rot_z(a: f64) -> Mat4 {
+    let c = f64_cos(a);
+    let s = f64_sin(a);
+    Mat4 {
+        m: [
+              c,   s, 0.0, 0.0,
+             -s,   c, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_from_quat_wxyz(w: f64, x: f64, y: f64, z: f64) -> Mat4 {
+    let n2 = f64_add(
+        f64_add(f64_mul(w, w), f64_mul(x, x)),
+        f64_add(f64_mul(y, y), f64_mul(z, z)),
+    );
+    let n = f64_sqrt(n2);
+    if !(n > 1.0e-12) {
+        return mat4_identity();
+    }
+    let inv = f64_div(1.0, n);
+    let qw = f64_mul(w, inv);
+    let qx = f64_mul(x, inv);
+    let qy = f64_mul(y, inv);
+    let qz = f64_mul(z, inv);
+    let xx = f64_mul(qx, qx);
+    let yy = f64_mul(qy, qy);
+    let zz = f64_mul(qz, qz);
+    let xy = f64_mul(qx, qy);
+    let xz = f64_mul(qx, qz);
+    let yz = f64_mul(qy, qz);
+    let wx = f64_mul(qw, qx);
+    let wy = f64_mul(qw, qy);
+    let wz = f64_mul(qw, qz);
+    Mat4 {
+        m: [
+            f64_sub(1.0, f64_mul(2.0, f64_add(yy, zz))), f64_mul(2.0, f64_add(xy, wz)), f64_mul(2.0, f64_sub(xz, wy)), 0.0,
+            f64_mul(2.0, f64_sub(xy, wz)), f64_sub(1.0, f64_mul(2.0, f64_add(xx, zz))), f64_mul(2.0, f64_add(yz, wx)), 0.0,
+            f64_mul(2.0, f64_add(xz, wy)), f64_mul(2.0, f64_sub(yz, wx)), f64_sub(1.0, f64_mul(2.0, f64_add(xx, yy))), 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn quat_mul_wxyz(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    [
+        f64_sub(f64_sub(f64_mul(a[0], b[0]), f64_mul(a[1], b[1])), f64_add(f64_mul(a[2], b[2]), f64_mul(a[3], b[3]))),
+        f64_add(f64_add(f64_mul(a[0], b[1]), f64_mul(a[1], b[0])), f64_sub(f64_mul(a[2], b[3]), f64_mul(a[3], b[2]))),
+        f64_add(f64_sub(f64_mul(a[0], b[2]), f64_mul(a[1], b[3])), f64_add(f64_mul(a[2], b[0]), f64_mul(a[3], b[1]))),
+        f64_add(f64_add(f64_mul(a[0], b[3]), f64_mul(a[1], b[2])), f64_sub(f64_mul(a[3], b[0]), f64_mul(a[2], b[1]))),
+    ]
+}
+
+fn transform_point(m: &Mat4, p: Vec3) -> Option<Vec3> {
+    let x: f64 = FloatCast::cast(p.x);
+    let y: f64 = FloatCast::cast(p.y);
+    let z: f64 = FloatCast::cast(p.z);
+    let ox = f64_add(f64_add(f64_mul(m.m[0], x), f64_mul(m.m[4], y)), f64_add(f64_mul(m.m[8], z), m.m[12]));
+    let oy = f64_add(f64_add(f64_mul(m.m[1], x), f64_mul(m.m[5], y)), f64_add(f64_mul(m.m[9], z), m.m[13]));
+    let oz = f64_add(f64_add(f64_mul(m.m[2], x), f64_mul(m.m[6], y)), f64_add(f64_mul(m.m[10], z), m.m[14]));
+    Some(Vec3 {
+        x: f64_to_finite_f32(ox)?,
+        y: f64_to_finite_f32(oy)?,
+        z: f64_to_finite_f32(oz)?,
+    })
+}
+
+fn push_blend_tri_checked(
+    triangles: &mut Vec<Triangle>,
+    vlen: usize,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    material_id: usize,
+) -> Result<(), ParseError>
+    requires valid_in { specs.all_valid_tris vlen triangles.old }
+    ensures valid_out { specs.all_valid_tris vlen triangles.new }
+{
+    if i0 < vlen && i1 < vlen && i2 < vlen {
+        triangles.push(Triangle {
+            i0,
+            i1,
+            i2,
+            uv0,
+            uv1,
+            uv2,
+            material_id,
+        });
+        Ok(())
+    } else {
+        Err(ParseError::MalformedData)
+    }
+}
+
+fn contains_u64(list: &[u64], v: u64) -> bool {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i] == v {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn contains_usize(list: &[usize], v: usize) -> bool {
+    let mut i: usize = 0;
+    while i < list.len() {
+        if list[i] == v {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn collect_collection_objects(
+    bf: &BlendFile<'_>,
+    coll_ptr: u64,
+    depth: usize,
+    visited_colls: &mut Vec<u64>,
+    visited_obs: &mut Vec<u64>,
+    out_obs: &mut Vec<usize>,
+) {
+    if coll_ptr == 0 || depth > MAX_DEPTH || contains_u64(visited_colls.as_slice(), coll_ptr) {
+        return;
+    }
+    let coll_idx = match bf.find_block_idx(coll_ptr) {
+        Some(i) => i,
+        None => return,
+    };
+    visited_colls.push(coll_ptr);
+    let coll_blk = match bf.block_at(coll_idx) {
+        Some(b) => b,
+        None => return,
+    };
+    let cb = bf.block_bytes(coll_blk);
+    let cs = coll_blk.sdna_nr;
+
+    let flag = bf.field_i64(cb, 0, cs, b"flag").unwrap_or(0);
+    if (flag & COLL_HIDE_RENDER) != 0 {
+        return;
+    }
+
+    let co_struct = bf.find_struct(b"CollectionObject");
+    if let Some(co_s) = co_struct {
+        let mut go_ptr = bf.field_listbase_first(cb, 0, cs, b"gobject").unwrap_or(0);
+        let mut guard: usize = 0;
+        while go_ptr != 0 && guard < 100_000 {
+            guard += 1;
+            let go_blk = match bf.find_data_block_scoped(coll_idx, go_ptr) {
+                Some(b) => b,
+                None => break,
+            };
+            let gob = bf.block_bytes(go_blk);
+            let gs = if go_blk.sdna_nr > 0 { go_blk.sdna_nr } else { co_s };
+            let ob_ptr = bf.field_ptr(gob, 0, gs, b"ob").unwrap_or(0);
+            if ob_ptr != 0 && !contains_u64(visited_obs.as_slice(), ob_ptr) {
+                if let Some(ob_idx) = bf.find_id_block_idx(ob_ptr, CODE_OB) {
+                    visited_obs.push(ob_ptr);
+                    out_obs.push(ob_idx);
+                }
+            }
+            go_ptr = bf.field_ptr(gob, 0, gs, b"next").unwrap_or(0);
+        }
+    }
+
+    let cc_struct = bf.find_struct(b"CollectionChild");
+    if let Some(cc_s) = cc_struct {
+        let mut ch_ptr = bf.field_listbase_first(cb, 0, cs, b"children").unwrap_or(0);
+        let mut guard: usize = 0;
+        while ch_ptr != 0 && guard < 10_000 {
+            guard += 1;
+            let ch_blk = match bf.find_data_block_scoped(coll_idx, ch_ptr) {
+                Some(b) => b,
+                None => break,
+            };
+            let chb = bf.block_bytes(ch_blk);
+            let ccs = if ch_blk.sdna_nr > 0 { ch_blk.sdna_nr } else { cc_s };
+            let child_coll = bf.field_ptr(chb, 0, ccs, b"collection").unwrap_or(0);
+            collect_collection_objects(bf, child_coll, depth + 1, visited_colls, visited_obs, out_obs);
+            ch_ptr = bf.field_ptr(chb, 0, ccs, b"next").unwrap_or(0);
+        }
+    }
+}
+
+fn collect_scene_objects(bf: &BlendFile<'_>) -> Vec<usize> {
+    let mut out_obs: Vec<usize> = Vec::new();
+    let mut visited_colls: Vec<u64> = Vec::new();
+    let mut visited_obs: Vec<u64> = Vec::new();
+
+    let mut i: usize = 0;
+    while i < bf.blocks.len() {
+        let blk = bf.blocks[i];
+        if blk.code == CODE_SC {
+            let sb = bf.block_bytes(blk);
+            let mc_ptr = bf.field_ptr(sb, 0, blk.sdna_nr, b"master_collection").unwrap_or(0);
+            if mc_ptr != 0 {
+                collect_collection_objects(bf, mc_ptr, 0, &mut visited_colls, &mut visited_obs, &mut out_obs);
+                if !out_obs.is_empty() {
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+
+    if out_obs.is_empty() {
+        i = 0;
+        while i < bf.blocks.len() {
+            if bf.blocks[i].code == CODE_OB {
+                out_obs.push(i);
+            }
+            i += 1;
+        }
+    }
+    out_obs
+}
+
+fn object_local_matrix(bf: &BlendFile<'_>, ob_blk: BHeadBlock) -> Mat4 {
+    let ob = bf.block_bytes(ob_blk);
+    let os = ob_blk.sdna_nr;
+
+    let loc = bf.field_vec3(ob, 0, os, b"loc").unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    let dloc = bf.field_vec3(ob, 0, os, b"dloc").unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    let tx = f64_add(FloatCast::cast(loc.x), FloatCast::cast(dloc.x));
+    let ty = f64_add(FloatCast::cast(loc.y), FloatCast::cast(dloc.y));
+    let tz = f64_add(FloatCast::cast(loc.z), FloatCast::cast(dloc.z));
+
+    let size = bf.field_vec3(ob, 0, os, b"size").unwrap_or(Vec3 { x: 1.0, y: 1.0, z: 1.0 });
+    let mut sx: f64 = FloatCast::cast(size.x);
+    let mut sy: f64 = FloatCast::cast(size.y);
+    let mut sz: f64 = FloatCast::cast(size.z);
+    if let Some(ds) = bf.field_vec3(ob, 0, os, b"dscale") {
+        let dx: f64 = FloatCast::cast(ds.x);
+        let dy: f64 = FloatCast::cast(ds.y);
+        let dz: f64 = FloatCast::cast(ds.z);
+        if dx != 0.0 || dy != 0.0 || dz != 0.0 {
+            sx = f64_mul(sx, dx);
+            sy = f64_mul(sy, dy);
+            sz = f64_mul(sz, dz);
+        }
+    }
+
+    let rotmode = bf.field_i64(ob, 0, os, b"rotmode").unwrap_or(1);
+    let rot_m = if rotmode == 0 {
+        let q = bf.field_f32_arr4(ob, 0, os, b"quat").unwrap_or([1.0, 0.0, 0.0, 0.0]);
+        let mut qw: f64 = FloatCast::cast(q[0]);
+        let mut qx: f64 = FloatCast::cast(q[1]);
+        let mut qy: f64 = FloatCast::cast(q[2]);
+        let mut qz: f64 = FloatCast::cast(q[3]);
+        if let Some(dq) = bf.field_f32_arr4(ob, 0, os, b"dquat") {
+            let dw: f64 = FloatCast::cast(dq[0]);
+            let dx: f64 = FloatCast::cast(dq[1]);
+            let dy: f64 = FloatCast::cast(dq[2]);
+            let dz: f64 = FloatCast::cast(dq[3]);
+            if dw != 0.0 || dx != 0.0 || dy != 0.0 || dz != 0.0 {
+                let c = quat_mul_wxyz([dw, dx, dy, dz], [qw, qx, qy, qz]);
+                qw = c[0];
+                qx = c[1];
+                qy = c[2];
+                qz = c[3];
+            }
+        }
+        mat4_from_quat_wxyz(qw, qx, qy, qz)
+    } else if rotmode == -1 {
+        let ax = bf.field_vec3(ob, 0, os, b"rotAxis").unwrap_or(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+        let ang: f64 = FloatCast::cast(bf.field_f32(ob, 0, os, b"rotAngle").unwrap_or(0.0));
+        let len = f64_sqrt(f64_add(
+            f64_add(f64_mul(FloatCast::cast(ax.x), FloatCast::cast(ax.x)), f64_mul(FloatCast::cast(ax.y), FloatCast::cast(ax.y))),
+            f64_mul(FloatCast::cast(ax.z), FloatCast::cast(ax.z)),
+        ));
+        if len > 1.0e-12 {
+            let half = f64_mul(ang, 0.5);
+            let s = f64_div(f64_sin(half), len);
+            mat4_from_quat_wxyz(
+                f64_cos(half),
+                f64_mul(FloatCast::cast(ax.x), s),
+                f64_mul(FloatCast::cast(ax.y), s),
+                f64_mul(FloatCast::cast(ax.z), s),
+            )
+        } else {
+            mat4_identity()
+        }
+    } else {
+        let r = bf.field_vec3(ob, 0, os, b"rot").unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        let dr = bf.field_vec3(ob, 0, os, b"drot").unwrap_or(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+        let rx_m = mat4_rot_x(f64_add(FloatCast::cast(r.x), FloatCast::cast(dr.x)));
+        let ry_m = mat4_rot_y(f64_add(FloatCast::cast(r.y), FloatCast::cast(dr.y)));
+        let rz_m = mat4_rot_z(f64_add(FloatCast::cast(r.z), FloatCast::cast(dr.z)));
+        if rotmode == 2 {
+            // XZY: Ry * Rz * Rx
+            mat4_mul(&ry_m, &mat4_mul(&rz_m, &rx_m))
+        } else if rotmode == 3 {
+            // YXZ: Rz * Rx * Ry
+            mat4_mul(&rz_m, &mat4_mul(&rx_m, &ry_m))
+        } else if rotmode == 4 {
+            // YZX: Rx * Rz * Ry
+            mat4_mul(&rx_m, &mat4_mul(&rz_m, &ry_m))
+        } else if rotmode == 5 {
+            // ZXY: Ry * Rx * Rz
+            mat4_mul(&ry_m, &mat4_mul(&rx_m, &rz_m))
+        } else if rotmode == 6 {
+            // ZYX: Rx * Ry * Rz
+            mat4_mul(&rx_m, &mat4_mul(&ry_m, &rz_m))
+        } else {
+            // XYZ (1): Rz * Ry * Rx
+            mat4_mul(&rz_m, &mat4_mul(&ry_m, &rx_m))
+        }
+    };
+
+    Mat4 {
+        m: [
+            f64_mul(rot_m.m[0], sx), f64_mul(rot_m.m[1], sx), f64_mul(rot_m.m[2], sx), 0.0,
+            f64_mul(rot_m.m[4], sy), f64_mul(rot_m.m[5], sy), f64_mul(rot_m.m[6], sy), 0.0,
+            f64_mul(rot_m.m[8], sz), f64_mul(rot_m.m[9], sz), f64_mul(rot_m.m[10], sz), 0.0,
+            tx, ty, tz, 1.0,
+        ],
+    }
+}
+
+fn object_world_matrix(bf: &BlendFile<'_>, ob_idx: usize) -> Mat4 {
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cur = ob_idx;
+    let mut depth: usize = 0;
+    while depth <= MAX_DEPTH {
+        if contains_usize(chain.as_slice(), cur) {
+            break;
+        }
+        let blk = match bf.block_at(cur) {
+            Some(b) => b,
+            None => break,
+        };
+        let ob = bf.block_bytes(blk);
+        // Blender 3.6 and earlier store evaluated `obmat[4][4]`.
+        if let Some(m) = bf.field_mat4(ob, 0, blk.sdna_nr, b"obmat") {
+            if !mat4_is_zero(&m) {
+                let mut world = Mat4 { m };
+                let mut ci = chain.len();
+                while ci > 0 {
+                    ci -= 1;
+                    if ci >= chain.len() {
+                        break;
+                    }
+                    let cblk = match bf.block_at(chain[ci]) {
+                        Some(b) => b,
+                        None => break,
+                    };
+                    let cb = bf.block_bytes(cblk);
+                    let pinv = match bf.field_mat4(cb, 0, cblk.sdna_nr, b"parentinv") {
+                        Some(pm) if !mat4_is_zero(&pm) => Mat4 { m: pm },
+                        _ => mat4_identity(),
+                    };
+                    let loc = object_local_matrix(bf, cblk);
+                    world = mat4_mul(&world, &mat4_mul(&pinv, &loc));
+                }
+                return world;
+            }
+        }
+        chain.push(cur);
+        let par_ptr = bf.field_ptr(ob, 0, blk.sdna_nr, b"parent").unwrap_or(0);
+        if par_ptr == 0 {
+            break;
+        }
+        match bf.find_id_block_idx(par_ptr, CODE_OB) {
+            Some(pidx) => cur = pidx,
+            None => break,
+        }
+        depth += 1;
+    }
+
+    let mut world = mat4_identity();
+    let mut ci = chain.len();
+    while ci > 0 {
+        ci -= 1;
+        if ci >= chain.len() {
+            break;
+        }
+        let cblk = match bf.block_at(chain[ci]) {
+            Some(b) => b,
+            None => break,
+        };
+        let cb = bf.block_bytes(cblk);
+        let par_ptr = bf.field_ptr(cb, 0, cblk.sdna_nr, b"parent").unwrap_or(0);
+        let loc = object_local_matrix(bf, cblk);
+        if par_ptr != 0 {
+            let pinv = match bf.field_mat4(cb, 0, cblk.sdna_nr, b"parentinv") {
+                Some(pm) if !mat4_is_zero(&pm) => Mat4 { m: pm },
+                _ => mat4_identity(),
+            };
+            world = mat4_mul(&world, &mat4_mul(&pinv, &loc));
+        } else {
+            world = mat4_mul(&world, &loc);
+        }
+    }
+    world
+}
+
+#[derive(Clone, Copy, Drop)]
+struct MeshLayers<'a> {
+    positions: Option<(&'a [u8], bool)>, // (bytes, is_mvert_16b)
+    poly_offsets: Option<&'a [u8]>,
+    mpolys: Option<(&'a [u8], usize, usize, usize, usize, usize)>, // (bytes, sz, loopstart_off, totloop_off, mat_off, flag_off)
+    corner_verts: Option<(&'a [u8], usize, usize)>, // (bytes, stride, v_off)
+    uvs: Option<(&'a [u8], usize, usize)>, // (bytes, stride, uv_off)
+    mat_indices: Option<(&'a [u8], bool)>, // (bytes, is_single)
+    sharp_faces: Option<(&'a [u8], bool)>, // (bytes, is_single)
+}
+
+fn read_custom_data_layers<'a>(
+    bf: &BlendFile<'a>,
+    me_idx: usize,
+    me_bytes: &[u8],
+    me_struct: usize,
+    cd_field_name: &[u8],
+    out_layers: &mut Vec<(i32, &'a [u8], &'a [u8])>,
+) {
+    let cd_f = match bf.field(me_struct, cd_field_name) {
+        Some(f) => f,
+        None => return,
+    };
+    let cd_s = match bf.find_struct(b"CustomData") {
+        Some(s) => s,
+        None => return,
+    };
+    let cdl_s = match bf.find_struct(b"CustomDataLayer") {
+        Some(s) => s,
+        None => return,
+    };
+    let totlayer = bf.field_i64(me_bytes, cd_f.offset, cd_s, b"totlayer").unwrap_or(0);
+    let layers_ptr = bf.field_ptr(me_bytes, cd_f.offset, cd_s, b"layers").unwrap_or(0);
+    if totlayer <= 0 || layers_ptr == 0 {
+        return;
+    }
+    let lblk = match bf.find_data_block_scoped(me_idx, layers_ptr) {
+        Some(b) => b,
+        None => return,
+    };
+    let lbytes = bf.block_bytes(lblk);
+    let ls = if lblk.sdna_nr > 0 { lblk.sdna_nr } else { cdl_s };
+    let entry_sz = bf.struct_size(ls);
+    if entry_sz == 0 {
+        return;
+    }
+    let mut i: usize = 0;
+    while i < (totlayer as usize) && i < 256 {
+        let base = match i.checked_mul(entry_sz) {
+            Some(v) if v <= lbytes.len() && lbytes.len() - v >= entry_sz => v,
+            _ => break,
+        };
+        let ltype_i = bf.field_i64(lbytes, base, ls, b"type").unwrap_or(-1);
+        let ltype = if ltype_i >= (i32::MIN as i64) && ltype_i <= (i32::MAX as i64) {
+            ltype_i as i32
+        } else {
+            -1
+        };
+        let lname = bf.field_cstr(lbytes, base, ls, b"name");
+        let data_ptr = bf.field_ptr(lbytes, base, ls, b"data").unwrap_or(0);
+        if data_ptr != 0 {
+            if let Some(dblk) = bf.find_data_block_scoped(me_idx, data_ptr) {
+                out_layers.push((ltype, lname, bf.block_bytes(dblk)));
+            }
+        }
+        i += 1;
+    }
+}
+
+fn extract_mesh_layers<'a>(bf: &BlendFile<'a>, me_idx: usize, me_blk: BHeadBlock) -> MeshLayers<'a> {
+    let mb = bf.block_bytes(me_blk);
+    let ms = me_blk.sdna_nr;
+    let mut layers = MeshLayers {
+        positions: None,
+        poly_offsets: None,
+        mpolys: None,
+        corner_verts: None,
+        uvs: None,
+        mat_indices: None,
+        sharp_faces: None,
+    };
+
+    let po_ptr = bf.field_ptr(mb, 0, ms, b"poly_offset_indices").unwrap_or(0);
+    if po_ptr != 0 {
+        if let Some(poblk) = bf.find_data_block_scoped(me_idx, po_ptr) {
+            layers.poly_offsets = Some(bf.block_bytes(poblk));
+        }
+    }
+
+    // Tier 1: Blender 5.x AttributeStorage
+    if let (Some(as_f), Some(as_s), Some(at_s)) = (
+        bf.field(ms, b"attribute_storage"),
+        bf.find_struct(b"AttributeStorage"),
+        bf.find_struct(b"Attribute"),
+    ) {
+        let attr_ptr = bf.field_ptr(mb, as_f.offset, as_s, b"dna_attributes").unwrap_or(0);
+        let attr_num = bf.field_i64(mb, as_f.offset, as_s, b"dna_attributes_num").unwrap_or(0);
+        if attr_ptr != 0 && attr_num > 0 {
+            if let Some(ablk) = bf.find_data_block_scoped(me_idx, attr_ptr) {
+                let ab = bf.block_bytes(ablk);
+                let ats = if ablk.sdna_nr > 0 { ablk.sdna_nr } else { at_s };
+                let at_sz = bf.struct_size(ats);
+                let arr_s = bf.find_struct(b"AttributeArray");
+                let sgl_s = bf.find_struct(b"AttributeSingle");
+                let mut has_preferred_uv = false;
+                let mut ai: usize = 0;
+                while at_sz > 0 && ai < (attr_num as usize) && ai < 512 {
+                    let base = match ai.checked_mul(at_sz) {
+                        Some(v) if v <= ab.len() && ab.len() - v >= at_sz => v,
+                        _ => break,
+                    };
+                    let nptr = bf.field_ptr(ab, base, ats, b"name").unwrap_or(0);
+                    let dt = bf.field_i64(ab, base, ats, b"data_type").unwrap_or(-1);
+                    let dom = bf.field_i64(ab, base, ats, b"domain").unwrap_or(-1);
+                    let stor = bf.field_i64(ab, base, ats, b"storage_type").unwrap_or(-1);
+                    let dptr = bf.field_ptr(ab, base, ats, b"data").unwrap_or(0);
+                    let aname: &[u8] = if nptr != 0 {
+                        match bf.find_data_block_scoped(me_idx, nptr) {
+                            Some(nb) => {
+                                let nbytes = bf.block_bytes(nb);
+                                read_cstr_slice(nbytes, 0, nbytes.len())
+                            }
+                            None => &[],
+                        }
+                    } else {
+                        &[]
+                    };
+
+                    let mut payload_opt: Option<(&'a [u8], bool)> = None;
+                    if dptr != 0 {
+                        if let Some(wrap_blk) = bf.find_data_block_scoped(me_idx, dptr) {
+                            let wb = bf.block_bytes(wrap_blk);
+                            if stor == ATTR_STOR_ARRAY {
+                                let ws = if wrap_blk.sdna_nr > 0 {
+                                    wrap_blk.sdna_nr
+                                } else {
+                                    match arr_s { Some(s) => s, None => 0 }
+                                };
+                                let raw_p = bf.field_ptr(wb, 0, ws, b"data").unwrap_or(0);
+                                let is_s = bf.field_i64(wb, 0, ws, b"is_single").unwrap_or(0) != 0;
+                                if raw_p != 0 {
+                                    if let Some(rblk) = bf.find_data_block_scoped(me_idx, raw_p) {
+                                        payload_opt = Some((bf.block_bytes(rblk), is_s));
+                                    }
+                                }
+                            } else if stor == ATTR_STOR_SINGLE {
+                                let ws = if wrap_blk.sdna_nr > 0 {
+                                    wrap_blk.sdna_nr
+                                } else {
+                                    match sgl_s { Some(s) => s, None => 0 }
+                                };
+                                let raw_p = bf.field_ptr(wb, 0, ws, b"data").unwrap_or(0);
+                                if raw_p != 0 {
+                                    if let Some(rblk) = bf.find_data_block_scoped(me_idx, raw_p) {
+                                        payload_opt = Some((bf.block_bytes(rblk), true));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if let Some((pl, is_single)) = payload_opt {
+                        if dom == ATTR_DOMAIN_POINT && dt == ATTR_DATA_FLOAT3 && slice_eq(aname, b"position") {
+                            layers.positions = Some((pl, false));
+                        } else if dom == ATTR_DOMAIN_CORNER && dt == ATTR_DATA_INT32 && slice_eq(aname, b".corner_vert") {
+                            layers.corner_verts = Some((pl, 4, 0));
+                        } else if dom == ATTR_DOMAIN_CORNER && dt == ATTR_DATA_FLOAT2 {
+                            let is_uvmap = slice_eq(aname, b"UVMap");
+                            if layers.uvs.is_none() || (!has_preferred_uv && is_uvmap) {
+                                layers.uvs = Some((pl, 8, 0));
+                                if is_uvmap {
+                                    has_preferred_uv = true;
+                                }
+                            }
+                        } else if dom == ATTR_DOMAIN_FACE && dt == ATTR_DATA_INT32 && slice_eq(aname, b"material_index") {
+                            layers.mat_indices = Some((pl, is_single));
+                        } else if dom == ATTR_DOMAIN_FACE && dt == ATTR_DATA_BOOL && slice_eq(aname, b"sharp_face") {
+                            layers.sharp_faces = Some((pl, is_single));
+                        }
+                    }
+                    ai += 1;
+                }
+            }
+        }
+    }
+
+    // Tier 2 & 3: Blender 3.4–4.5 CustomData & legacy <=3.6 MVert/MPoly/MLoop/MLoopUV
+    if layers.positions.is_none() {
+        let mut vl: Vec<(i32, &[u8], &[u8])> = Vec::new();
+        read_custom_data_layers(bf, me_idx, mb, ms, b"vdata", &mut vl);
+        let mut i: usize = 0;
+        while i < vl.len() {
+            let (lt, ln, ld) = vl[i];
+            if lt == CD_PROP_FLOAT3 && slice_eq(ln, b"position") {
+                layers.positions = Some((ld, false));
+                break;
+            } else if lt == CD_MVERT && layers.positions.is_none() {
+                layers.positions = Some((ld, true));
+            }
+            i += 1;
+        }
+    }
+
+    if layers.poly_offsets.is_none() || layers.mat_indices.is_none() || layers.sharp_faces.is_none() {
+        let mut pl: Vec<(i32, &[u8], &[u8])> = Vec::new();
+        read_custom_data_layers(bf, me_idx, mb, ms, b"pdata", &mut pl);
+        let mut i: usize = 0;
+        while i < pl.len() {
+            let (lt, ln, ld) = pl[i];
+            if lt == CD_PROP_INT32 && slice_eq(ln, b"material_index") && layers.mat_indices.is_none() {
+                layers.mat_indices = Some((ld, false));
+            } else if lt == CD_PROP_BOOL && slice_eq(ln, b"sharp_face") && layers.sharp_faces.is_none() {
+                layers.sharp_faces = Some((ld, false));
+            } else if lt == CD_MPOLY && layers.mpolys.is_none() {
+                if let Some(mps) = bf.find_struct(b"MPoly") {
+                    let sz = bf.struct_size(mps);
+                    let ls_o = bf.field(mps, b"loopstart").map(|f| f.offset).unwrap_or(0);
+                    let tl_o = bf.field(mps, b"totloop").map(|f| f.offset).unwrap_or(4);
+                    let mn_o = bf.field(mps, b"mat_nr").map(|f| f.offset).unwrap_or(8);
+                    let fl_o = bf.field(mps, b"flag").map(|f| f.offset).unwrap_or(10);
+                    if sz >= 11 {
+                        layers.mpolys = Some((ld, sz, ls_o, tl_o, mn_o, fl_o));
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    if layers.corner_verts.is_none() || layers.uvs.is_none() {
+        let mut ll: Vec<(i32, &[u8], &[u8])> = Vec::new();
+        read_custom_data_layers(bf, me_idx, mb, ms, b"ldata", &mut ll);
+        let mut has_pref_uv = false;
+        let mut i: usize = 0;
+        while i < ll.len() {
+            let (lt, ln, ld) = ll[i];
+            if lt == CD_PROP_INT32 && slice_eq(ln, b".corner_vert") && layers.corner_verts.is_none() {
+                layers.corner_verts = Some((ld, 4, 0));
+            } else if lt == CD_MLOOP && layers.corner_verts.is_none() {
+                if let Some(mls) = bf.find_struct(b"MLoop") {
+                    let sz = bf.struct_size(mls);
+                    let v_o = bf.field(mls, b"v").map(|f| f.offset).unwrap_or(0);
+                    if sz >= 4 {
+                        layers.corner_verts = Some((ld, sz, v_o));
+                    }
+                }
+            } else if lt == CD_PROP_FLOAT2 {
+                let is_uvmap = slice_eq(ln, b"UVMap");
+                if layers.uvs.is_none() || (!has_pref_uv && is_uvmap) {
+                    layers.uvs = Some((ld, 8, 0));
+                    if is_uvmap {
+                        has_pref_uv = true;
+                    }
+                }
+            } else if lt == CD_MLOOPUV {
+                let is_uvmap = slice_eq(ln, b"UVMap");
+                if layers.uvs.is_none() || (!has_pref_uv && is_uvmap) {
+                    if let Some(uvs) = bf.find_struct(b"MLoopUV") {
+                        let sz = bf.struct_size(uvs);
+                        let uv_o = bf.field(uvs, b"uv").map(|f| f.offset).unwrap_or(0);
+                        if sz >= 8 {
+                            layers.uvs = Some((ld, sz, uv_o));
+                            if is_uvmap {
+                                has_pref_uv = true;
+                            }
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+
+    layers
+}
+
+// ============================================================
+// Materials, bNodeTree traversal, images, and channel packing
+// ============================================================
+
+#[derive(Clone, Copy, Drop)]
+struct TexBind {
+    img_id: usize,
+    /// `0=R, 1=G, 2=B, 3=A, 4=RGB`
+    channel: u8,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct BlendMatDesc {
+    base_color_factor: Vec4,
+    metallic_factor: f32,
+    roughness_factor: f32,
+    normal_scale: f32,
+    emissive_factor: Vec3,
+    alpha_mode: AlphaMode,
+    alpha_cutoff: f32,
+    base_color_bind: Option<TexBind>,
+    metallic_bind: Option<TexBind>,
+    roughness_bind: Option<TexBind>,
+    occlusion_bind: Option<TexBind>,
+    normal_bind: Option<TexBind>,
+    emissive_bind: Option<TexBind>,
+}
+
+impl BlendMatDesc {
+    fn default_desc() -> BlendMatDesc {
+        BlendMatDesc {
+            base_color_factor: Vec4 { x: 0.8, y: 0.8, z: 0.8, w: 1.0 },
+            metallic_factor: 0.0,
+            roughness_factor: 0.5,
+            normal_scale: 1.0,
+            emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            base_color_bind: None,
+            metallic_bind: None,
+            roughness_bind: None,
+            occlusion_bind: None,
+            normal_bind: None,
+            emissive_bind: None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct BNodeInfo<'a> {
+    ptr: u64,
+    idname: &'a [u8],
+    img_ptr: u64,
+    inputs_first: u64,
+    blk_idx: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct BLinkInfo<'a> {
+    from_node: u64,
+    to_node: u64,
+    from_sock_id: &'a [u8],
+    to_sock_id: &'a [u8],
+    to_sock_name: &'a [u8],
+}
+
+fn find_node<'a>(nodes: &[BNodeInfo<'a>], ptr: u64) -> Option<BNodeInfo<'a>> {
+    let mut i: usize = 0;
+    while i < nodes.len() {
+        if nodes[i].ptr == ptr {
+            return Some(nodes[i]);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_link_to<'a>(
+    links: &[BLinkInfo<'a>],
+    to_node: u64,
+    sock_id: &[u8],
+) -> Option<BLinkInfo<'a>> {
+    let mut i: usize = 0;
+    while i < links.len() {
+        let lk = links[i];
+        if lk.to_node == to_node && (slice_eq(lk.to_sock_id, sock_id) || slice_eq(lk.to_sock_name, sock_id)) {
+            return Some(lk);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_socket_default_value<'a>(
+    bf: &BlendFile<'a>,
+    ma_idx: usize,
+    node: BNodeInfo<'_>,
+    sock_id: &[u8],
+) -> Option<(BHeadBlock, u64)> {
+    let sk_s = bf.find_struct(b"bNodeSocket")?;
+    let mut sp = node.inputs_first;
+    let mut guard: usize = 0;
+    while sp != 0 && guard < 128 {
+        guard += 1;
+        let sb = bf.find_data_block_scoped(ma_idx, sp)?;
+        let sbytes = bf.block_bytes(sb);
+        let ss = if sb.sdna_nr > 0 { sb.sdna_nr } else { sk_s };
+        let idn = bf.field_cstr(sbytes, 0, ss, b"identifier");
+        let nm = bf.field_cstr(sbytes, 0, ss, b"name");
+        if slice_eq(idn, sock_id) || slice_eq(nm, sock_id) {
+            let dv_ptr = bf.field_ptr(sbytes, 0, ss, b"default_value").unwrap_or(0);
+            if dv_ptr != 0 {
+                if let Some(dvb) = bf.find_data_block_scoped(ma_idx, dv_ptr) {
+                    return Some((dvb, sp));
+                }
+            }
+            return None;
+        }
+        sp = bf.field_ptr(sbytes, 0, ss, b"next").unwrap_or(0);
+    }
+    None
+}
+
+fn read_socket_rgba(bf: &BlendFile<'_>, ma_idx: usize, node: BNodeInfo<'_>, sock_id: &[u8]) -> Option<Vec4> {
+    let (dvb, _) = find_socket_default_value(bf, ma_idx, node, sock_id)?;
+    let bytes = bf.block_bytes(dvb);
+    if bytes.len() < 16 {
+        return None;
+    }
+    Some(Vec4 {
+        x: bf.read_f32(bytes, 0)?,
+        y: bf.read_f32(bytes, 4)?,
+        z: bf.read_f32(bytes, 8)?,
+        w: bf.read_f32(bytes, 12)?,
+    })
+}
+
+fn read_socket_float(bf: &BlendFile<'_>, ma_idx: usize, node: BNodeInfo<'_>, sock_id: &[u8]) -> Option<f32> {
+    let (dvb, _) = find_socket_default_value(bf, ma_idx, node, sock_id)?;
+    let bytes = bf.block_bytes(dvb);
+    if let Some(fs) = bf.find_struct(b"bNodeSocketValueFloat") {
+        let s = if dvb.sdna_nr > 0 { dvb.sdna_nr } else { fs };
+        if let Some(v) = bf.field_f32(bytes, 0, s, b"value") {
+            return Some(v);
+        }
+    }
+    if bytes.len() >= 8 {
+        bf.read_f32(bytes, 4)
+    } else {
+        None
+    }
+}
+
+fn register_image_ptr(img_ptrs: &mut Vec<u64>, ptr: u64) -> usize {
+    let mut i: usize = 0;
+    while i < img_ptrs.len() {
+        if img_ptrs[i] == ptr {
+            return i;
+        }
+        i += 1;
+    }
+    let id = img_ptrs.len();
+    img_ptrs.push(ptr);
+    id
+}
+
+fn trace_tex_input<'a>(
+    nodes: &[BNodeInfo<'a>],
+    links: &[BLinkInfo<'a>],
+    from_node_ptr: u64,
+    from_sock_id: &[u8],
+    img_ptrs: &mut Vec<u64>,
+    depth: usize,
+) -> Option<TexBind> {
+    if depth > 8 || from_node_ptr == 0 {
+        return None;
+    }
+    let node = find_node(nodes, from_node_ptr)?;
+    if slice_eq(node.idname, b"ShaderNodeTexImage") {
+        if node.img_ptr != 0 {
+            let id = register_image_ptr(img_ptrs, node.img_ptr);
+            let ch: u8 = if slice_eq(from_sock_id, b"Alpha") { 3 } else { 4 };
+            return Some(TexBind { img_id: id, channel: ch });
+        }
+        return None;
+    }
+    if slice_eq(node.idname, b"ShaderNodeSeparateColor") || slice_eq(node.idname, b"ShaderNodeSeparateRGB") {
+        let ch: u8 = if slice_eq(from_sock_id, b"Red") || slice_eq(from_sock_id, b"R") {
+            0
+        } else if slice_eq(from_sock_id, b"Green") || slice_eq(from_sock_id, b"G") {
+            1
+        } else if slice_eq(from_sock_id, b"Blue") || slice_eq(from_sock_id, b"B") {
+            2
+        } else {
+            return None;
+        };
+        let in_lk = find_link_to(links, node.ptr, b"Color")
+            .or_else(|| find_link_to(links, node.ptr, b"Image"))?;
+        let base = trace_tex_input(nodes, links, in_lk.from_node, in_lk.from_sock_id, img_ptrs, depth + 1)?;
+        return Some(TexBind { img_id: base.img_id, channel: ch });
+    }
+    if slice_eq(node.idname, b"ShaderNodeMix") || slice_eq(node.idname, b"ShaderNodeMixRGB") {
+        let a_lk = find_link_to(links, node.ptr, b"A_Color")
+            .or_else(|| find_link_to(links, node.ptr, b"Color1"));
+        if let Some(lk) = a_lk {
+            return trace_tex_input(nodes, links, lk.from_node, lk.from_sock_id, img_ptrs, depth + 1);
+        }
+    }
+    if slice_eq(node.idname, b"ShaderNodeMath") || slice_eq(node.idname, b"ShaderNodeInvert") {
+        if let Some(lk) = find_link_to(links, node.ptr, b"Value").or_else(|| find_link_to(links, node.ptr, b"Color")) {
+            return trace_tex_input(nodes, links, lk.from_node, lk.from_sock_id, img_ptrs, depth + 1);
+        }
+    }
+    None
+}
+
+fn parse_material_desc<'a>(
+    bf: &BlendFile<'a>,
+    ma_idx: usize,
+    img_ptrs: &mut Vec<u64>,
+) -> BlendMatDesc {
+    let mut desc = BlendMatDesc::default_desc();
+    let ma_blk = match bf.block_at(ma_idx) {
+        Some(b) => b,
+        None => return desc,
+    };
+    let mb = bf.block_bytes(ma_blk);
+    let ms = ma_blk.sdna_nr;
+
+    let r = bf.field_f32(mb, 0, ms, b"r").unwrap_or(0.8);
+    let g = bf.field_f32(mb, 0, ms, b"g").unwrap_or(0.8);
+    let b = bf.field_f32(mb, 0, ms, b"b").unwrap_or(0.8);
+    let a = bf.field_f32(mb, 0, ms, b"a").unwrap_or(1.0);
+    desc.base_color_factor = Vec4 { x: r, y: g, z: b, w: a };
+    desc.metallic_factor = bf.field_f32(mb, 0, ms, b"metallic").unwrap_or(0.0);
+    desc.roughness_factor = bf.field_f32(mb, 0, ms, b"roughness").unwrap_or(0.5);
+    let blend_method = bf.field_u8(mb, 0, ms, b"blend_method").unwrap_or(0);
+    desc.alpha_cutoff = bf.field_f32(mb, 0, ms, b"alpha_threshold").unwrap_or(0.5);
+
+    let use_nodes = bf.field_u8(mb, 0, ms, b"use_nodes").unwrap_or(0);
+    let nt_ptr = bf.field_ptr(mb, 0, ms, b"nodetree").unwrap_or(0);
+    if use_nodes == 0 || nt_ptr == 0 {
+        return desc;
+    }
+    let nt_blk = match bf.find_data_block_scoped(ma_idx, nt_ptr) {
+        Some(blk) => blk,
+        None => return desc,
+    };
+    let ntb = bf.block_bytes(nt_blk);
+    let nts = nt_blk.sdna_nr;
+
+    let bn_s = match bf.find_struct(b"bNode") { Some(s) => s, None => return desc };
+    let bl_s = match bf.find_struct(b"bNodeLink") { Some(s) => s, None => return desc };
+    let bs_s = match bf.find_struct(b"bNodeSocket") { Some(s) => s, None => return desc };
+
+    let mut nodes: Vec<BNodeInfo<'a>> = Vec::new();
+    let mut np = bf.field_listbase_first(ntb, 0, nts, b"nodes").unwrap_or(0);
+    let mut guard: usize = 0;
+    while np != 0 && guard < 1024 {
+        guard += 1;
+        let nb = match bf.find_data_block_scoped(ma_idx, np) { Some(v) => v, None => break };
+        let nbytes = bf.block_bytes(nb);
+        let ns = if nb.sdna_nr > 0 { nb.sdna_nr } else { bn_s };
+        let idname = bf.field_cstr(nbytes, 0, ns, b"idname");
+        let img_ptr = bf.field_ptr(nbytes, 0, ns, b"id").unwrap_or(0);
+        let inputs_first = bf.field_listbase_first(nbytes, 0, ns, b"inputs").unwrap_or(0);
+        nodes.push(BNodeInfo {
+            ptr: np,
+            idname,
+            img_ptr,
+            inputs_first,
+            blk_idx: ma_idx,
+        });
+        np = bf.field_ptr(nbytes, 0, ns, b"next").unwrap_or(0);
+    }
+
+    let mut links: Vec<BLinkInfo<'a>> = Vec::new();
+    let mut lp = bf.field_listbase_first(ntb, 0, nts, b"links").unwrap_or(0);
+    guard = 0;
+    while lp != 0 && guard < 4096 {
+        guard += 1;
+        let lb = match bf.find_data_block_scoped(ma_idx, lp) { Some(v) => v, None => break };
+        let lbytes = bf.block_bytes(lb);
+        let ls = if lb.sdna_nr > 0 { lb.sdna_nr } else { bl_s };
+        let lflag = bf.field_i64(lbytes, 0, ls, b"flag").unwrap_or(0);
+        if (lflag & LINK_MUTED) == 0 {
+            let from_node = bf.field_ptr(lbytes, 0, ls, b"fromnode").unwrap_or(0);
+            let to_node = bf.field_ptr(lbytes, 0, ls, b"tonode").unwrap_or(0);
+            let from_sock_p = bf.field_ptr(lbytes, 0, ls, b"fromsock").unwrap_or(0);
+            let to_sock_p = bf.field_ptr(lbytes, 0, ls, b"tosock").unwrap_or(0);
+            let from_sock_id: &[u8] = match bf.find_data_block_scoped(ma_idx, from_sock_p) {
+                Some(sb) => bf.field_cstr(bf.block_bytes(sb), 0, if sb.sdna_nr > 0 { sb.sdna_nr } else { bs_s }, b"identifier"),
+                None => &[],
+            };
+            let (to_sock_id, to_sock_name): (&[u8], &[u8]) = match bf.find_data_block_scoped(ma_idx, to_sock_p) {
+                Some(sb) => {
+                    let sbytes = bf.block_bytes(sb);
+                    let ss = if sb.sdna_nr > 0 { sb.sdna_nr } else { bs_s };
+                    (bf.field_cstr(sbytes, 0, ss, b"identifier"), bf.field_cstr(sbytes, 0, ss, b"name"))
+                }
+                None => (&[], &[]),
+            };
+            links.push(BLinkInfo { from_node, to_node, from_sock_id, to_sock_id, to_sock_name });
+        }
+        lp = bf.field_ptr(lbytes, 0, ls, b"next").unwrap_or(0);
+    }
+
+    // Find glTF Material Output / Group node Occlusion socket if present.
+    let mut ni: usize = 0;
+    while ni < nodes.len() {
+        let nd = nodes[ni];
+        if slice_eq(nd.idname, b"ShaderNodeGroup") {
+            if let Some(lk) = find_link_to(links.as_slice(), nd.ptr, b"Occlusion") {
+                desc.occlusion_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+            }
+        }
+        ni += 1;
+    }
+
+    // Find active ShaderNodeOutputMaterial -> Surface link.
+    let mut shader_node_opt: Option<BNodeInfo<'a>> = None;
+    ni = 0;
+    while ni < nodes.len() {
+        let nd = nodes[ni];
+        if slice_eq(nd.idname, b"ShaderNodeOutputMaterial") {
+            if let Some(lk) = find_link_to(links.as_slice(), nd.ptr, b"Surface") {
+                let mut cur = find_node(nodes.as_slice(), lk.from_node);
+                let mut sdepth: usize = 0;
+                while let Some(sn) = cur {
+                    if sdepth > 8 {
+                        break;
+                    }
+                    if slice_eq(sn.idname, b"ShaderNodeBsdfPrincipled") || slice_eq(sn.idname, b"ShaderNodeEmission") {
+                        shader_node_opt = Some(sn);
+                        break;
+                    }
+                    if slice_eq(sn.idname, b"ShaderNodeMixShader") {
+                        let s1 = find_link_to(links.as_slice(), sn.ptr, b"Shader")
+                            .or_else(|| find_link_to(links.as_slice(), sn.ptr, b"Shader_001"));
+                        cur = s1.and_then(|l| find_node(nodes.as_slice(), l.from_node));
+                    } else {
+                        break;
+                    }
+                    sdepth += 1;
+                }
+                if shader_node_opt.is_some() {
+                    break;
+                }
+            }
+        }
+        ni += 1;
+    }
+
+    if shader_node_opt.is_none() {
+        ni = 0;
+        while ni < nodes.len() {
+            if slice_eq(nodes[ni].idname, b"ShaderNodeBsdfPrincipled") {
+                shader_node_opt = Some(nodes[ni]);
+                break;
+            }
+            ni += 1;
+        }
+    }
+
+    let sn = match shader_node_opt {
+        Some(n) => n,
+        None => return desc,
+    };
+
+    if slice_eq(sn.idname, b"ShaderNodeEmission") {
+        let col = read_socket_rgba(bf, ma_idx, sn, b"Color").unwrap_or(Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 });
+        let strength = read_socket_float(bf, ma_idx, sn, b"Strength").unwrap_or(1.0);
+        desc.base_color_factor = Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 };
+        desc.emissive_factor = Vec3 {
+            x: f64_to_finite_f32(f64_mul(FloatCast::cast(col.x), FloatCast::cast(strength))).unwrap_or(0.0),
+            y: f64_to_finite_f32(f64_mul(FloatCast::cast(col.y), FloatCast::cast(strength))).unwrap_or(0.0),
+            z: f64_to_finite_f32(f64_mul(FloatCast::cast(col.z), FloatCast::cast(strength))).unwrap_or(0.0),
+        };
+        if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Color") {
+            desc.emissive_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+            if desc.emissive_bind.is_some() {
+                desc.emissive_factor = Vec3 { x: strength, y: strength, z: strength };
+            }
+        }
+        return desc;
+    }
+
+    // Principled BSDF sockets (compatible across 3.6, 4.5, 5.2).
+    if let Some(bc) = read_socket_rgba(bf, ma_idx, sn, b"Base Color") {
+        desc.base_color_factor = bc;
+    }
+    if let Some(met) = read_socket_float(bf, ma_idx, sn, b"Metallic") {
+        desc.metallic_factor = met;
+    }
+    if let Some(rgh) = read_socket_float(bf, ma_idx, sn, b"Roughness") {
+        desc.roughness_factor = rgh;
+    }
+    if let Some(alp) = read_socket_float(bf, ma_idx, sn, b"Alpha") {
+        desc.base_color_factor.w = alp;
+    }
+    let em_col = read_socket_rgba(bf, ma_idx, sn, b"Emission Color")
+        .or_else(|| read_socket_rgba(bf, ma_idx, sn, b"Emission"))
+        .unwrap_or(Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 });
+    let em_str = read_socket_float(bf, ma_idx, sn, b"Emission Strength").unwrap_or(1.0);
+    desc.emissive_factor = Vec3 {
+        x: f64_to_finite_f32(f64_mul(FloatCast::cast(em_col.x), FloatCast::cast(em_str))).unwrap_or(0.0),
+        y: f64_to_finite_f32(f64_mul(FloatCast::cast(em_col.y), FloatCast::cast(em_str))).unwrap_or(0.0),
+        z: f64_to_finite_f32(f64_mul(FloatCast::cast(em_col.z), FloatCast::cast(em_str))).unwrap_or(0.0),
+    };
+
+    // Base Color (incl. Mix/MixRGB with AO multiplied in B).
+    if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Base Color") {
+        if let Some(mix_nd) = find_node(nodes.as_slice(), lk.from_node) {
+            if slice_eq(mix_nd.idname, b"ShaderNodeMix") || slice_eq(mix_nd.idname, b"ShaderNodeMixRGB") {
+                if let Some(b_lk) = find_link_to(links.as_slice(), mix_nd.ptr, b"B_Color")
+                    .or_else(|| find_link_to(links.as_slice(), mix_nd.ptr, b"Color2"))
+                {
+                    if desc.occlusion_bind.is_none() {
+                        desc.occlusion_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), b_lk.from_node, b_lk.from_sock_id, img_ptrs, 0);
+                    }
+                }
+            }
+        }
+        desc.base_color_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        if desc.base_color_bind.is_some() {
+            desc.base_color_factor.x = 1.0;
+            desc.base_color_factor.y = 1.0;
+            desc.base_color_factor.z = 1.0;
+        }
+    }
+
+    if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Metallic") {
+        desc.metallic_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        if desc.metallic_bind.is_some() {
+            desc.metallic_factor = 1.0;
+        }
+    }
+    if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Roughness") {
+        desc.roughness_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        if desc.roughness_bind.is_some() {
+            desc.roughness_factor = 1.0;
+        }
+    }
+
+    // Normal -> ShaderNodeNormalMap -> Color -> TexImage
+    if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Normal") {
+        if let Some(nm_nd) = find_node(nodes.as_slice(), lk.from_node) {
+            if slice_eq(nm_nd.idname, b"ShaderNodeNormalMap") {
+                if let Some(str_v) = read_socket_float(bf, ma_idx, nm_nd, b"Strength") {
+                    desc.normal_scale = str_v;
+                }
+                if let Some(clk) = find_link_to(links.as_slice(), nm_nd.ptr, b"Color") {
+                    desc.normal_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), clk.from_node, clk.from_sock_id, img_ptrs, 0);
+                }
+            } else {
+                desc.normal_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+            }
+        }
+    }
+
+    // Emission / Emission Color
+    if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Emission Color")
+        .or_else(|| find_link_to(links.as_slice(), sn.ptr, b"Emission"))
+    {
+        desc.emissive_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        if desc.emissive_bind.is_some() {
+            let s = if em_str > 0.0 { em_str } else { 1.0 };
+            desc.emissive_factor = Vec3 { x: s, y: s, z: s };
+        }
+    }
+
+    let has_alpha_link = find_link_to(links.as_slice(), sn.ptr, b"Alpha").is_some();
+    if blend_method == MA_BM_CLIP || (blend_method == MA_BM_HASHED && has_alpha_link) {
+        desc.alpha_mode = AlphaMode::Mask;
+    }
+
+    desc
+}
+
+fn extract_packed_image_bytes<'a>(bf: &BlendFile<'a>, im_idx: usize) -> Option<&'a [u8]> {
+    let im_blk = bf.block_at(im_idx)?;
+    let ib = bf.block_bytes(im_blk);
+    let is = im_blk.sdna_nr;
+    let pf_s = bf.find_struct(b"PackedFile")?;
+
+    let mut pf_ptr = bf.field_ptr(ib, 0, is, b"packedfile").unwrap_or(0);
+    if pf_ptr == 0 {
+        let ipf_first = bf.field_listbase_first(ib, 0, is, b"packedfiles").unwrap_or(0);
+        if ipf_first != 0 {
+            if let (Some(ipf_s), Some(ipf_blk)) = (
+                bf.find_struct(b"ImagePackedFile"),
+                bf.find_data_block_scoped(im_idx, ipf_first),
+            ) {
+                let ipfb = bf.block_bytes(ipf_blk);
+                let ipfs = if ipf_blk.sdna_nr > 0 { ipf_blk.sdna_nr } else { ipf_s };
+                pf_ptr = bf.field_ptr(ipfb, 0, ipfs, b"packedfile").unwrap_or(0);
+            }
+        }
+    }
+    if pf_ptr == 0 {
+        return None;
+    }
+    let pf_blk = bf.find_data_block_scoped(im_idx, pf_ptr)?;
+    let pfb = bf.block_bytes(pf_blk);
+    let pfs = if pf_blk.sdna_nr > 0 { pf_blk.sdna_nr } else { pf_s };
+    let size = bf.field_i64(pfb, 0, pfs, b"size").unwrap_or(0);
+    let data_ptr = bf.field_ptr(pfb, 0, pfs, b"data").unwrap_or(0);
+    if size <= 0 || data_ptr == 0 {
+        return None;
+    }
+    let dblk = bf.find_data_block_scoped(im_idx, data_ptr)?;
+    let db = bf.block_bytes(dblk);
+    if (size as usize) > db.len() {
+        return None;
+    }
+    Some(&db[..(size as usize)])
+}
+
+fn normalize_blend_path(raw: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i: usize = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        out.push(if b == b'\\' { b'/' } else { b });
+        i += 1;
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(s) => String::from(s),
+        Err(_) => String::new(),
+    }
+}
+
+fn join_dir_rel(dir: &str, rel: &str) -> String {
+    if dir.is_empty() || dir == "." {
+        String::from(rel)
+    } else if dir.ends_with('/') {
+        let mut s = String::from(dir);
+        s.push_str(rel);
+        s
+    } else {
+        let mut s = String::from(dir);
+        s.push('/');
+        s.push_str(rel);
+        s
+    }
+}
+
+fn path_basename(p: &str) -> &str {
+    let pb = p.as_bytes();
+    let mut i = pb.len();
+    while i > 0 {
+        i -= 1;
+        if i < pb.len() && pb[i] == b'/' {
+            let next = i.saturating_add(1);
+            if next <= p.len() && p.is_char_boundary(next) {
+                return &p[next..];
+            }
+            return p;
+        }
+    }
+    p
+}
+
+#[unconfined]
+fn read_external_image_bytes(raw_name: &[u8], base_dir: &str) -> Option<Vec<u8>> {
+    let norm = normalize_blend_path(raw_name);
+    if norm.is_empty() {
+        return None;
+    }
+    if let Some(rel) = norm.strip_prefix("//") {
+        let joined = join_dir_rel(base_dir, rel);
+        if let Ok(b) = fs::read(joined.as_str()) {
+            return Some(b);
+        }
+        let base_only = join_dir_rel(base_dir, path_basename(rel));
+        return fs::read(base_only.as_str()).ok();
+    }
+    if let Ok(b) = fs::read(norm.as_str()) {
+        return Some(b);
+    }
+    let fallback = join_dir_rel(base_dir, path_basename(norm.as_str()));
+    fs::read(fallback.as_str()).ok()
+}
+
+fn decode_blend_image_range(
+    jobs: &[Option<Vec<u8>>],
+    start: usize,
+    end: usize,
+    workers: usize,
+) -> Vec<Option<Image>>
+    requires range_ok { start ≤ end }
+{
+    let count = end.saturating_sub(start);
+    if workers <= 1 || count <= 1 {
+        let mut out: Vec<Option<Image>> = Vec::with_capacity(count);
+        let mut i = start;
+        while i < end {
+            if i < jobs.len() {
+                match jobs[i] {
+                    Some(ref bytes) => {
+                        match decode_image(bytes.as_slice()) {
+                            Ok(img) => out.push(Some(img)),
+                            Err(_) => out.push(None),
+                        }
+                    }
+                    None => out.push(None),
+                }
+            } else {
+                out.push(None);
+            }
+            i += 1;
+        }
+        return out;
+    }
+    let mid = start + count / 2;
+    let lw = workers / 2;
+    let rw = workers - lw;
+    let (mut left, mut right) = thread::join(
+        move || decode_blend_image_range(jobs, start, mid, lw),
+        move || decode_blend_image_range(jobs, mid, end, rw),
+    );
+    left.append(&mut right);
+    left
+}
+
+fn sample_channel_nn(img: &Image, x: usize, y: usize, out_w: usize, out_h: usize, ch: u8) -> u8 {
+    if img.width == 0 || img.height == 0 || out_w == 0 || out_h == 0 {
+        return 255;
+    }
+    let sx = if img.width == out_w { x } else { (x.saturating_mul(img.width)) / out_w };
+    let sy = if img.height == out_h { y } else { (y.saturating_mul(img.height)) / out_h };
+    let cx = if sx < img.width { sx } else { img.width - 1 };
+    let cy = if sy < img.height { sy } else { img.height - 1 };
+    let idx = (cy.saturating_mul(img.width).saturating_add(cx)).saturating_mul(4);
+    let c = if ch < 4 { ch as usize } else { 0 };
+    if idx.saturating_add(c) < img.pixels.len() {
+        img.pixels[idx + c]
+    } else {
+        255
+    }
+}
+
+fn pack_orm_texture(
+    images: &[Option<Image>],
+    ao_b: Option<TexBind>,
+    rough_b: Option<TexBind>,
+    metal_b: Option<TexBind>,
+) -> Option<Texture> {
+    let ref_img = match rough_b {
+        Some(b) if b.img_id < images.len() => images[b.img_id].as_ref(),
+        _ => match metal_b {
+            Some(b) if b.img_id < images.len() => images[b.img_id].as_ref(),
+            _ => match ao_b {
+                Some(b) if b.img_id < images.len() => images[b.img_id].as_ref(),
+                _ => None,
+            },
+        },
+    }?;
+    let w = ref_img.width;
+    let h = ref_img.height;
+    let total = w.checked_mul(h)?.checked_mul(4)?;
+    let mut pixels: Vec<u8> = Vec::with_capacity(total);
+    let mut y: usize = 0;
+    while y < h {
+        let mut x: usize = 0;
+        while x < w {
+            let rv = match ao_b {
+                Some(b) if b.img_id < images.len() => match images[b.img_id] {
+                    Some(ref im) => sample_channel_nn(im, x, y, w, h, b.channel),
+                    None => 255,
+                },
+                _ => 255,
+            };
+            let gv = match rough_b {
+                Some(b) if b.img_id < images.len() => match images[b.img_id] {
+                    Some(ref im) => sample_channel_nn(im, x, y, w, h, b.channel),
+                    None => 255,
+                },
+                _ => 255,
+            };
+            let bv = match metal_b {
+                Some(b) if b.img_id < images.len() => match images[b.img_id] {
+                    Some(ref im) => sample_channel_nn(im, x, y, w, h, b.channel),
+                    None => 255,
+                },
+                _ => 255,
+            };
+            pixels.push(rv);
+            pixels.push(gv);
+            pixels.push(bv);
+            pixels.push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    Some(Texture {
+        width: w,
+        height: h,
+        pixels,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    })
+}
+
+fn ensure_raw_texture(
+    img_id: usize,
+    decoded: &mut [Option<Image>],
+    cached_tex: &mut [Option<usize>],
+    textures: &mut Vec<Texture>,
+) -> Option<usize> {
+    if img_id >= decoded.len() || img_id >= cached_tex.len() {
+        return None;
+    }
+    if let Some(tid) = cached_tex[img_id] {
+        return Some(tid);
+    }
+    let img = decoded[img_id].as_ref()?;
+    let mut copy_px: Vec<u8> = Vec::with_capacity(img.pixels.len());
+    copy_px.extend_from_slice(img.pixels.as_slice());
+    let tid = textures.len();
+    textures.push(Texture {
+        width: img.width,
+        height: img.height,
+        pixels: copy_px,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    });
+    cached_tex[img_id] = Some(tid);
+    Some(tid)
+}
+
+fn finalize_materials(
+    descs: &[BlendMatDesc],
+    decoded: &mut [Option<Image>],
+) -> (Vec<Material>, Vec<Texture>) {
+    let mut textures: Vec<Texture> = Vec::new();
+    let mut cached_tex: Vec<Option<usize>> = Vec::with_capacity(decoded.len());
+    cached_tex.resize(decoded.len(), None);
+    let mut materials: Vec<Material> = Vec::with_capacity(descs.len());
+
+    let mut i: usize = 0;
+    while i < descs.len() {
+        let d = descs[i];
+        let mut mat = default_material();
+        mat.base_color_factor = d.base_color_factor;
+        mat.metallic_factor = d.metallic_factor;
+        mat.roughness_factor = d.roughness_factor;
+        mat.normal_scale = d.normal_scale;
+        mat.emissive_factor = d.emissive_factor;
+        mat.alpha_mode = d.alpha_mode;
+        mat.alpha_cutoff = d.alpha_cutoff;
+
+        if let Some(b) = d.base_color_bind {
+            mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+        }
+        if let Some(b) = d.normal_bind {
+            mat.normal_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+        }
+        if let Some(b) = d.emissive_bind {
+            mat.emissive_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+        }
+
+        // Handle Metallic / Roughness / Occlusion (direct glTF ORM reuse or channel repack).
+        let can_direct_mr = match (d.roughness_bind, d.metallic_bind) {
+            (Some(rb), Some(mb)) => rb.img_id == mb.img_id && rb.channel == 1 && mb.channel == 2,
+            (Some(rb), None) => rb.channel == 1 || rb.channel == 4,
+            (None, Some(mb)) => mb.channel == 2 || mb.channel == 4,
+            (None, None) => false,
+        };
+        if can_direct_mr {
+            let mr_id = match d.roughness_bind {
+                Some(rb) => rb.img_id,
+                None => match d.metallic_bind {
+                    Some(mb) => mb.img_id,
+                    None => 0,
+                },
+            };
+            mat.metallic_roughness_tex = ensure_raw_texture(mr_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            if let Some(ab) = d.occlusion_bind {
+                if ab.img_id == mr_id && ab.channel == 0 {
+                    mat.occlusion_tex = mat.metallic_roughness_tex;
+                } else if ab.channel == 0 || ab.channel == 4 {
+                    mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+                } else if let Some(pt) = pack_orm_texture(decoded, Some(ab), None, None) {
+                    let tid = textures.len();
+                    textures.push(pt);
+                    mat.occlusion_tex = Some(tid);
+                }
+            }
+        } else if d.roughness_bind.is_some() || d.metallic_bind.is_some() {
+            if let Some(pt) = pack_orm_texture(decoded, d.occlusion_bind, d.roughness_bind, d.metallic_bind) {
+                let tid = textures.len();
+                textures.push(pt);
+                mat.metallic_roughness_tex = Some(tid);
+                if d.occlusion_bind.is_some() {
+                    mat.occlusion_tex = Some(tid);
+                }
+            }
+        } else if let Some(ab) = d.occlusion_bind {
+            if ab.channel == 0 || ab.channel == 4 {
+                mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            } else if let Some(pt) = pack_orm_texture(decoded, Some(ab), None, None) {
+                let tid = textures.len();
+                textures.push(pt);
+                mat.occlusion_tex = Some(tid);
+            }
+        }
+
+        materials.push(mat);
+        i += 1;
+    }
+
+    (materials, textures)
+}
+
+fn read_slot_materials(
+    bf: &BlendFile<'_>,
+    ob_idx: usize,
+    me_idx: usize,
+    mat_ptrs: &mut Vec<u64>,
+    mat_descs: &mut Vec<BlendMatDesc>,
+    img_ptrs: &mut Vec<u64>,
+) -> Vec<usize> {
+    let ob_blk = match bf.block_at(ob_idx) {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let obb = bf.block_bytes(ob_blk);
+    let obs = ob_blk.sdna_nr;
+    let me_blk = match bf.block_at(me_idx) {
+        Some(b) => b,
+        None => return Vec::new(),
+    };
+    let meb = bf.block_bytes(me_blk);
+    let mes = me_blk.sdna_nr;
+
+    let me_tot = bf.field_i64(meb, 0, mes, b"totcol").unwrap_or(0);
+    let ob_tot = bf.field_i64(obb, 0, obs, b"totcol").unwrap_or(0);
+    let tot = if me_tot > ob_tot { me_tot } else { ob_tot };
+    if tot <= 0 {
+        return Vec::new();
+    }
+    let me_mat_arr_p = bf.field_ptr(meb, 0, mes, b"mat").unwrap_or(0);
+    let ob_mat_arr_p = bf.field_ptr(obb, 0, obs, b"mat").unwrap_or(0);
+    let ob_mb_p = bf.field_ptr(obb, 0, obs, b"matbits").unwrap_or(0);
+
+    let me_mat_b = bf.find_data_block_scoped(me_idx, me_mat_arr_p).map(|b| bf.block_bytes(b));
+    let ob_mat_b = bf.find_data_block_scoped(ob_idx, ob_mat_arr_p).map(|b| bf.block_bytes(b));
+    let ob_mb_b = bf.find_data_block_scoped(ob_idx, ob_mb_p).map(|b| bf.block_bytes(b));
+
+    let ptr_sz = bf.header.ptr_size;
+    let mut slots: Vec<usize> = Vec::with_capacity(tot as usize);
+    let mut si: usize = 0;
+    while si < (tot as usize) && si < 1024 {
+        let use_ob = match ob_mb_b {
+            Some(mb) if si < mb.len() => mb[si] != 0,
+            _ => false,
+        };
+        let ptr_off = si.saturating_mul(ptr_sz);
+        let mut ma_ptr: u64 = 0;
+        if use_ob {
+            if let Some(om) = ob_mat_b {
+                ma_ptr = bf.read_ptr(om, ptr_off).unwrap_or(0);
+            }
+        }
+        if ma_ptr == 0 {
+            if let Some(mm) = me_mat_b {
+                ma_ptr = bf.read_ptr(mm, ptr_off).unwrap_or(0);
+            }
+        }
+        if ma_ptr == 0 && !use_ob {
+            if let Some(om) = ob_mat_b {
+                ma_ptr = bf.read_ptr(om, ptr_off).unwrap_or(0);
+            }
+        }
+
+        let mut assigned: usize = 0;
+        if ma_ptr != 0 {
+            let mut found: Option<usize> = None;
+            let mut mi: usize = 0;
+            while mi < mat_ptrs.len() {
+                if mat_ptrs[mi] == ma_ptr {
+                    found = Some(mi);
+                    break;
+                }
+                mi += 1;
+            }
+            match found {
+                Some(idx) => assigned = idx,
+                None => {
+                    if let Some(ma_idx) = bf.find_id_block_idx(ma_ptr, CODE_MA) {
+                        let desc = parse_material_desc(bf, ma_idx, img_ptrs);
+                        assigned = mat_descs.len();
+                        mat_ptrs.push(ma_ptr);
+                        mat_descs.push(desc);
+                    }
+                }
+            }
+        }
+        slots.push(assigned);
+        si += 1;
+    }
+    slots
+}
+
+fn append_blend_mesh(
+    bf: &BlendFile<'_>,
+    me_idx: usize,
+    world: &Mat4,
+    slot_mats: &[usize],
+    default_mat_id: usize,
+    positions: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    tangents: &mut Vec<Vec4>,
+    triangles: &mut Vec<Triangle>,
+) {
+    let me_blk = match bf.block_at(me_idx) {
+        Some(b) => b,
+        None => return,
+    };
+    let mb = bf.block_bytes(me_blk);
+    let ms = me_blk.sdna_nr;
+    let totvert_i = bf.field_i64(mb, 0, ms, b"totvert").unwrap_or(0);
+    let totpoly_i = bf.field_i64(mb, 0, ms, b"totpoly").unwrap_or(0);
+    let totloop_i = bf.field_i64(mb, 0, ms, b"totloop").unwrap_or(0);
+    if totvert_i <= 0 || totpoly_i <= 0 || totloop_i <= 0 {
+        return;
+    }
+    let totvert = totvert_i as usize;
+    let totpoly = totpoly_i as usize;
+    let totloop = totloop_i as usize;
+
+    let layers = extract_mesh_layers(bf, me_idx, me_blk);
+    let (pos_bytes, is_mvert) = match layers.positions {
+        Some(v) => v,
+        None => return,
+    };
+    let (cv_bytes, cv_stride, cv_off) = match layers.corner_verts {
+        Some(v) => v,
+        None => return,
+    };
+    let vstride: usize = if is_mvert {
+        bf.find_struct(b"MVert").map(|s| bf.struct_size(s)).unwrap_or(16)
+    } else {
+        12
+    };
+    if vstride < 12 || cv_stride < 4 {
+        return;
+    }
+
+    let neg_det = mat4_det3(world) < 0.0;
+    let mut local_pos: Vec<Vec3> = Vec::with_capacity(totvert);
+    let mut vi: usize = 0;
+    while vi < totvert {
+        let off = match vi.checked_mul(vstride) {
+            Some(v) => v,
+            None => return,
+        };
+        let off4 = match off.checked_add(4) { Some(v) => v, None => return };
+        let off8 = match off.checked_add(8) { Some(v) => v, None => return };
+        let px = match bf.read_f32(pos_bytes, off) { Some(v) => v, None => return };
+        let py = match bf.read_f32(pos_bytes, off4) { Some(v) => v, None => return };
+        let pz = match bf.read_f32(pos_bytes, off8) { Some(v) => v, None => return };
+        let wp = match transform_point(world, Vec3 { x: px, y: py, z: pz }) {
+            Some(v) => v,
+            None => return,
+        };
+        local_pos.push(wp);
+        vi += 1;
+    }
+
+    let mut smooth_tris: Vec<Triangle> = Vec::new();
+    let mut flat_tris: Vec<(usize, usize, usize, Vec2, Vec2, Vec2, usize)> = Vec::new();
+
+    let mut fi: usize = 0;
+    while fi < totpoly {
+        let (loopstart, plen, mat_nr_i, is_flat) = match layers.poly_offsets {
+            Some(po) => {
+                let s_off = match fi.checked_mul(4) { Some(v) => v, None => break };
+                let e_off = match s_off.checked_add(4) { Some(v) => v, None => break };
+                let ls = match bf.read_i32(po, s_off) { Some(v) if v >= 0 => v as usize, _ => break };
+                let le = match bf.read_i32(po, e_off) { Some(v) if v >= 0 => v as usize, _ => break };
+                if le < ls || le > totloop {
+                    fi += 1;
+                    continue;
+                }
+                let mat_nr: i32 = match layers.mat_indices {
+                    Some((mi_b, is_s)) => {
+                        let mo = if is_s { 0 } else { fi.saturating_mul(4) };
+                        bf.read_i32(mi_b, mo).unwrap_or(0)
+                    }
+                    None => 0,
+                };
+                let sharp = match layers.sharp_faces {
+                    Some((sf_b, is_s)) => {
+                        let so = if is_s { 0 } else { fi };
+                        if so < sf_b.len() { sf_b[so] != 0 } else { false }
+                    }
+                    None => false,
+                };
+                (ls, le - ls, mat_nr, sharp)
+            }
+            None => match layers.mpolys {
+                Some((mp_b, sz, ls_o, tl_o, mn_o, fl_o)) => {
+                    let base = match fi.checked_mul(sz) { Some(v) => v, None => break };
+                    let o_ls = match base.checked_add(ls_o) { Some(v) => v, None => break };
+                    let o_tl = match base.checked_add(tl_o) { Some(v) => v, None => break };
+                    let o_mn = match base.checked_add(mn_o) { Some(v) => v, None => break };
+                    let o_fl = match base.checked_add(fl_o) { Some(v) => v, None => break };
+                    let ls = match bf.read_i32(mp_b, o_ls) { Some(v) if v >= 0 => v as usize, _ => break };
+                    let tl = match bf.read_i32(mp_b, o_tl) { Some(v) if v >= 0 => v as usize, _ => break };
+                    if ls > totloop || totloop - ls < tl {
+                        fi += 1;
+                        continue;
+                    }
+                    let mn = match crate::blend_sdna::read_i16_e(mp_b, o_mn, bf.header.big_endian) {
+                        Some(v) => v as i32,
+                        None => 0,
+                    };
+                    let fl = if o_fl < mp_b.len() { mp_b[o_fl] } else { 0 };
+                    // Legacy MPoly: ME_SMOOTH = 1; bit unset => flat face.
+                    (ls, tl, mn, (fl & 1) == 0)
+                }
+                None => break,
+            },
+        };
+
+        let mat_id = if mat_nr_i >= 0 && (mat_nr_i as usize) < slot_mats.len() {
+            slot_mats[mat_nr_i as usize]
+        } else {
+            default_mat_id
+        };
+
+        if plen >= 3 {
+            let mut k: usize = 1;
+            while k < plen && plen - k > 1 {
+                let c0 = loopstart;
+                let (c1, c2) = if neg_det {
+                    (loopstart.saturating_add(k).saturating_add(1), loopstart.saturating_add(k))
+                } else {
+                    (loopstart.saturating_add(k), loopstart.saturating_add(k).saturating_add(1))
+                };
+                let o0 = c0.saturating_mul(cv_stride).saturating_add(cv_off);
+                let o1 = c1.saturating_mul(cv_stride).saturating_add(cv_off);
+                let o2 = c2.saturating_mul(cv_stride).saturating_add(cv_off);
+                let v0 = bf.read_i32(cv_bytes, o0).unwrap_or(-1);
+                let v1 = bf.read_i32(cv_bytes, o1).unwrap_or(-1);
+                let v2 = bf.read_i32(cv_bytes, o2).unwrap_or(-1);
+                if v0 >= 0 && v1 >= 0 && v2 >= 0
+                    && (v0 as usize) < local_pos.len()
+                    && (v1 as usize) < local_pos.len()
+                    && (v2 as usize) < local_pos.len()
+                {
+                    let uv0 = read_blend_uv(bf, &layers, c0);
+                    let uv1 = read_blend_uv(bf, &layers, c1);
+                    let uv2 = read_blend_uv(bf, &layers, c2);
+                    if is_flat {
+                        flat_tris.push((v0 as usize, v1 as usize, v2 as usize, uv0, uv1, uv2, mat_id));
+                    } else {
+                        smooth_tris.push(Triangle {
+                            i0: v0 as usize,
+                            i1: v1 as usize,
+                            i2: v2 as usize,
+                            uv0,
+                            uv1,
+                            uv2,
+                            material_id: mat_id,
+                        });
+                    }
+                }
+                k += 1;
+            }
+        }
+        fi += 1;
+    }
+
+    if !smooth_tris.is_empty() {
+        let smooth_norms = compute_smooth_normals(local_pos.as_slice(), smooth_tris.as_slice());
+        let base_v = positions.len();
+        let mut i: usize = 0;
+        while i < local_pos.len() && i < smooth_norms.len() {
+            positions.push(local_pos[i]);
+            normals.push(smooth_norms[i]);
+            tangents.push(vec4_zero());
+            i += 1;
+        }
+        let vlen = positions.len();
+        let mut ti: usize = 0;
+        while ti < smooth_tris.len() {
+            let st = smooth_tris[ti];
+            if let (Some(g0), Some(g1), Some(g2)) = (
+                base_v.checked_add(st.i0),
+                base_v.checked_add(st.i1),
+                base_v.checked_add(st.i2),
+            ) {
+                if g0 < vlen && g1 < vlen && g2 < vlen {
+                    triangles.push(Triangle {
+                        i0: g0,
+                        i1: g1,
+                        i2: g2,
+                        uv0: st.uv0,
+                        uv1: st.uv1,
+                        uv2: st.uv2,
+                        material_id: st.material_id,
+                    });
+                }
+            }
+            ti += 1;
+        }
+    }
+
+    let mut fti: usize = 0;
+    while fti < flat_tris.len() {
+        let (v0, v1, v2, uv0, uv1, uv2, mat_id) = flat_tris[fti];
+        if v0 < local_pos.len() && v1 < local_pos.len() && v2 < local_pos.len() {
+            let p0 = local_pos[v0];
+            let p1 = local_pos[v1];
+            let p2 = local_pos[v2];
+            let fnrm = match (
+                vec3f64_sub(vec3_to_f64(p1), vec3_to_f64(p0)),
+                vec3f64_sub(vec3_to_f64(p2), vec3_to_f64(p0)),
+            ) {
+                (Some(e1), Some(e2)) => match vec3f64_cross(e1, e2) {
+                    Some(c) => vec3f64_normalize_or(c, vec3_default_up()),
+                    None => vec3_default_up(),
+                },
+                _ => vec3_default_up(),
+            };
+            let b = positions.len();
+            positions.push(p0);
+            positions.push(p1);
+            positions.push(p2);
+            normals.push(fnrm);
+            normals.push(fnrm);
+            normals.push(fnrm);
+            tangents.push(vec4_zero());
+            tangents.push(vec4_zero());
+            tangents.push(vec4_zero());
+            triangles.push(Triangle {
+                i0: b,
+                i1: b + 1,
+                i2: b + 2,
+                uv0,
+                uv1,
+                uv2,
+                material_id: mat_id,
+            });
+        }
+        fti += 1;
+    }
+}
+
+fn read_blend_uv(bf: &BlendFile<'_>, layers: &MeshLayers<'_>, ci: usize) -> Vec2 {
+    match layers.uvs {
+        Some((ub, us, uo)) => {
+            let base = ci.saturating_mul(us).saturating_add(uo);
+            let u = bf.read_f32(ub, base).unwrap_or(0.0);
+            let v_bl = bf.read_f32(ub, base.saturating_add(4)).unwrap_or(0.0);
+            let v = f64_to_finite_f32(f64_sub(1.0, FloatCast::cast(v_bl))).unwrap_or(0.0);
+            Vec2 { u, v }
+        }
+        None => vec2_zero(),
+    }
+}
+
+fn finish_blend_mesh(
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    tangents: Vec<Vec4>,
+    triangles: Vec<Triangle>,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    if positions.is_empty() || normals.len() != positions.len() {
+        return Err(ParseError::EmptyInput);
+    }
+    let vlen = positions.len();
+    let mut checked_tris: Vec<Triangle> = Vec::with_capacity(triangles.len());
+    let mut ti: usize = 0;
+    while ti < triangles.len() {
+        let tr = triangles[ti];
+        push_blend_tri_checked(
+            &mut checked_tris,
+            vlen,
+            tr.i0,
+            tr.i1,
+            tr.i2,
+            tr.uv0,
+            tr.uv1,
+            tr.uv2,
+            tr.material_id,
+        )?;
+        ti += 1;
+    }
+    Ok(Mesh {
+        positions,
+        normals,
+        tangents,
+        triangles: checked_tris,
+        materials,
+        textures,
+    })
+}
+
+fn extract_scene_refs(
+    bf: &BlendFile<'_>,
+) -> (Vec<Vec3>, Vec<Vec3>, Vec<Vec4>, Vec<Triangle>, Vec<BlendMatDesc>, Vec<u64>) {
+    let obj_indices = collect_scene_objects(bf);
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut tangents: Vec<Vec4> = Vec::new();
+    let mut triangles: Vec<Triangle> = Vec::new();
+
+    let mut mat_ptrs: Vec<u64> = Vec::new();
+    let mut mat_descs: Vec<BlendMatDesc> = Vec::new();
+    mat_descs.push(BlendMatDesc::default_desc());
+    mat_ptrs.push(0);
+    let mut img_ptrs: Vec<u64> = Vec::new();
+
+    let mut oi: usize = 0;
+    while oi < obj_indices.len() {
+        let ob_idx = obj_indices[oi];
+        let ob_blk = match bf.block_at(ob_idx) {
+            Some(b) => b,
+            None => {
+                oi += 1;
+                continue;
+            }
+        };
+        let ob = bf.block_bytes(ob_blk);
+        let os = ob_blk.sdna_nr;
+        let ob_type = bf.field_i64(ob, 0, os, b"type").unwrap_or(-1);
+        let restrict = bf.field_i64(ob, 0, os, b"restrictflag").unwrap_or(0);
+        if ob_type == OB_MESH && (restrict & RESTRICT_RENDER) == 0 {
+            let data_ptr = bf.field_ptr(ob, 0, os, b"data").unwrap_or(0);
+            if let Some(me_idx) = bf.find_id_block_idx(data_ptr, CODE_ME) {
+                let world = object_world_matrix(bf, ob_idx);
+                let slots = read_slot_materials(
+                    bf,
+                    ob_idx,
+                    me_idx,
+                    &mut mat_ptrs,
+                    &mut mat_descs,
+                    &mut img_ptrs,
+                );
+                append_blend_mesh(
+                    bf,
+                    me_idx,
+                    &world,
+                    slots.as_slice(),
+                    0,
+                    &mut positions,
+                    &mut normals,
+                    &mut tangents,
+                    &mut triangles,
+                );
+            }
+        }
+        oi += 1;
+    }
+
+    (positions, normals, tangents, triangles, mat_descs, img_ptrs)
+}
+
+fn decode_and_finalize(
+    mat_descs: &[BlendMatDesc],
+    img_jobs: Vec<Option<Vec<u8>>>,
+    threads: usize,
+) -> (Vec<Material>, Vec<Texture>) {
+    let mut decoded = if img_jobs.is_empty() {
+        Vec::new()
+    } else {
+        let req_w = if threads < 1 { 1 } else { threads };
+        let workers = if req_w < img_jobs.len() { req_w } else { img_jobs.len() };
+        decode_blend_image_range(img_jobs.as_slice(), 0, img_jobs.len(), workers)
+    };
+    finalize_materials(mat_descs, decoded.as_mut_slice())
+}
+
+/// Parses a Blender `.blend` file (uncompressed, Gzip, or Zstd) using only packed textures.
+pub fn parse_blend(bytes: &[u8]) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    let buf = decompress_blend(bytes, 1)?;
+    let bf = parse_blend_file(buf.as_slice())?;
+    let (positions, normals, tangents, triangles, mat_descs, img_ptrs) = extract_scene_refs(&bf);
+    let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
+    let mut ii: usize = 0;
+    while ii < img_ptrs.len() {
+        let mut job: Option<Vec<u8>> = None;
+        if let Some(im_idx) = bf.find_id_block_idx(img_ptrs[ii], CODE_IM) {
+            if let Some(packed) = extract_packed_image_bytes(&bf, im_idx) {
+                let mut owned: Vec<u8> = Vec::with_capacity(packed.len());
+                owned.extend_from_slice(packed);
+                job = Some(owned);
+            }
+        }
+        img_jobs.push(job);
+        ii += 1;
+    }
+    let (materials, textures) = decode_and_finalize(mat_descs.as_slice(), img_jobs, 1);
+    finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)
+}
+
+/// Parses a Blender `.blend` file with parallel Zstd/image decoding and optional external
+/// texture loading relative to `base_dir` (`//...` paths and absolute paths).
+#[unconfined]
+pub fn parse_blend_with_options(
+    bytes: &[u8],
+    base_dir: Option<&str>,
+    threads: usize,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    let buf = decompress_blend(bytes, threads)?;
+    let bf = parse_blend_file(buf.as_slice())?;
+    let (positions, normals, tangents, triangles, mat_descs, img_ptrs) = extract_scene_refs(&bf);
+    let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
+    let mut ii: usize = 0;
+    while ii < img_ptrs.len() {
+        let mut job: Option<Vec<u8>> = None;
+        if let Some(im_idx) = bf.find_id_block_idx(img_ptrs[ii], CODE_IM) {
+            if let Some(packed) = extract_packed_image_bytes(&bf, im_idx) {
+                let mut owned: Vec<u8> = Vec::with_capacity(packed.len());
+                owned.extend_from_slice(packed);
+                job = Some(owned);
+            } else if let Some(bdir) = base_dir {
+                if let Some(im_blk) = bf.block_at(im_idx) {
+                    let raw_name = bf.field_cstr(bf.block_bytes(im_blk), 0, im_blk.sdna_nr, b"name");
+                    job = read_external_image_bytes(raw_name, bdir);
+                }
+            }
+        }
+        img_jobs.push(job);
+        ii += 1;
+    }
+    let (materials, textures) = decode_and_finalize(mat_descs.as_slice(), img_jobs, threads);
+    finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)
+}

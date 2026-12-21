@@ -1,0 +1,970 @@
+//! Blender `.blend` container decompression, header/BHead parser, and SDNA reader.
+//!
+//! Supports classic 12-byte headers (Blender 2.8–4.5, `BHead` 20/24B) and Blender 5.x
+//! 17-byte headers (`BLENDER17-01v05xx`, `LargeBHead8` 32B), little- and big-endian,
+//! uncompressed / Gzip (`img_dec`) / single-, multi-frame & seekable Zstd (`zstd_dec`).
+
+use img_dec::decompress_gzip;
+use zstd_dec::decompress_zstd_with_threads;
+
+use crate::types::{ParseError, Vec3};
+
+pub(crate) const MAX_BLEND_DECOMPRESSED: usize = 512 * 1024 * 1024;
+const MAX_DNA_ITEMS: usize = 262_144;
+const MAX_STRUCT_FIELDS: usize = 4_096;
+
+pub(crate) const CODE_ENDB: [u8; 4] = [b'E', b'N', b'D', b'B'];
+pub(crate) const CODE_DNA1: [u8; 4] = [b'D', b'N', b'A', b'1'];
+pub(crate) const CODE_DATA: [u8; 4] = [b'D', b'A', b'T', b'A'];
+pub(crate) const CODE_SC: [u8; 4] = [b'S', b'C', 0, 0];
+pub(crate) const CODE_OB: [u8; 4] = [b'O', b'B', 0, 0];
+pub(crate) const CODE_ME: [u8; 4] = [b'M', b'E', 0, 0];
+pub(crate) const CODE_MA: [u8; 4] = [b'M', b'A', 0, 0];
+pub(crate) const CODE_IM: [u8; 4] = [b'I', b'M', 0, 0];
+
+#[derive(Drop)]
+pub(crate) enum BlendBuf<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> BlendBuf<'a> {
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        match self {
+            BlendBuf::Borrowed(s) => s,
+            BlendBuf::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+pub(crate) fn is_zstd_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 4 {
+        return false;
+    }
+    if bytes[0] == 0x28 && bytes[1] == 0xb5 && bytes[2] == 0x2f && bytes[3] == 0xfd {
+        return true;
+    }
+    bytes[0] >= 0x50 && bytes[0] <= 0x5f && bytes[1] == 0x2a && bytes[2] == 0x4d && bytes[3] == 0x18
+}
+
+pub(crate) fn is_gzip_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b
+}
+
+pub(crate) fn is_blender_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 7
+        && bytes[0] == b'B'
+        && bytes[1] == b'L'
+        && bytes[2] == b'E'
+        && bytes[3] == b'N'
+        && bytes[4] == b'D'
+        && bytes[5] == b'E'
+        && bytes[6] == b'R'
+}
+
+pub(crate) fn decompress_blend<'a>(bytes: &'a [u8], threads: usize) -> Result<BlendBuf<'a>, ParseError> {
+    if bytes.is_empty() {
+        return Err(ParseError::EmptyInput);
+    }
+    if is_blender_magic(bytes) {
+        return Ok(BlendBuf::Borrowed(bytes));
+    }
+    if is_gzip_magic(bytes) {
+        let raw = decompress_gzip(bytes, MAX_BLEND_DECOMPRESSED)
+            .map_err(|_| ParseError::MalformedData)?;
+        if !is_blender_magic(raw.as_slice()) {
+            return Err(ParseError::InvalidHeader);
+        }
+        return Ok(BlendBuf::Owned(raw));
+    }
+    if is_zstd_magic(bytes) {
+        let raw = decompress_zstd_with_threads(bytes, MAX_BLEND_DECOMPRESSED, threads)
+            .map_err(|_| ParseError::MalformedData)?;
+        if !is_blender_magic(raw.as_slice()) {
+            return Err(ParseError::InvalidHeader);
+        }
+        return Ok(BlendBuf::Owned(raw));
+    }
+    Err(ParseError::UnsupportedFormat)
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct BlendHeader {
+    pub header_len: usize,
+    pub ptr_size: usize,
+    pub big_endian: bool,
+    pub large_bhead: bool,
+    pub version: u32,
+}
+
+fn parse_ascii_digits_u32(bytes: &[u8]) -> Option<u32> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let mut val: u32 = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return None;
+        }
+        val = val.checked_mul(10)?.checked_add((b - b'0') as u32)?;
+        i += 1;
+    }
+    Some(val)
+}
+
+pub(crate) fn parse_blend_header(raw: &[u8]) -> Result<BlendHeader, ParseError> {
+    if raw.len() < 12 || !is_blender_magic(raw) {
+        return Err(ParseError::InvalidHeader);
+    }
+    let b7 = raw[7];
+    if b7 == b'_' || b7 == b'-' {
+        let ptr_size: usize = if b7 == b'-' { 8 } else { 4 };
+        let big_endian = match raw[8] {
+            b'v' => false,
+            b'V' => true,
+            _ => return Err(ParseError::InvalidHeader),
+        };
+        let version = parse_ascii_digits_u32(&raw[9..12]).ok_or(ParseError::InvalidHeader)?;
+        Ok(BlendHeader {
+            header_len: 12,
+            ptr_size,
+            big_endian,
+            large_bhead: false,
+            version,
+        })
+    } else if b7 >= b'0' && b7 <= b'9' {
+        // Blender 5.x format: "BLENDER" + 2-digit hdr_len + ('-'|'_') + 2-digit fmt_ver + ('v'|'V') + 4-digit version
+        if raw.len() < 17 {
+            return Err(ParseError::InvalidHeader);
+        }
+        let hdr_len = parse_ascii_digits_u32(&raw[7..9]).ok_or(ParseError::InvalidHeader)? as usize;
+        if hdr_len < 17 || hdr_len > 64 || hdr_len > raw.len() {
+            return Err(ParseError::InvalidHeader);
+        }
+        let ptr_size: usize = match raw[9] {
+            b'-' => 8,
+            b'_' => 4,
+            _ => return Err(ParseError::InvalidHeader),
+        };
+        let _fmt_ver = parse_ascii_digits_u32(&raw[10..12]).ok_or(ParseError::InvalidHeader)?;
+        let big_endian = match raw[12] {
+            b'v' => false,
+            b'V' => true,
+            _ => return Err(ParseError::InvalidHeader),
+        };
+        let version = parse_ascii_digits_u32(&raw[13..17]).ok_or(ParseError::InvalidHeader)?;
+        if ptr_size != 8 {
+            return Err(ParseError::UnsupportedFormat);
+        }
+        Ok(BlendHeader {
+            header_len: hdr_len,
+            ptr_size,
+            big_endian,
+            large_bhead: true,
+            version,
+        })
+    } else {
+        Err(ParseError::InvalidHeader)
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct BHeadBlock {
+    pub code: [u8; 4],
+    pub sdna_nr: usize,
+    pub old: u64,
+    pub data_off: usize,
+    pub data_len: usize,
+    pub nr: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct PtrEntry {
+    old: u64,
+    block_idx: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct StrSpan {
+    pub off: usize,
+    pub len: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct SdnaField {
+    pub key: StrSpan,
+    pub type_idx: u16,
+    pub offset: usize,
+    pub size: usize,
+    pub elem_size: usize,
+    pub is_ptr: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct SdnaStruct {
+    pub type_idx: u16,
+    pub size: usize,
+    pub field_start: usize,
+    pub field_count: usize,
+}
+
+#[derive(Drop)]
+pub(crate) struct BlendFile<'a> {
+    pub raw: &'a [u8],
+    pub header: BlendHeader,
+    pub blocks: Vec<BHeadBlock>,
+    ptr_index: Vec<PtrEntry>,
+    dna_off: usize,
+    dna_len: usize,
+    names: Vec<StrSpan>,
+    types: Vec<StrSpan>,
+    tlens: Vec<u16>,
+    structs: Vec<SdnaStruct>,
+    fields: Vec<SdnaField>,
+}
+
+pub(crate) fn slice_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+pub(crate) fn read_u16_e(data: &[u8], off: usize, be: bool) -> Option<u16> {
+    if off > data.len() || data.len() - off < 2 {
+        return None;
+    }
+    if be {
+        Some(((data[off] as u16) << 8) | (data[off + 1] as u16))
+    } else {
+        Some((data[off] as u16) | ((data[off + 1] as u16) << 8))
+    }
+}
+
+pub(crate) fn read_i16_e(data: &[u8], off: usize, be: bool) -> Option<i16> {
+    read_u16_e(data, off, be).map(|v| v.cast_signed())
+}
+
+pub(crate) fn read_u32_e(data: &[u8], off: usize, be: bool) -> Option<u32> {
+    if off > data.len() || data.len() - off < 4 {
+        return None;
+    }
+    if be {
+        Some(
+            ((data[off] as u32) << 24)
+                | ((data[off + 1] as u32) << 16)
+                | ((data[off + 2] as u32) << 8)
+                | (data[off + 3] as u32),
+        )
+    } else {
+        Some(
+            (data[off] as u32)
+                | ((data[off + 1] as u32) << 8)
+                | ((data[off + 2] as u32) << 16)
+                | ((data[off + 3] as u32) << 24),
+        )
+    }
+}
+
+pub(crate) fn read_i32_e(data: &[u8], off: usize, be: bool) -> Option<i32> {
+    read_u32_e(data, off, be).map(|v| v.cast_signed())
+}
+
+pub(crate) fn read_u64_e(data: &[u8], off: usize, be: bool) -> Option<u64> {
+    let off4 = off.checked_add(4)?;
+    let a = read_u32_e(data, off, be)? as u64;
+    let b = read_u32_e(data, off4, be)? as u64;
+    if be {
+        Some((a << 32) | b)
+    } else {
+        Some(a | (b << 32))
+    }
+}
+
+pub(crate) fn read_i64_e(data: &[u8], off: usize, be: bool) -> Option<i64> {
+    read_u64_e(data, off, be).map(|v| v.cast_signed())
+}
+
+pub(crate) fn read_ptr_e(data: &[u8], off: usize, ptr_size: usize, be: bool) -> Option<u64> {
+    if ptr_size == 8 {
+        read_u64_e(data, off, be)
+    } else if ptr_size == 4 {
+        read_u32_e(data, off, be).map(|v| v as u64)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn read_f32_e(data: &[u8], off: usize, be: bool) -> Option<f32> {
+    let bits = read_u32_e(data, off, be)?;
+    let v = f32::from_bits(bits);
+    if v.is_finite() { Some(v) } else { None }
+}
+
+pub(crate) fn read_int_sized_e(data: &[u8], off: usize, size: usize, be: bool) -> Option<i64> {
+    if size == 1 {
+        if off >= data.len() {
+            return None;
+        }
+        Some((data[off].cast_signed()) as i64)
+    } else if size == 2 {
+        read_i16_e(data, off, be).map(|v| v as i64)
+    } else if size == 4 {
+        read_i32_e(data, off, be).map(|v| v as i64)
+    } else if size == 8 {
+        read_i64_e(data, off, be)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn read_cstr_slice<'a>(data: &'a [u8], off: usize, max_len: usize) -> &'a [u8] {
+    if off >= data.len() {
+        return &[];
+    }
+    let avail = data.len() - off;
+    let limit = if max_len < avail { max_len } else { avail };
+    let mut len: usize = 0;
+    while len < limit && data[off + len] != 0 {
+        len += 1;
+    }
+    let end = match off.checked_add(len) {
+        Some(v) if v <= data.len() => v,
+        _ => return &[],
+    };
+    &data[off..end]
+}
+
+fn align4(pos: usize) -> Option<usize> {
+    pos.checked_add(3).map(|v| v & !3_usize)
+}
+
+fn parse_cstr_list(raw: &[u8], dna_start: usize, pos: &mut usize, count: usize) -> Result<Vec<StrSpan>, ParseError> {
+    if count > MAX_DNA_ITEMS {
+        return Err(ParseError::MalformedData);
+    }
+    let mut out: Vec<StrSpan> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count {
+        if *pos >= raw.len() {
+            return Err(ParseError::MalformedData);
+        }
+        let s = *pos;
+        while *pos < raw.len() && raw[*pos] != 0 {
+            *pos += 1;
+        }
+        if *pos >= raw.len() || *pos < s || s < dna_start {
+            return Err(ParseError::MalformedData);
+        }
+        let len = *pos - s;
+        out.push(StrSpan {
+            off: s - dna_start,
+            len,
+        });
+        *pos += 1;
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn compute_array_mult(name: &[u8]) -> Result<usize, ParseError> {
+    let mut mult: usize = 1;
+    let mut i: usize = 0;
+    while i < name.len() {
+        if name[i] == b'[' {
+            i += 1;
+            let mut dim: usize = 0;
+            let mut has_digit = false;
+            while i < name.len() && name[i] >= b'0' && name[i] <= b'9' {
+                has_digit = true;
+                dim = dim
+                    .checked_mul(10)
+                    .and_then(|v| v.checked_add((name[i] - b'0') as usize))
+                    .ok_or(ParseError::MalformedData)?;
+                i += 1;
+            }
+            if !has_digit || i >= name.len() || name[i] != b']' {
+                return Err(ParseError::MalformedData);
+            }
+            mult = mult.checked_mul(dim).ok_or(ParseError::MalformedData)?;
+        }
+        i += 1;
+    }
+    Ok(mult)
+}
+
+fn normalize_field_key(raw: &[u8], base_off: usize, name_off: usize, name_len: usize) -> StrSpan {
+    let start = match base_off.checked_add(name_off) {
+        Some(v) => v,
+        None => return StrSpan { off: name_off, len: 0 },
+    };
+    let end = match start.checked_add(name_len) {
+        Some(v) if v <= raw.len() => v,
+        _ => return StrSpan { off: name_off, len: 0 },
+    };
+    let mut s = start;
+    while s < end && raw[s] == b'*' {
+        s += 1;
+    }
+    let mut e = s;
+    while e < end && raw[e] != b'[' {
+        e += 1;
+    }
+    if s < base_off || e < s {
+        return StrSpan { off: name_off, len: 0 };
+    }
+    StrSpan {
+        off: s - base_off,
+        len: e - s,
+    }
+}
+
+fn sort_ptr_entries(entries: &mut Vec<PtrEntry>) {
+    let n = entries.len();
+    if n <= 1 {
+        return;
+    }
+    let mut buf: Vec<PtrEntry> = Vec::with_capacity(n);
+    buf.resize(n, PtrEntry { old: 0, block_idx: 0 });
+    let mut width: usize = 1;
+    while width < n {
+        let mut left: usize = 0;
+        while left < n {
+            let mid = if left.saturating_add(width) < n {
+                left + width
+            } else {
+                n
+            };
+            let right = if mid.saturating_add(width) < n {
+                mid + width
+            } else {
+                n
+            };
+            let mut i = left;
+            let mut j = mid;
+            let mut k = left;
+            while i < mid && j < right && i < entries.len() && j < entries.len() && k < buf.len() {
+                if entries[i].old <= entries[j].old {
+                    buf[k] = entries[i];
+                    i += 1;
+                } else {
+                    buf[k] = entries[j];
+                    j += 1;
+                }
+                k += 1;
+            }
+            while i < mid && i < entries.len() && k < buf.len() {
+                buf[k] = entries[i];
+                i += 1;
+                k += 1;
+            }
+            while j < right && j < entries.len() && k < buf.len() {
+                buf[k] = entries[j];
+                j += 1;
+                k += 1;
+            }
+            left = right;
+        }
+        let mut t: usize = 0;
+        while t < n && t < entries.len() && t < buf.len() {
+            entries[t] = buf[t];
+            t += 1;
+        }
+        if width > n / 2 {
+            break;
+        }
+        width *= 2;
+    }
+}
+
+pub(crate) fn parse_blend_file<'a>(raw: &'a [u8]) -> Result<BlendFile<'a>, ParseError> {
+    let header = parse_blend_header(raw)?;
+    let be = header.big_endian;
+    let ptr_sz = header.ptr_size;
+    let bhead_sz: usize = if header.large_bhead {
+        32
+    } else {
+        16_usize.checked_add(ptr_sz).ok_or(ParseError::MalformedData)?
+    };
+
+    let mut blocks: Vec<BHeadBlock> = Vec::new();
+    let mut ptr_index: Vec<PtrEntry> = Vec::new();
+    let mut dna_block: Option<BHeadBlock> = None;
+
+    let mut pos = header.header_len;
+    while pos <= raw.len() && raw.len() - pos >= bhead_sz {
+        let code = [raw[pos], raw[pos + 1], raw[pos + 2], raw[pos + 3]];
+        let sdna_nr: usize;
+        let old: u64;
+        let data_len: usize;
+        let nr: usize;
+        if header.large_bhead {
+            let sd = read_i32_e(raw, pos + 4, be).ok_or(ParseError::MalformedData)?;
+            if sd < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            sdna_nr = sd as usize;
+            old = read_u64_e(raw, pos + 8, be).ok_or(ParseError::MalformedData)?;
+            let ln = read_i64_e(raw, pos + 16, be).ok_or(ParseError::MalformedData)?;
+            let cnt = read_i64_e(raw, pos + 24, be).ok_or(ParseError::MalformedData)?;
+            if ln < 0 || cnt < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            data_len = ln as usize;
+            nr = cnt as usize;
+        } else {
+            let ln = read_i32_e(raw, pos + 4, be).ok_or(ParseError::MalformedData)?;
+            if ln < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            data_len = ln as usize;
+            old = read_ptr_e(raw, pos + 8, ptr_sz, be).ok_or(ParseError::MalformedData)?;
+            let sd = read_i32_e(raw, pos + 8 + ptr_sz, be).ok_or(ParseError::MalformedData)?;
+            let cnt = read_i32_e(raw, pos + 12 + ptr_sz, be).ok_or(ParseError::MalformedData)?;
+            if sd < 0 || cnt < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            sdna_nr = sd as usize;
+            nr = cnt as usize;
+        }
+
+        let data_off = pos.checked_add(bhead_sz).ok_or(ParseError::MalformedData)?;
+        if data_off > raw.len() || raw.len() - data_off < data_len {
+            return Err(ParseError::MalformedData);
+        }
+        let blk = BHeadBlock {
+            code,
+            sdna_nr,
+            old,
+            data_off,
+            data_len,
+            nr,
+        };
+        if code == CODE_DNA1 {
+            dna_block = Some(blk);
+        }
+        if old != 0 {
+            ptr_index.push(PtrEntry {
+                old,
+                block_idx: blocks.len(),
+            });
+        }
+        blocks.push(blk);
+        pos = data_off + data_len;
+        if code == CODE_ENDB {
+            break;
+        }
+    }
+
+    let dna = match dna_block {
+        Some(b) => b,
+        None => return Err(ParseError::InvalidHeader),
+    };
+    let dna_off = dna.data_off;
+    let dna_len = dna.data_len;
+    let dna_end = dna_off.checked_add(dna_len).ok_or(ParseError::MalformedData)?;
+    if dna_end > raw.len() || dna_len < 12 {
+        return Err(ParseError::MalformedData);
+    }
+    if !slice_eq(&raw[dna_off..(dna_off + 4)], b"SDNA") {
+        return Err(ParseError::InvalidHeader);
+    }
+
+    let mut dp = dna_off.checked_add(4).ok_or(ParseError::MalformedData)?;
+    if dp > dna_end || dna_end - dp < 8 || !slice_eq(&raw[dp..(dp + 4)], b"NAME") {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+    let n_names = read_i32_e(raw, dp, be).ok_or(ParseError::MalformedData)?;
+    if n_names < 0 {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+    let dna_slice = &raw[..dna_end];
+    let names = parse_cstr_list(dna_slice, dna_off, &mut dp, n_names as usize)?;
+    dp = align4(dp.saturating_sub(dna_off))
+        .and_then(|v| v.checked_add(dna_off))
+        .ok_or(ParseError::MalformedData)?;
+
+    if dp > dna_end || dna_end - dp < 8 || !slice_eq(&raw[dp..(dp + 4)], b"TYPE") {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+    let n_types = read_i32_e(raw, dp, be).ok_or(ParseError::MalformedData)?;
+    if n_types < 0 {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+    let types = parse_cstr_list(dna_slice, dna_off, &mut dp, n_types as usize)?;
+    dp = align4(dp.saturating_sub(dna_off))
+        .and_then(|v| v.checked_add(dna_off))
+        .ok_or(ParseError::MalformedData)?;
+
+    if dp > dna_end || dna_end - dp < 4 || !slice_eq(&raw[dp..(dp + 4)], b"TLEN") {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+    let mut tlens: Vec<u16> = Vec::with_capacity(types.len());
+    let mut ti: usize = 0;
+    while ti < types.len() {
+        let l = read_u16_e(dna_slice, dp, be).ok_or(ParseError::MalformedData)?;
+        tlens.push(l);
+        dp = dp.checked_add(2).ok_or(ParseError::MalformedData)?;
+        ti += 1;
+    }
+    dp = align4(dp.saturating_sub(dna_off))
+        .and_then(|v| v.checked_add(dna_off))
+        .ok_or(ParseError::MalformedData)?;
+
+    if dp > dna_end || dna_end - dp < 8 || !slice_eq(&raw[dp..(dp + 4)], b"STRC") {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+    let n_strc = read_i32_e(raw, dp, be).ok_or(ParseError::MalformedData)?;
+    if n_strc < 0 || (n_strc as usize) > MAX_DNA_ITEMS {
+        return Err(ParseError::MalformedData);
+    }
+    dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+
+    let mut structs: Vec<SdnaStruct> = Vec::with_capacity(n_strc as usize);
+    let mut fields: Vec<SdnaField> = Vec::new();
+    let mut si: usize = 0;
+    while si < (n_strc as usize) {
+        let type_idx = read_u16_e(dna_slice, dp, be).ok_or(ParseError::MalformedData)?;
+        let dp2 = dp.checked_add(2).ok_or(ParseError::MalformedData)?;
+        let n_fields = read_u16_e(dna_slice, dp2, be).ok_or(ParseError::MalformedData)?;
+        dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+        if (type_idx as usize) >= types.len() || (n_fields as usize) > MAX_STRUCT_FIELDS {
+            return Err(ParseError::MalformedData);
+        }
+        let field_start = fields.len();
+        let mut off: usize = 0;
+        let mut fi: usize = 0;
+        while fi < (n_fields as usize) {
+            let f_type = read_u16_e(dna_slice, dp, be).ok_or(ParseError::MalformedData)?;
+            let fdp2 = dp.checked_add(2).ok_or(ParseError::MalformedData)?;
+            let f_name = read_u16_e(dna_slice, fdp2, be).ok_or(ParseError::MalformedData)?;
+            dp = dp.checked_add(4).ok_or(ParseError::MalformedData)?;
+            if (f_type as usize) >= tlens.len() || (f_name as usize) >= names.len() {
+                return Err(ParseError::MalformedData);
+            }
+            let ns = names[f_name as usize];
+            let ns_start = dna_off.checked_add(ns.off).ok_or(ParseError::MalformedData)?;
+            let ns_end = ns_start.checked_add(ns.len).ok_or(ParseError::MalformedData)?;
+            if ns_start > ns_end || ns_end > dna_slice.len() {
+                return Err(ParseError::MalformedData);
+            }
+            let name_bytes = &dna_slice[ns_start..ns_end];
+            let is_ptr = (name_bytes.len() >= 1 && name_bytes[0] == b'*')
+                || (name_bytes.len() >= 2 && name_bytes[0] == b'(' && name_bytes[1] == b'*');
+            let elem_size = if is_ptr {
+                ptr_sz
+            } else {
+                tlens[f_type as usize] as usize
+            };
+            let mult = compute_array_mult(name_bytes)?;
+            let fsize = elem_size.checked_mul(mult).ok_or(ParseError::MalformedData)?;
+            let key = normalize_field_key(dna_slice, dna_off, ns.off, ns.len);
+            fields.push(SdnaField {
+                key,
+                type_idx: f_type,
+                offset: off,
+                size: fsize,
+                elem_size,
+                is_ptr,
+            });
+            off = off.checked_add(fsize).ok_or(ParseError::MalformedData)?;
+            fi += 1;
+        }
+        structs.push(SdnaStruct {
+            type_idx,
+            size: off,
+            field_start,
+            field_count: n_fields as usize,
+        });
+        si += 1;
+    }
+
+    sort_ptr_entries(&mut ptr_index);
+
+    Ok(BlendFile {
+        raw,
+        header,
+        blocks,
+        ptr_index,
+        dna_off,
+        dna_len,
+        names,
+        types,
+        tlens,
+        structs,
+        fields,
+    })
+}
+
+impl<'a> BlendFile<'a> {
+    pub(crate) fn dna_span(&self, s: StrSpan) -> &'a [u8] {
+        let st = match self.dna_off.checked_add(s.off) {
+            Some(v) => v,
+            None => return &[],
+        };
+        let en = match st.checked_add(s.len) {
+            Some(v) if v <= self.dna_off.saturating_add(self.dna_len) && v <= self.raw.len() => v,
+            _ => return &[],
+        };
+        &self.raw[st..en]
+    }
+
+    pub(crate) fn struct_name(&self, struct_idx: usize) -> &'a [u8] {
+        if struct_idx >= self.structs.len() {
+            return &[];
+        }
+        let ti = self.structs[struct_idx].type_idx as usize;
+        if ti >= self.types.len() {
+            return &[];
+        }
+        self.dna_span(self.types[ti])
+    }
+
+    pub(crate) fn struct_size(&self, struct_idx: usize) -> usize {
+        if struct_idx >= self.structs.len() {
+            0
+        } else {
+            self.structs[struct_idx].size
+        }
+    }
+
+    pub(crate) fn find_struct(&self, name: &[u8]) -> Option<usize> {
+        let mut i: usize = 0;
+        while i < self.structs.len() {
+            let ti = self.structs[i].type_idx as usize;
+            if ti < self.types.len() && slice_eq(self.dna_span(self.types[ti]), name) {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn field(&self, struct_idx: usize, key: &[u8]) -> Option<SdnaField> {
+        if struct_idx >= self.structs.len() {
+            return None;
+        }
+        let st = self.structs[struct_idx];
+        let end = st.field_start.checked_add(st.field_count)?;
+        if end > self.fields.len() {
+            return None;
+        }
+        let mut i = st.field_start;
+        while i < end {
+            let f = self.fields[i];
+            if slice_eq(self.dna_span(f.key), key) {
+                return Some(f);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn block_at(&self, idx: usize) -> Option<BHeadBlock> {
+        if idx < self.blocks.len() {
+            Some(self.blocks[idx])
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn find_block_idx(&self, old: u64) -> Option<usize> {
+        if old == 0 || self.ptr_index.is_empty() {
+            return None;
+        }
+        let mut lo: usize = 0;
+        let mut hi: usize = self.ptr_index.len();
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2;
+            if mid >= self.ptr_index.len() {
+                return None;
+            }
+            let mv = self.ptr_index[mid].old;
+            if mv == old {
+                return Some(self.ptr_index[mid].block_idx);
+            } else if mv < old {
+                lo = mid + 1;
+            } else {
+                hi = mid;
+            }
+        }
+        None
+    }
+
+    pub(crate) fn find_block(&self, old: u64) -> Option<BHeadBlock> {
+        let idx = self.find_block_idx(old)?;
+        self.block_at(idx)
+    }
+
+    /// Searches the `DATA` blocks owned by `owner_idx` first (Blender 5.x reuses temporary
+    /// `old` pointers across separate ID blocks), then falls back to global pointer lookup.
+    pub(crate) fn find_data_block_scoped(&self, owner_idx: usize, old: u64) -> Option<BHeadBlock> {
+        if old == 0 {
+            return None;
+        }
+        let mut i = owner_idx.saturating_add(1);
+        while i < self.blocks.len() {
+            let b = self.blocks[i];
+            if b.code != CODE_DATA {
+                break;
+            }
+            if b.old == old {
+                return Some(b);
+            }
+            i += 1;
+        }
+        self.find_block(old)
+    }
+
+    pub(crate) fn find_id_block_idx(&self, old: u64, code: [u8; 4]) -> Option<usize> {
+        if old == 0 {
+            return None;
+        }
+        if let Some(idx) = self.find_block_idx(old) {
+            if idx < self.blocks.len() && self.blocks[idx].code == code {
+                return Some(idx);
+            }
+        }
+        // Fallback linear scan in case a non-ID block collided on `old` (e.g. REND/GLOB).
+        let mut i: usize = 0;
+        while i < self.blocks.len() {
+            if self.blocks[i].old == old && self.blocks[i].code == code {
+                return Some(i);
+            }
+            i += 1;
+        }
+        None
+    }
+
+    pub(crate) fn block_bytes(&self, blk: BHeadBlock) -> &'a [u8] {
+        let en = match blk.data_off.checked_add(blk.data_len) {
+            Some(v) if v <= self.raw.len() => v,
+            _ => return &[],
+        };
+        &self.raw[blk.data_off..en]
+    }
+
+    pub(crate) fn read_ptr(&self, buf: &[u8], off: usize) -> Option<u64> {
+        read_ptr_e(buf, off, self.header.ptr_size, self.header.big_endian)
+    }
+
+    pub(crate) fn read_i32(&self, buf: &[u8], off: usize) -> Option<i32> {
+        read_i32_e(buf, off, self.header.big_endian)
+    }
+
+    pub(crate) fn read_u32(&self, buf: &[u8], off: usize) -> Option<u32> {
+        read_u32_e(buf, off, self.header.big_endian)
+    }
+
+    pub(crate) fn read_i64(&self, buf: &[u8], off: usize) -> Option<i64> {
+        read_i64_e(buf, off, self.header.big_endian)
+    }
+
+    pub(crate) fn read_f32(&self, buf: &[u8], off: usize) -> Option<f32> {
+        read_f32_e(buf, off, self.header.big_endian)
+    }
+
+    pub(crate) fn field_ptr(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<u64> {
+        let f = self.field(struct_idx, key)?;
+        let off = base.checked_add(f.offset)?;
+        if !f.is_ptr {
+            return None;
+        }
+        self.read_ptr(buf, off)
+    }
+
+    pub(crate) fn field_i64(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<i64> {
+        let f = self.field(struct_idx, key)?;
+        let off = base.checked_add(f.offset)?;
+        read_int_sized_e(buf, off, f.elem_size, self.header.big_endian)
+    }
+
+    pub(crate) fn field_u8(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<u8> {
+        let f = self.field(struct_idx, key)?;
+        let off = base.checked_add(f.offset)?;
+        if off >= buf.len() {
+            return None;
+        }
+        Some(buf[off])
+    }
+
+    pub(crate) fn field_f32(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<f32> {
+        let f = self.field(struct_idx, key)?;
+        let off = base.checked_add(f.offset)?;
+        self.read_f32(buf, off)
+    }
+
+    pub(crate) fn field_vec3(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<Vec3> {
+        let f = self.field(struct_idx, key)?;
+        if f.size < 12 {
+            return None;
+        }
+        let off = base.checked_add(f.offset)?;
+        Some(Vec3 {
+            x: self.read_f32(buf, off)?,
+            y: self.read_f32(buf, off.checked_add(4)?)?,
+            z: self.read_f32(buf, off.checked_add(8)?)?,
+        })
+    }
+
+    pub(crate) fn field_f32_arr4(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<[f32; 4]> {
+        let f = self.field(struct_idx, key)?;
+        if f.size < 16 {
+            return None;
+        }
+        let off = base.checked_add(f.offset)?;
+        Some([
+            self.read_f32(buf, off)?,
+            self.read_f32(buf, off.checked_add(4)?)?,
+            self.read_f32(buf, off.checked_add(8)?)?,
+            self.read_f32(buf, off.checked_add(12)?)?,
+        ])
+    }
+
+    pub(crate) fn field_mat4(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<[f64; 16]> {
+        let f = self.field(struct_idx, key)?;
+        if f.size < 64 {
+            return None;
+        }
+        let off = base.checked_add(f.offset)?;
+        let mut out = [0.0_f64; 16];
+        let mut i: usize = 0;
+        while i < 16 {
+            let v = self.read_f32(buf, off.checked_add(i * 4)?)?;
+            out[i] = core::num::casts::FloatCast::cast(v);
+            i += 1;
+        }
+        Some(out)
+    }
+
+    pub(crate) fn field_listbase_first(&self, buf: &[u8], base: usize, struct_idx: usize, key: &[u8]) -> Option<u64> {
+        let f = self.field(struct_idx, key)?;
+        let off = base.checked_add(f.offset)?;
+        self.read_ptr(buf, off)
+    }
+
+    pub(crate) fn field_cstr<'b>(&self, buf: &'b [u8], base: usize, struct_idx: usize, key: &[u8]) -> &'b [u8] {
+        match self.field(struct_idx, key) {
+            Some(f) => match base.checked_add(f.offset) {
+                Some(off) => read_cstr_slice(buf, off, f.size),
+                None => &[],
+            },
+            None => &[],
+        }
+    }
+}

@@ -1,13 +1,15 @@
-//! OBJ, PLY (ASCII + Binary LE), and glTF 2.0 GLB mesh loader and topology diagnostics.
+//! OBJ, PLY (ASCII + Binary LE), glTF 2.0 GLB, and Blender `.blend` mesh loader and topology diagnostics.
 //!
 //! Machine-checked guarantees (AnTT):
 //! 1. `parse_obj` and `parse_ply` are `#[total]` on arbitrary byte slices.
-//! 2. `parse_obj`, `parse_ply`, and `parse_glb` guarantee `valid_mesh` (every emitted
+//! 2. `parse_obj`, `parse_ply`, `parse_glb`, and `parse_blend` guarantee `valid_mesh` (every emitted
 //!    triangle index satisfies `idx < positions.len()` and `normals.len() == positions.len()`).
 
 #![targets("x86_64-linux")]
 #![total(derives)]
 
+mod blend;
+mod blend_sdna;
 mod glb;
 mod json;
 mod obj;
@@ -18,6 +20,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use blend::{parse_blend, parse_blend_with_options};
 pub use glb::{parse_glb, parse_glb_with_threads};
 pub use obj::parse_obj;
 pub use ply::parse_ply;
