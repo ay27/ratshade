@@ -2,7 +2,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "rasterizer",
-    proved = False,
     deps = [
         "//crates/mesh_io",
         "//crates/shader_dsl",
@@ -14,5 +13,4 @@ rattle_test(
     name = "rasterizer_test",
     size = "small",
     crate = ":rasterizer",
-    proved = False,
 )

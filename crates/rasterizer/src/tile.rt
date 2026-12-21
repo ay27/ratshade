@@ -139,7 +139,9 @@ fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
     width.checked_mul(height).and_then(|px| px.checked_mul(3))
 }
 
-fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8) -> Framebuffer {
+fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8) -> Framebuffer
+    ensures valid { specs.valid_fb result }
+{
     let pixel_count = match width.checked_mul(height) {
         Some(n) => n,
         None => {
@@ -405,12 +407,14 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
 
         let mut ty = ty0;
         while ty <= ty1 {
-            let row_base = ty * tiles_x;
             let mut tx = tx0;
             while tx <= tx1 {
-                let bin_idx = row_base + tx;
-                if bin_idx < tile_bins.len() {
-                    tile_bins[bin_idx].push(prepared_idx);
+                if let Some(row_base) = ty.checked_mul(tiles_x) {
+                    if let Some(bin_idx) = row_base.checked_add(tx) {
+                        if bin_idx < tile_bins.len() {
+                            tile_bins[bin_idx].push(prepared_idx);
+                        }
+                    }
                 }
                 tx += 1;
             }
@@ -453,8 +457,30 @@ fn rasterize_tile(
 
     let tx = tile_idx % scene.tiles_x;
     let ty = tile_idx / scene.tiles_x;
-    let x0 = tx * scene.tile_size;
-    let y0 = ty * scene.tile_size;
+    let x0 = match tx.checked_mul(scene.tile_size) {
+        Some(v) => v,
+        None => {
+            return TileOutput {
+                x0: 0,
+                y0: 0,
+                tw: 0,
+                th: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let y0 = match ty.checked_mul(scene.tile_size) {
+        Some(v) => v,
+        None => {
+            return TileOutput {
+                x0: 0,
+                y0: 0,
+                tw: 0,
+                th: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
     if x0 >= scene.width || y0 >= scene.height {
         return TileOutput {
             x0: 0,
@@ -470,10 +496,30 @@ fn rasterize_tile(
     let th = if scene.tile_size < rem_h { scene.tile_size } else { rem_h };
 
     let ssaa = scene.ssaa;
-    let ss_tw = tw.saturating_mul(ssaa);
-    let ss_th = th.saturating_mul(ssaa);
-    let ss_count = ss_tw.saturating_mul(ss_th);
-    let ss_bytes = ss_count.saturating_mul(3);
+    let ss_tw = match tw.checked_mul(ssaa) {
+        Some(v) => v,
+        None => {
+            return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() };
+        }
+    };
+    let ss_th = match th.checked_mul(ssaa) {
+        Some(v) => v,
+        None => {
+            return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() };
+        }
+    };
+    let ss_count = match ss_tw.checked_mul(ss_th) {
+        Some(v) => v,
+        None => {
+            return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() };
+        }
+    };
+    let ss_bytes = match ss_count.checked_mul(3) {
+        Some(v) => v,
+        None => {
+            return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() };
+        }
+    };
 
     let mut color: Vec<u8> = Vec::with_capacity(ss_bytes);
     let mut ci: usize = 0;
@@ -552,52 +598,57 @@ fn rasterize_tile(
                     };
 
                     let depth = safe_div(f32_sub(frag_w, scene.near), depth_span);
-                    let local_idx = ly * ss_tw + lx;
-                    if depth.is_finite()
-                        && f32_ge(depth, 0.0)
-                        && f32_le(depth, 1.0)
-                        && local_idx < zbuf.len()
-                        && f32_lt(depth, zbuf[local_idx])
-                    {
-                        zbuf[local_idx] = depth;
-                        let pos = interp_vec3(tri.p0, tri.p1, tri.p2, pc0, pc1, pc2);
-                        let raw_n = interp_vec3(tri.n0, tri.n1, tri.n2, pc0, pc1, pc2);
-                        let normal = vec3_normalize_or(raw_n, tri.face_normal);
-                        let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
-                        let view_dir = vec3_normalize_or(
-                            vec3_sub(scene.camera_eye, pos),
-                            vec3(0.0, 0.0, 1.0),
-                        );
+                    let local_idx_opt = ly.checked_mul(ss_tw).and_then(|r| r.checked_add(lx));
+                    if let Some(local_idx) = local_idx_opt {
+                        if depth.is_finite()
+                            && f32_ge(depth, 0.0)
+                            && f32_le(depth, 1.0)
+                            && local_idx < zbuf.len()
+                            && f32_lt(depth, zbuf[local_idx])
+                        {
+                            zbuf[local_idx] = depth;
+                            let pos = interp_vec3(tri.p0, tri.p1, tri.p2, pc0, pc1, pc2);
+                            let raw_n = interp_vec3(tri.n0, tri.n1, tri.n2, pc0, pc1, pc2);
+                            let normal = vec3_normalize_or(raw_n, tri.face_normal);
+                            let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
+                            let view_dir = vec3_normalize_or(
+                                vec3_sub(scene.camera_eye, pos),
+                                vec3(0.0, 0.0, 1.0),
+                            );
 
-                        let ctx = FragCtx {
-                            pos_x: pos.x,
-                            pos_y: pos.y,
-                            pos_z: pos.z,
-                            normal_x: normal.x,
-                            normal_y: normal.y,
-                            normal_z: normal.z,
-                            face_normal_x: tri.face_normal.x,
-                            face_normal_y: tri.face_normal.y,
-                            face_normal_z: tri.face_normal.z,
-                            view_dir_x: view_dir.x,
-                            view_dir_y: view_dir.y,
-                            view_dir_z: view_dir.z,
-                            uv_x: uv.u,
-                            uv_y: uv.v,
-                            bary_x: pc0,
-                            bary_y: pc1,
-                            bary_z: pc2,
-                            depth,
-                            front_facing: tri.front_facing,
-                            face_id: usize_to_f32(tri.face_id),
-                            tri_quality: tri.tri_quality,
-                        };
-                        let rgb = eval_vm(program, &ctx);
-                        let base = local_idx * 3;
-                        if base + 2 < color.len() {
-                            color[base] = f32_to_u8_color(rgb.r);
-                            color[base + 1] = f32_to_u8_color(rgb.g);
-                            color[base + 2] = f32_to_u8_color(rgb.b);
+                            let ctx = FragCtx {
+                                pos_x: pos.x,
+                                pos_y: pos.y,
+                                pos_z: pos.z,
+                                normal_x: normal.x,
+                                normal_y: normal.y,
+                                normal_z: normal.z,
+                                face_normal_x: tri.face_normal.x,
+                                face_normal_y: tri.face_normal.y,
+                                face_normal_z: tri.face_normal.z,
+                                view_dir_x: view_dir.x,
+                                view_dir_y: view_dir.y,
+                                view_dir_z: view_dir.z,
+                                uv_x: uv.u,
+                                uv_y: uv.v,
+                                bary_x: pc0,
+                                bary_y: pc1,
+                                bary_z: pc2,
+                                depth,
+                                front_facing: tri.front_facing,
+                                face_id: usize_to_f32(tri.face_id),
+                                tri_quality: tri.tri_quality,
+                            };
+                            let rgb = eval_vm(program, &ctx);
+                            if let Some(base) = local_idx.checked_mul(3) {
+                                if let Some(base_end) = base.checked_add(2) {
+                                    if base_end < color.len() {
+                                        color[base] = f32_to_u8_color(rgb.r);
+                                        color[base + 1] = f32_to_u8_color(rgb.g);
+                                        color[base + 2] = f32_to_u8_color(rgb.b);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -622,35 +673,63 @@ fn rasterize_tile(
     let mut downsampled: Vec<u8> = Vec::with_capacity(out_bytes);
     let mut oy: usize = 0;
     while oy < th {
-        let sy_a = oy * 2;
-        let sy_b = sy_a + 1;
+        let sy_a = match oy.checked_mul(2) {
+            Some(v) => v,
+            None => return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() },
+        };
+        let sy_b = match sy_a.checked_add(1) {
+            Some(v) => v,
+            None => return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() },
+        };
         let mut ox: usize = 0;
         while ox < tw {
-            let sx_a = ox * 2;
-            let sx_b = sx_a + 1;
-            let i0 = (sy_a * ss_tw + sx_a) * 3;
-            let i1 = (sy_a * ss_tw + sx_b) * 3;
-            let i2 = (sy_b * ss_tw + sx_a) * 3;
-            let i3 = (sy_b * ss_tw + sx_b) * 3;
-            if i3 + 2 < color.len() {
-                let r_sum = (color[i0] as u32)
-                    + (color[i1] as u32)
-                    + (color[i2] as u32)
-                    + (color[i3] as u32)
-                    + 2;
-                let g_sum = (color[i0 + 1] as u32)
-                    + (color[i1 + 1] as u32)
-                    + (color[i2 + 1] as u32)
-                    + (color[i3 + 1] as u32)
-                    + 2;
-                let b_sum = (color[i0 + 2] as u32)
-                    + (color[i1 + 2] as u32)
-                    + (color[i2 + 2] as u32)
-                    + (color[i3 + 2] as u32)
-                    + 2;
-                downsampled.push((r_sum / 4) as u8);
-                downsampled.push((g_sum / 4) as u8);
-                downsampled.push((b_sum / 4) as u8);
+            let sx_a = match ox.checked_mul(2) {
+                Some(v) => v,
+                None => return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() },
+            };
+            let sx_b = match sx_a.checked_add(1) {
+                Some(v) => v,
+                None => return TileOutput { x0: 0, y0: 0, tw: 0, th: 0, pixels: Vec::new() },
+            };
+            let i0_opt = sy_a.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_a)).and_then(|p| p.checked_mul(3));
+            let i1_opt = sy_a.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_b)).and_then(|p| p.checked_mul(3));
+            let i2_opt = sy_b.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_a)).and_then(|p| p.checked_mul(3));
+            let i3_opt = sy_b.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_b)).and_then(|p| p.checked_mul(3));
+            if let (Some(i0), Some(i1), Some(i2), Some(i3)) = (i0_opt, i1_opt, i2_opt, i3_opt) {
+                let e0 = i0.checked_add(2);
+                let e1 = i1.checked_add(2);
+                let e2 = i2.checked_add(2);
+                let e3 = i3.checked_add(2);
+                if let (Some(end0), Some(end1), Some(end2), Some(end3)) = (e0, e1, e2, e3) {
+                    if end0 < color.len() && end1 < color.len() && end2 < color.len() && end3 < color.len() {
+                        let r_sum = (color[i0] as u32)
+                            + (color[i1] as u32)
+                            + (color[i2] as u32)
+                            + (color[i3] as u32)
+                            + 2;
+                        let g_sum = (color[i0 + 1] as u32)
+                            + (color[i1 + 1] as u32)
+                            + (color[i2 + 1] as u32)
+                            + (color[i3 + 1] as u32)
+                            + 2;
+                        let b_sum = (color[i0 + 2] as u32)
+                            + (color[i1 + 2] as u32)
+                            + (color[i2 + 2] as u32)
+                            + (color[i3 + 2] as u32)
+                            + 2;
+                        downsampled.push((r_sum / 4) as u8);
+                        downsampled.push((g_sum / 4) as u8);
+                        downsampled.push((b_sum / 4) as u8);
+                    } else {
+                        downsampled.push(config.bg_r);
+                        downsampled.push(config.bg_g);
+                        downsampled.push(config.bg_b);
+                    }
+                } else {
+                    downsampled.push(config.bg_r);
+                    downsampled.push(config.bg_g);
+                    downsampled.push(config.bg_b);
+                }
             } else {
                 downsampled.push(config.bg_r);
                 downsampled.push(config.bg_g);
@@ -677,7 +756,9 @@ fn render_tile_range(
     start_tile: usize,
     end_tile: usize,
     workers: usize,
-) -> Vec<TileOutput> {
+) -> Vec<TileOutput>
+    requires range_ok { start_tile ≤ end_tile }
+{
     let count = end_tile.saturating_sub(start_tile);
     if workers <= 1 || count <= 1 {
         let mut out: Vec<TileOutput> = Vec::with_capacity(count);
@@ -700,7 +781,10 @@ fn render_tile_range(
     left_out
 }
 
-fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput) {
+fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput)
+    requires valid_in { specs.valid_fb fb.old }
+    ensures valid_out { (fb.new.width ≡ fb.old.width) × (fb.new.height ≡ fb.old.height) × (length fb.new.pixels ≡ length fb.old.pixels) }
+{
     let mut ly: usize = 0;
     while ly < tile.th {
         let gy = tile.y0.saturating_add(ly);
@@ -709,12 +793,16 @@ fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput) {
             while lx < tile.tw {
                 let gx = tile.x0.saturating_add(lx);
                 if gx < fb.width {
-                    let src = (ly * tile.tw + lx) * 3;
-                    let dst = (gy * fb.width + gx) * 3;
-                    if src + 2 < tile.pixels.len() && dst + 2 < fb.pixels.len() {
-                        fb.pixels[dst] = tile.pixels[src];
-                        fb.pixels[dst + 1] = tile.pixels[src + 1];
-                        fb.pixels[dst + 2] = tile.pixels[src + 2];
+                    let src_opt = ly.checked_mul(tile.tw).and_then(|r| r.checked_add(lx)).and_then(|p| p.checked_mul(3));
+                    let dst_opt = gy.checked_mul(fb.width).and_then(|r| r.checked_add(gx)).and_then(|p| p.checked_mul(3));
+                    if let (Some(src), Some(dst)) = (src_opt, dst_opt) {
+                        if let (Some(src_end), Some(dst_end)) = (src.checked_add(2), dst.checked_add(2)) {
+                            if src_end < tile.pixels.len() && dst_end < fb.pixels.len() {
+                                fb.pixels[dst] = tile.pixels[src];
+                                fb.pixels[dst + 1] = tile.pixels[src + 1];
+                                fb.pixels[dst + 2] = tile.pixels[src + 2];
+                            }
+                        }
                     }
                 }
                 lx += 1;
@@ -724,7 +812,10 @@ fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput) {
     }
 }
 
-fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: usize) {
+fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: usize)
+    requires valid_in { specs.valid_fb fb.old }
+    ensures valid_out { (fb.new.width ≡ fb.old.width) × (fb.new.height ≡ fb.old.height) × (length fb.new.pixels ≡ length fb.old.pixels) }
+{
     let mut sy: usize = 0;
     while sy < src.height {
         let gy = dst_y0.saturating_add(sy);
@@ -733,12 +824,16 @@ fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: u
             while sx < src.width {
                 let gx = dst_x0.saturating_add(sx);
                 if gx < fb.width {
-                    let si = (sy * src.width + sx) * 3;
-                    let di = (gy * fb.width + gx) * 3;
-                    if si + 2 < src.pixels.len() && di + 2 < fb.pixels.len() {
-                        fb.pixels[di] = src.pixels[si];
-                        fb.pixels[di + 1] = src.pixels[si + 1];
-                        fb.pixels[di + 2] = src.pixels[si + 2];
+                    let si_opt = sy.checked_mul(src.width).and_then(|r| r.checked_add(sx)).and_then(|p| p.checked_mul(3));
+                    let di_opt = gy.checked_mul(fb.width).and_then(|r| r.checked_add(gx)).and_then(|p| p.checked_mul(3));
+                    if let (Some(si), Some(di)) = (si_opt, di_opt) {
+                        if let (Some(si_end), Some(di_end)) = (si.checked_add(2), di.checked_add(2)) {
+                            if si_end < src.pixels.len() && di_end < fb.pixels.len() {
+                                fb.pixels[di] = src.pixels[si];
+                                fb.pixels[di + 1] = src.pixels[si + 1];
+                                fb.pixels[di + 2] = src.pixels[si + 2];
+                            }
+                        }
                     }
                 }
                 sx += 1;
@@ -753,7 +848,9 @@ pub fn render_with_camera(
     program: &Program,
     camera: &Camera,
     config: &RenderConfig,
-) -> Framebuffer {
+) -> Framebuffer
+    ensures valid { specs.valid_fb result }
+{
     if config.width == 0 || config.height == 0 {
         return Framebuffer {
             width: config.width,
@@ -800,7 +897,9 @@ fn render_quadrant(
     height: usize,
     yaw_deg: f32,
     pitch_deg: f32,
-) -> Framebuffer {
+) -> Framebuffer
+    ensures valid { specs.valid_fb result }
+{
     let sub_cfg = RenderConfig {
         width,
         height,
@@ -825,7 +924,9 @@ pub fn render(
     stats: &MeshStats,
     program: &Program,
     config: &RenderConfig,
-) -> Framebuffer {
+) -> Framebuffer
+    ensures valid { specs.valid_fb result }
+{
     if config.width == 0 || config.height == 0 {
         return Framebuffer {
             width: config.width,

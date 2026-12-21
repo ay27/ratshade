@@ -4,6 +4,7 @@ use mesh_io::{Mesh, MeshStats, Triangle, Vec2, Vec3, compute_stats};
 use shader_dsl::{Program, parse_and_compile};
 
 use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera};
+use crate::math::{f32_gt, f32_le, f32_sub};
 use crate::tile::{Framebuffer, render, render_with_camera};
 
 const CLAY_RSL: &[u8] = b"\
@@ -147,9 +148,14 @@ fn count_non_bg_in_rect(
     while y < y1 && y < fb.height {
         let mut x = x0;
         while x < x1 && x < fb.width {
-            let i = (y * fb.width + x) * 3;
-            if fb.pixels[i] != bg_r || fb.pixels[i + 1] != bg_g || fb.pixels[i + 2] != bg_b {
-                count += 1;
+            if let Some(i) = y.checked_mul(fb.width).and_then(|r| r.checked_add(x)).and_then(|p| p.checked_mul(3)) {
+                if let Some(end) = i.checked_add(2) {
+                    if end < fb.pixels.len()
+                        && (fb.pixels[i] != bg_r || fb.pixels[i + 1] != bg_g || fb.pixels[i + 2] != bg_b)
+                    {
+                        count = count.saturating_add(1);
+                    }
+                }
             }
             x += 1;
         }
@@ -159,12 +165,12 @@ fn count_non_bg_in_rect(
 }
 
 fn assert_approx(actual: f32, expected: f32, tol: f32) {
-    let diff = if actual > expected {
-        actual - expected
+    let diff = if f32_gt(actual, expected) {
+        f32_sub(actual, expected)
     } else {
-        expected - actual
+        f32_sub(expected, actual)
     };
-    assert!(diff <= tol);
+    assert!(f32_le(diff, tol));
 }
 
 #[test]
@@ -177,9 +183,9 @@ fn auto_frame_camera_cube_and_empty() {
     assert_approx(cam.target.y, 0.5, 1.0e-4);
     assert_approx(cam.target.z, 0.5, 1.0e-4);
     assert!(cam.eye.x.is_finite() && cam.eye.y.is_finite() && cam.eye.z.is_finite());
-    assert!(cam.near > 0.0);
-    assert!(cam.far > cam.near);
-    assert!(cam.eye.z > cam.target.z);
+    assert!(f32_gt(cam.near, 0.0));
+    assert!(f32_gt(cam.far, cam.near));
+    assert!(f32_gt(cam.eye.z, cam.target.z));
 
     let empty_stats = MeshStats {
         vertex_count: 0,
@@ -195,7 +201,7 @@ fn auto_frame_camera_cube_and_empty() {
     assert_approx(empty_cam.target.y, 0.0, 1.0e-4);
     assert_approx(empty_cam.target.z, 0.0, 1.0e-4);
     assert!(empty_cam.eye.x.is_finite() && empty_cam.eye.y.is_finite() && empty_cam.eye.z.is_finite());
-    assert!(empty_cam.near > 0.0 && empty_cam.far > empty_cam.near);
+    assert!(f32_gt(empty_cam.near, 0.0) && f32_gt(empty_cam.far, empty_cam.near));
 }
 
 #[test]
@@ -239,12 +245,14 @@ fn depth_buffer_occludes_far_triangle() {
     // Draw far blue triangle first, then near red triangle.
     let mesh_far_first = make_two_overlapping_tris(false);
     let fb1 = render_with_camera(&mesh_far_first, &prog, &cam, &cfg);
+    assert!(fb1.pixels.len() == 64 * 64 * 3);
     let c = (32 * 64 + 32) * 3;
     assert!(fb1.pixels[c] == 255 && fb1.pixels[c + 1] == 0 && fb1.pixels[c + 2] == 0);
 
     // Draw near red triangle first, then far blue triangle — red must still win.
     let mesh_near_first = make_two_overlapping_tris(true);
     let fb2 = render_with_camera(&mesh_near_first, &prog, &cam, &cfg);
+    assert!(fb2.pixels.len() == 64 * 64 * 3);
     assert!(fb2.pixels[c] == 255 && fb2.pixels[c + 1] == 0 && fb2.pixels[c + 2] == 0);
 }
 

@@ -1,0 +1,56 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.rasterizer.specs use valid_fb
+from Rattle.rasterizer.crate.given use
+    tile-blit_region-given, tile-blit_tile-given, tile-fill_framebuffer-given,
+    tile-rasterize_tile-given, tile-render_with_camera-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub tile-fill_framebuffer {𝓁} : tile-fill_framebuffer-given {𝓁, _}
+tile-fill_framebuffer = record {
+  loop-i = λ now. (now.i ≤ now.pixel_count) × (length now.pixels ≡ now.i * 3);
+}
+
+abbrev pub tile-rasterize_tile {𝓁} : tile-rasterize_tile-given {𝓁, _}
+tile-rasterize_tile = record {
+  loop-ci = λ now. ⊤;
+  loop-bi = λ now. ⊤;
+  loop-py = λ now. now.ss_y0 ≤ now.py;
+  loop-px = λ now. (now.ss_y0 ≤ now.py) × (now.ss_x0 ≤ now.px);
+  loop-oy = λ now. ⊤;
+  loop-ox = λ now. ⊤;
+}
+
+abbrev pub tile-blit_tile {𝓁} : tile-blit_tile-given {𝓁, _}
+tile-blit_tile = record {
+  loop-ly = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+  loop-lx = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+}
+
+abbrev pub tile-blit_region {𝓁} : tile-blit_region-given {𝓁, _}
+tile-blit_region = record {
+  loop-sy = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+  loop-sx = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+}
+
+abbrev pub tile-render_with_camera {𝓁} : tile-render_with_camera-given {𝓁, _}
+tile-render_with_camera = record {
+  loop-i = λ now. valid_fb now.fb;
+}
