@@ -133,7 +133,7 @@ fn take_value<'a>(
     if let Some(v) = inline {
         return Ok(v);
     }
-    if *idx + 1 >= args.len() {
+    if *idx >= args.len() || args.len() - *idx <= 1 {
         return Err(format!("missing value for {flag}"));
     }
     *idx += 1;
@@ -253,7 +253,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--fov" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 let fov = parse_finite_f32(val, "--fov")?;
-                if !(fov > 1.0 && fov < 179.0) {
+                if !fov.is_finite() || !(fov > 1.0 && fov < 179.0) {
                     return Err(format!(
                         "invalid --fov '{val}': expected degrees strictly between 1 and 179"
                     ));
