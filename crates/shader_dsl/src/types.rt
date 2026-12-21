@@ -214,37 +214,37 @@ pub fn mn_to_f32(m: MaybeNan<f32>) -> f32 {
 
 #[inline]
 pub fn f32_add(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a) + MaybeNan::new(b))
+    mn_to_f32(MaybeNan::<f32>::new(a) + MaybeNan::<f32>::new(b))
 }
 
 #[inline]
 pub fn f32_sub(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a) - MaybeNan::new(b))
+    mn_to_f32(MaybeNan::<f32>::new(a) - MaybeNan::<f32>::new(b))
 }
 
 #[inline]
 pub fn f32_mul(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a) * MaybeNan::new(b))
+    mn_to_f32(MaybeNan::<f32>::new(a) * MaybeNan::<f32>::new(b))
 }
 
 #[inline]
 pub fn f32_neg(a: f32) -> f32 {
-    mn_to_f32(-MaybeNan::new(a))
+    mn_to_f32(-MaybeNan::<f32>::new(a))
 }
 
 #[inline]
 pub fn f32_abs(a: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a).abs())
+    mn_to_f32(MaybeNan::<f32>::new(a).abs())
 }
 
 #[inline]
 pub fn f32_min(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a).min(MaybeNan::new(b)))
+    mn_to_f32(MaybeNan::<f32>::new(a).min(MaybeNan::<f32>::new(b)))
 }
 
 #[inline]
 pub fn f32_max(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a).max(MaybeNan::new(b)))
+    mn_to_f32(MaybeNan::<f32>::new(a).max(MaybeNan::<f32>::new(b)))
 }
 
 /// Deterministic clamp avoiding `PartialOrd::clamp` panics on NaN or `lo > hi`.
@@ -265,7 +265,7 @@ pub fn safe_div(a: f32, b: f32) -> f32 {
     if !b.is_finite() || b == 0.0 {
         0.0
     } else {
-        mn_to_f32(MaybeNan::new(a) / MaybeNan::new(b))
+        mn_to_f32(MaybeNan::<f32>::new(a) / MaybeNan::<f32>::new(b))
     }
 }
 
@@ -275,7 +275,7 @@ pub fn safe_sqrt(a: f32) -> f32 {
     if !a.is_finite() || a < 0.0 {
         0.0
     } else {
-        mn_to_f32(MaybeNan::new(a).sqrt())
+        mn_to_f32(MaybeNan::<f32>::new(a).sqrt())
     }
 }
 
@@ -285,7 +285,7 @@ pub fn safe_floor(a: f32) -> f32 {
     if !a.is_finite() {
         0.0
     } else {
-        mn_to_f32(MaybeNan::new(a).floor())
+        mn_to_f32(MaybeNan::<f32>::new(a).floor())
     }
 }
 
@@ -462,7 +462,7 @@ fn apply_arith(op: BinaryOp, a: f32, b: f32) -> f32 {
 
 #[inline]
 fn f32_eq(a: f32, b: f32) -> bool {
-    MaybeNan::new(a) == MaybeNan::new(b)
+    MaybeNan::<f32>::new(a) == MaybeNan::<f32>::new(b)
 }
 
 #[inline]
@@ -531,10 +531,10 @@ pub fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Value {
             ),
             _ => Value::Float(0.0),
         },
-        BinaryOp::Lt => Value::Bool(MaybeNan::new(as_f32(lhs)) < MaybeNan::new(as_f32(rhs))),
-        BinaryOp::Le => Value::Bool(MaybeNan::new(as_f32(lhs)) <= MaybeNan::new(as_f32(rhs))),
-        BinaryOp::Gt => Value::Bool(MaybeNan::new(as_f32(lhs)) > MaybeNan::new(as_f32(rhs))),
-        BinaryOp::Ge => Value::Bool(MaybeNan::new(as_f32(lhs)) >= MaybeNan::new(as_f32(rhs))),
+        BinaryOp::Lt => Value::Bool(MaybeNan::<f32>::new(as_f32(lhs)) < MaybeNan::<f32>::new(as_f32(rhs))),
+        BinaryOp::Le => Value::Bool(MaybeNan::<f32>::new(as_f32(lhs)) <= MaybeNan::<f32>::new(as_f32(rhs))),
+        BinaryOp::Gt => Value::Bool(MaybeNan::<f32>::new(as_f32(lhs)) > MaybeNan::<f32>::new(as_f32(rhs))),
+        BinaryOp::Ge => Value::Bool(MaybeNan::<f32>::new(as_f32(lhs)) >= MaybeNan::<f32>::new(as_f32(rhs))),
         BinaryOp::Eq => Value::Bool(values_eq(lhs, rhs)),
         BinaryOp::Ne => Value::Bool(!values_eq(lhs, rhs)),
         BinaryOp::And => Value::Bool(as_bool(lhs) && as_bool(rhs)),

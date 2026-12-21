@@ -40,57 +40,57 @@ pub(crate) fn is_finite_f32(x: f32) -> bool {
 
 #[inline]
 pub(crate) fn f32_add(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a) + MaybeNan::new(b))
+    mn_to_f32(MaybeNan::<f32>::new(a) + MaybeNan::<f32>::new(b))
 }
 
 #[inline]
 pub(crate) fn f32_sub(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a) - MaybeNan::new(b))
+    mn_to_f32(MaybeNan::<f32>::new(a) - MaybeNan::<f32>::new(b))
 }
 
 #[inline]
 pub(crate) fn f32_mul(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a) * MaybeNan::new(b))
+    mn_to_f32(MaybeNan::<f32>::new(a) * MaybeNan::<f32>::new(b))
 }
 
 #[inline]
 pub(crate) fn f32_neg(a: f32) -> f32 {
-    mn_to_f32(-MaybeNan::new(a))
+    mn_to_f32(-MaybeNan::<f32>::new(a))
 }
 
 #[inline]
 pub(crate) fn f32_abs(a: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a).abs())
+    mn_to_f32(MaybeNan::<f32>::new(a).abs())
 }
 
 #[inline]
 pub(crate) fn f32_min(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a).min(MaybeNan::new(b)))
+    mn_to_f32(MaybeNan::<f32>::new(a).min(MaybeNan::<f32>::new(b)))
 }
 
 #[inline]
 pub(crate) fn f32_max(a: f32, b: f32) -> f32 {
-    mn_to_f32(MaybeNan::new(a).max(MaybeNan::new(b)))
+    mn_to_f32(MaybeNan::<f32>::new(a).max(MaybeNan::<f32>::new(b)))
 }
 
 #[inline]
 pub(crate) fn f32_lt(a: f32, b: f32) -> bool {
-    MaybeNan::new(a) < MaybeNan::new(b)
+    MaybeNan::<f32>::new(a) < MaybeNan::<f32>::new(b)
 }
 
 #[inline]
 pub(crate) fn f32_le(a: f32, b: f32) -> bool {
-    MaybeNan::new(a) <= MaybeNan::new(b)
+    MaybeNan::<f32>::new(a) <= MaybeNan::<f32>::new(b)
 }
 
 #[inline]
 pub(crate) fn f32_gt(a: f32, b: f32) -> bool {
-    MaybeNan::new(a) > MaybeNan::new(b)
+    MaybeNan::<f32>::new(a) > MaybeNan::<f32>::new(b)
 }
 
 #[inline]
 pub(crate) fn f32_ge(a: f32, b: f32) -> bool {
-    MaybeNan::new(a) >= MaybeNan::new(b)
+    MaybeNan::<f32>::new(a) >= MaybeNan::<f32>::new(b)
 }
 
 #[inline]
@@ -111,7 +111,7 @@ pub(crate) fn safe_div(a: f32, b: f32) -> f32 {
     if !a.is_finite() || !b.is_finite() || b == 0.0 {
         0.0
     } else {
-        let out = mn_to_f32(MaybeNan::new(a) / MaybeNan::new(b));
+        let out = mn_to_f32(MaybeNan::<f32>::new(a) / MaybeNan::<f32>::new(b));
         if out.is_finite() { out } else { 0.0 }
     }
 }
@@ -121,7 +121,7 @@ pub(crate) fn safe_sqrt(x: f32) -> f32 {
     if !x.is_finite() || f32_lt(x, 0.0) {
         0.0
     } else {
-        let out = mn_to_f32(MaybeNan::new(x).sqrt());
+        let out = mn_to_f32(MaybeNan::<f32>::new(x).sqrt());
         if out.is_finite() { out } else { 0.0 }
     }
 }
@@ -131,7 +131,7 @@ pub(crate) fn safe_floor(x: f32) -> f32 {
     if !x.is_finite() {
         0.0
     } else {
-        let out = mn_to_f32(MaybeNan::new(x).floor());
+        let out = mn_to_f32(MaybeNan::<f32>::new(x).floor());
         if out.is_finite() { out } else { 0.0 }
     }
 }
@@ -141,7 +141,7 @@ pub(crate) fn safe_ceil(x: f32) -> f32 {
     if !x.is_finite() {
         0.0
     } else {
-        let out = mn_to_f32(MaybeNan::new(x).ceil());
+        let out = mn_to_f32(MaybeNan::<f32>::new(x).ceil());
         if out.is_finite() { out } else { 0.0 }
     }
 }

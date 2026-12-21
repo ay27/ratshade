@@ -140,7 +140,8 @@ f -3 -1 -2\n";
     assert!(approx_eq(mesh.triangles[0].uv0.v, 0.75, 1.0e-6));
     assert!(approx_eq(mesh.normals[0].z, -1.0, 1.0e-5));
     assert!(approx_eq(mesh.normals[1].z, -1.0, 1.0e-5));
-    assert!(approx_eq(mesh.normals[2].z, -1.0, 1.0e-5));
+    // Vertex 2 (-2/-1) has no explicit vn, so it falls back to the computed face normal (+Z).
+    assert!(approx_eq(mesh.normals[2].z, 1.0, 1.0e-5));
 }
 
 #[test]

@@ -129,8 +129,8 @@ def make_torus(target_triangles: int, major_r: float = 1.0, minor_r: float = 0.3
             b = ni * minor_seg + j
             c = ni * minor_seg + nj
             d = i * minor_seg + nj
-            tris.append((a, b, c))
-            tris.append((a, c, d))
+            tris.append((a, c, b))
+            tris.append((a, d, c))
 
     return verts, uvs, tris
 
