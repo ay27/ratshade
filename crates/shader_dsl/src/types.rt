@@ -27,6 +27,12 @@ pub struct FragCtx {
     pub face_normal_x: f32,
     pub face_normal_y: f32,
     pub face_normal_z: f32,
+    pub view_normal_x: f32,
+    pub view_normal_y: f32,
+    pub view_normal_z: f32,
+    pub view_face_normal_x: f32,
+    pub view_face_normal_y: f32,
+    pub view_face_normal_z: f32,
     pub view_dir_x: f32,
     pub view_dir_y: f32,
     pub view_dir_z: f32,
@@ -61,12 +67,14 @@ pub enum Value {
     Bool(bool),
 }
 
-/// All 10 read-only fields exposed from `FragCtx`.
+/// All 12 read-only fields exposed from `FragCtx`.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum InputKind {
     Pos,
     Normal,
     FaceNormal,
+    ViewNormal,
+    ViewFaceNormal,
     ViewDir,
     Uv,
     Bary,
@@ -168,6 +176,10 @@ pub fn lookup_input(name: &[u8]) -> Option<(InputKind, Ty)> {
         Some((InputKind::Normal, Ty::Vec3))
     } else if bytes_eq(name, b"face_normal") {
         Some((InputKind::FaceNormal, Ty::Vec3))
+    } else if bytes_eq(name, b"view_normal") {
+        Some((InputKind::ViewNormal, Ty::Vec3))
+    } else if bytes_eq(name, b"view_face_normal") {
+        Some((InputKind::ViewFaceNormal, Ty::Vec3))
     } else if bytes_eq(name, b"view_dir") {
         Some((InputKind::ViewDir, Ty::Vec3))
     } else if bytes_eq(name, b"uv") {
@@ -452,6 +464,10 @@ pub fn load_input(kind: InputKind, ctx: &FragCtx) -> Value {
         InputKind::Pos => Value::Vec3(ctx.pos_x, ctx.pos_y, ctx.pos_z),
         InputKind::Normal => Value::Vec3(ctx.normal_x, ctx.normal_y, ctx.normal_z),
         InputKind::FaceNormal => Value::Vec3(ctx.face_normal_x, ctx.face_normal_y, ctx.face_normal_z),
+        InputKind::ViewNormal => Value::Vec3(ctx.view_normal_x, ctx.view_normal_y, ctx.view_normal_z),
+        InputKind::ViewFaceNormal => {
+            Value::Vec3(ctx.view_face_normal_x, ctx.view_face_normal_y, ctx.view_face_normal_z)
+        }
         InputKind::ViewDir => Value::Vec3(ctx.view_dir_x, ctx.view_dir_y, ctx.view_dir_z),
         InputKind::Uv => Value::Vec2(ctx.uv_x, ctx.uv_y),
         InputKind::Bary => Value::Vec3(ctx.bary_x, ctx.bary_y, ctx.bary_z),

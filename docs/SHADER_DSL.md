@@ -93,6 +93,8 @@ Typing rules (summary):
 | `pos` | `vec3` | Interpolated world-space shading position |
 | `normal` | `vec3` | Interpolated smooth/shading unit normal |
 | `face_normal` | `vec3` | Geometric flat triangle unit normal |
+| `view_normal` | `vec3` | Camera/view-space shading unit normal (`+X` right, `+Y` up, `+Z` toward viewer) |
+| `view_face_normal` | `vec3` | Camera/view-space flat triangle unit normal |
 | `view_dir` | `vec3` | Normalized direction from fragment to camera |
 | `uv` | `vec2` | Interpolated texture coordinates |
 | `bary` | `vec3` | Triangle barycentric coordinates `(u, v, w)` |

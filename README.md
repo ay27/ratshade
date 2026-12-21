@@ -86,6 +86,7 @@ mix(clay, line_color, edge * 0.78)
 
 ```sh
 ratshade input.obj --shader clay --out clay.png
+ratshade zup_model.obj --up z --shader clay --views 4 --size 800x800 --out sheet.png
 ratshade input.ply --shader shaders/backface.rsl --views 4 --size 1024x1024 --out sheet.png
 ratshade input.obj --shader wireframe --stats-json stats.json --out wire.png
 ratshade --list-presets
@@ -123,8 +124,9 @@ python3 bench/gen_mesh.py --malformed --out bench/fixtures/bad.obj
 - [x] **Phase 1**: End-to-end pipeline (`mesh_io` -> `shader_dsl` -> `rasterizer` -> `png_out` -> `cli`) producing PNGs and topology JSON.
 - [x] **Phase 2**: Full AnTT verification across all 5 crates (`png_out`, `shader_dsl`, `mesh_io`, `rasterizer`, `cli`) and proved static `ratshade_o3` ELF (`457,488` bytes).
 - [x] **Phase 3 (Benchmarks)**: Complex public 3D models vs headless Blender 3.6.23 Cycles CPU benchmark (`bench/fetch_models.sh`, `bench/blender_render.py`, `bench/bench_compare.py`).
+- [x] **Phase 3 (Diagnostics UX)**: Camera-relative lighting (`view_normal` / `view_face_normal`) across all lit presets and `--up <axis>` model up-axis override.
 - [ ] **Phase 3 (Follow-up)**: Formal AnTT proof of `shader_dsl` AST≡VM equivalence, Agent Skill / MCP wrapper, published GitHub Release binary.
-- [ ] **v0.2**: GLB support, texture sampling, screen-space AO, camera-relative lighting option for multi-view sheets.
+- [ ] **v0.2**: GLB support, texture sampling, screen-space AO.
 
 ---
 

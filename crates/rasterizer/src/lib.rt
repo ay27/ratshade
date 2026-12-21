@@ -12,5 +12,5 @@ mod tile;
 #[cfg(test)]
 mod tests;
 
-pub use camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera};
+pub use camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
 pub use tile::{Framebuffer, render, render_with_camera};

@@ -14,6 +14,28 @@ pub enum ViewLayout {
     FourView,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum UpAxis {
+    PosX,
+    NegX,
+    PosY,
+    NegY,
+    PosZ,
+    NegZ,
+}
+
+/// Returns a right-handed basis `(right, up, front)` satisfying `right × up = front`.
+pub(crate) fn up_axis_basis(axis: UpAxis) -> (Vec3, Vec3, Vec3) {
+    match axis {
+        UpAxis::PosY => (vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0), vec3(0.0, 0.0, 1.0)),
+        UpAxis::NegY => (vec3(1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0), vec3(0.0, 0.0, -1.0)),
+        UpAxis::PosZ => (vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, 1.0), vec3(0.0, -1.0, 0.0)),
+        UpAxis::NegZ => (vec3(1.0, 0.0, 0.0), vec3(0.0, 0.0, -1.0), vec3(0.0, 1.0, 0.0)),
+        UpAxis::PosX => (vec3(0.0, 0.0, 1.0), vec3(1.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0)),
+        UpAxis::NegX => (vec3(0.0, 0.0, 1.0), vec3(-1.0, 0.0, 0.0), vec3(0.0, -1.0, 0.0)),
+    }
+}
+
 #[derive(Clone, Copy, Drop)]
 pub struct Camera {
     pub eye: Vec3,
@@ -35,6 +57,7 @@ pub struct RenderConfig {
     pub pitch_deg: f32,
     pub fov_y_deg: f32,
     pub layout: ViewLayout,
+    pub up_axis: UpAxis,
     pub bg_r: u8,
     pub bg_g: u8,
     pub bg_b: u8,
@@ -52,6 +75,7 @@ impl RenderConfig {
             pitch_deg: 25.0,
             fov_y_deg: 45.0,
             layout: ViewLayout::Single,
+            up_axis: UpAxis::PosY,
             bg_r: 24,
             bg_g: 26,
             bg_b: 32,
@@ -59,16 +83,18 @@ impl RenderConfig {
     }
 }
 
-/// Frames the bounding sphere of `stats` at roughly 75% of the limiting viewport axis.
+/// Frames the bounding sphere of `stats` at roughly 75% of the limiting viewport axis
+/// relative to the specified model `up_axis`.
 ///
 /// Empty, single-point, or non-finite bounding boxes fall back cleanly to a unit
 /// sphere centered at the origin so `eye`, `near`, and `far` are always valid.
-pub fn auto_frame_camera(
+pub fn auto_frame_camera_with_up(
     stats: &MeshStats,
     aspect: f32,
     yaw_deg: f32,
     pitch_deg: f32,
     fov_y_deg: f32,
+    up_axis: UpAxis,
 ) -> Camera {
     let valid_bbox = stats.vertex_count > 0
         && vec3_is_finite(stats.bbox_min)
@@ -110,13 +136,16 @@ pub fn auto_frame_camera(
     let dist_raw = safe_div(radius, f32_mul(0.75, eff_sin));
     let dist = f32_max(dist_raw, f32_mul(radius, 1.25));
 
+    let (right_axis, up_vec, front_axis) = up_axis_basis(up_axis);
     let yaw = deg_to_rad(safe_yaw);
     let pitch = deg_to_rad(safe_pitch);
     let cos_p = safe_cos(pitch);
-    let dir = vec3(
-        f32_mul(safe_sin(yaw), cos_p),
-        safe_sin(pitch),
-        f32_mul(safe_cos(yaw), cos_p),
+    let dir = vec3_add(
+        vec3_add(
+            vec3_scale(right_axis, f32_mul(safe_sin(yaw), cos_p)),
+            vec3_scale(up_vec, safe_sin(pitch)),
+        ),
+        vec3_scale(front_axis, f32_mul(safe_cos(yaw), cos_p)),
     );
     let eye = vec3_add(target, vec3_scale(dir, dist));
 
@@ -133,9 +162,20 @@ pub fn auto_frame_camera(
     Camera {
         eye,
         target,
-        up: vec3(0.0, 1.0, 0.0),
+        up: up_vec,
         fov_y_deg: safe_fov,
         near,
         far,
     }
+}
+
+/// Frames the bounding sphere of `stats` using the default `+Y` up axis.
+pub fn auto_frame_camera(
+    stats: &MeshStats,
+    aspect: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    fov_y_deg: f32,
+) -> Camera {
+    auto_frame_camera_with_up(stats, aspect, yaw_deg, pitch_deg, fov_y_deg, UpAxis::PosY)
 }

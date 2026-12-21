@@ -3,12 +3,13 @@ let key_dir = normalize(vec3(0.55, 0.78, 0.45));
 let fill_dir = normalize(vec3(-0.70, 0.25, 0.55));
 let rim_dir = normalize(vec3(-0.20, 0.45, -0.85));
 
-let n = normalize(normal);
+let n = normalize(view_normal);
+let wn = normalize(normal);
 let v = normalize(view_dir);
 
 let key = clamp(dot(n, key_dir), 0.0, 1.0);
 let fill = clamp(dot(n, fill_dir), 0.0, 1.0);
-let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);
+let rim = pow(clamp(1.0 - abs(dot(wn, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);
 
 let base = vec3(0.76, 0.77, 0.79);
 let shaded = base * (0.18 + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;

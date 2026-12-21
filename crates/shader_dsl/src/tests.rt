@@ -13,12 +13,13 @@ let key_dir = normalize(vec3(0.55, 0.78, 0.45));
 let fill_dir = normalize(vec3(-0.70, 0.25, 0.55));
 let rim_dir = normalize(vec3(-0.20, 0.45, -0.85));
 
-let n = normalize(normal);
+let n = normalize(view_normal);
+let wn = normalize(normal);
 let v = normalize(view_dir);
 
 let key = clamp(dot(n, key_dir), 0.0, 1.0);
 let fill = clamp(dot(n, fill_dir), 0.0, 1.0);
-let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);
+let rim = pow(clamp(1.0 - abs(dot(wn, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);
 
 let base = vec3(0.76, 0.77, 0.79);
 let shaded = base * (0.18 + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;
@@ -27,7 +28,7 @@ clamp(shaded, 0.0, 1.0)\n";
 const WIREFRAME_RSL: &[u8] = b"\
 // Clay shading with anti-aliased barycentric wireframe overlay (v0.1 .rsl)
 let key_dir = normalize(vec3(0.55, 0.78, 0.45));
-let n = normalize(normal);
+let n = normalize(view_normal);
 let ndl = clamp(dot(n, key_dir), 0.0, 1.0);
 
 let clay = vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl);
@@ -39,7 +40,7 @@ mix(clay, line_color, edge * 0.78)\n";
 const BACKFACE_RSL: &[u8] = b"\
 // Winding / backface orientation diagnostic shader (v0.1 .rsl)
 let key_dir = normalize(vec3(0.50, 0.75, 0.60));
-let n = normalize(face_normal);
+let n = normalize(view_face_normal);
 let ndl = clamp(abs(dot(n, key_dir)), 0.0, 1.0);
 let edge = wireframe(bary, 0.9);
 
@@ -73,7 +74,7 @@ let checker = if is_even {
 };
 
 let key_dir = normalize(vec3(0.45, 0.70, 0.55));
-let ndl = clamp(dot(normalize(normal), key_dir), 0.0, 1.0);
+let ndl = clamp(dot(normalize(view_normal), key_dir), 0.0, 1.0);
 let lit = checker * (0.40 + 0.60 * ndl);
 
 if out_of_range {
@@ -100,6 +101,12 @@ fn sample_front_ctx() -> FragCtx {
         face_normal_x: 0.0,
         face_normal_y: 1.0,
         face_normal_z: 0.0,
+        view_normal_x: 0.2,
+        view_normal_y: 0.7,
+        view_normal_z: 0.68,
+        view_face_normal_x: 0.0,
+        view_face_normal_y: 0.9,
+        view_face_normal_z: 0.43,
         view_dir_x: 0.0,
         view_dir_y: 0.2,
         view_dir_z: 0.98,
@@ -126,6 +133,12 @@ fn sample_edge_back_ctx() -> FragCtx {
         face_normal_x: -0.5,
         face_normal_y: 0.0,
         face_normal_z: -0.86,
+        view_normal_x: -0.4,
+        view_normal_y: 0.1,
+        view_normal_z: -0.9,
+        view_face_normal_x: -0.3,
+        view_face_normal_y: 0.0,
+        view_face_normal_z: -0.95,
         view_dir_x: 0.1,
         view_dir_y: 0.1,
         view_dir_z: 0.99,
@@ -152,6 +165,12 @@ fn sample_degenerate_ctx() -> FragCtx {
         face_normal_x: f32::NAN,
         face_normal_y: 0.0,
         face_normal_z: 0.0,
+        view_normal_x: f32::NAN,
+        view_normal_y: 0.0,
+        view_normal_z: 0.0,
+        view_face_normal_x: f32::INFINITY,
+        view_face_normal_y: 0.0,
+        view_face_normal_z: 0.0,
         view_dir_x: 0.0,
         view_dir_y: 0.0,
         view_dir_z: 0.0,
@@ -277,7 +296,7 @@ fn all_builtins_shadowing_and_short_circuit() {
     let src = b"
         let p = pos + 0.5;
         let q = 1.0 - p;
-        let c = cross(q, face_normal);
+        let c = cross(q, face_normal) + view_normal * 0.1 + view_face_normal * 0.05;
         let l = length(c);
         let a = abs(vec3(-l, face_id, tri_quality));
         let lo = min(vec3(0.1), max(vec3(0.0), a));

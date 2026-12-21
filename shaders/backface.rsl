@@ -1,6 +1,6 @@
 // Winding / backface orientation diagnostic shader (v0.1 .rsl)
 let key_dir = normalize(vec3(0.50, 0.75, 0.60));
-let n = normalize(face_normal);
+let n = normalize(view_face_normal);
 let ndl = clamp(abs(dot(n, key_dir)), 0.0, 1.0);
 let edge = wireframe(bary, 0.9);
 

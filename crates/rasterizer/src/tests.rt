@@ -3,7 +3,7 @@
 use mesh_io::{Mesh, MeshStats, Triangle, Vec2, Vec3, compute_stats};
 use shader_dsl::{Program, parse_and_compile};
 
-use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera};
+use crate::camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
 use crate::math::{f32_gt, f32_le, f32_sub};
 use crate::tile::{Framebuffer, render, render_with_camera};
 
@@ -11,18 +11,19 @@ const CLAY_RSL: &[u8] = b"\
 let key_dir = normalize(vec3(0.55, 0.78, 0.45));\n\
 let fill_dir = normalize(vec3(-0.70, 0.25, 0.55));\n\
 let rim_dir = normalize(vec3(-0.20, 0.45, -0.85));\n\
-let n = normalize(normal);\n\
+let n = normalize(view_normal);\n\
+let wn = normalize(normal);\n\
 let v = normalize(view_dir);\n\
 let key = clamp(dot(n, key_dir), 0.0, 1.0);\n\
 let fill = clamp(dot(n, fill_dir), 0.0, 1.0);\n\
-let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);\n\
+let rim = pow(clamp(1.0 - abs(dot(wn, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);\n\
 let base = vec3(0.76, 0.77, 0.79);\n\
 let shaded = base * (0.18 + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;\n\
 clamp(shaded, 0.0, 1.0)\n";
 
 const BACKFACE_RSL: &[u8] = b"\
 let key_dir = normalize(vec3(0.50, 0.75, 0.60));\n\
-let n = normalize(face_normal);\n\
+let n = normalize(view_face_normal);\n\
 let ndl = clamp(abs(dot(n, key_dir)), 0.0, 1.0);\n\
 let edge = wireframe(bary, 0.9);\n\
 let tone = if front_facing {\n\
@@ -310,4 +311,32 @@ fn render_four_view_layout() {
     let hdiv = (48 * 97 + 10) * 3;
     assert!(fb.pixels[vdiv] == 12 && fb.pixels[vdiv + 1] == 14 && fb.pixels[vdiv + 2] == 18);
     assert!(fb.pixels[hdiv] == 12 && fb.pixels[hdiv + 1] == 14 && fb.pixels[hdiv + 2] == 18);
+}
+
+#[test]
+fn auto_frame_camera_z_up_and_camrel_lighting() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let cam_z = auto_frame_camera_with_up(&stats, 1.0, 0.0, 0.0, 45.0, UpAxis::PosZ);
+    assert_approx(cam_z.up.x, 0.0, 1.0e-5);
+    assert_approx(cam_z.up.y, 0.0, 1.0e-5);
+    assert_approx(cam_z.up.z, 1.0, 1.0e-5);
+    assert!(f32_gt(cam_z.target.y, cam_z.eye.y));
+
+    let prog = compile_shader(CLAY_RSL);
+    let mut cfg_front = RenderConfig::default_single(64, 64);
+    cfg_front.yaw_deg = 0.0;
+    cfg_front.pitch_deg = 0.0;
+    let fb_front = render(&cube, &stats, &prog, &cfg_front);
+    assert!(fb_front.pixels.len() == 64 * 64 * 3);
+
+    let mut cfg_back = RenderConfig::default_single(64, 64);
+    cfg_back.yaw_deg = 180.0;
+    cfg_back.pitch_deg = 0.0;
+    let fb_back = render(&cube, &stats, &prog, &cfg_back);
+    assert!(fb_back.pixels.len() == 64 * 64 * 3);
+
+    let c = (32 * 64 + 32) * 3;
+    assert!(fb_front.pixels[c] > 100 && fb_front.pixels[c + 1] > 100 && fb_front.pixels[c + 2] > 100);
+    assert!(fb_back.pixels[c] > 100 && fb_back.pixels[c + 1] > 100 && fb_back.pixels[c + 2] > 100);
 }

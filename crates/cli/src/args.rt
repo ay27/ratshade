@@ -1,6 +1,6 @@
 //! Command-line argument parsing and validation for `ratshade`.
 
-use rasterizer::ViewLayout;
+use rasterizer::{UpAxis, ViewLayout};
 
 pub const DEFAULT_OUT: &str = "out.png";
 pub const DEFAULT_SHADER: &str = "clay";
@@ -31,6 +31,7 @@ pub struct CliOptions {
     pub width: usize,
     pub height: usize,
     pub views: ViewMode,
+    pub up_axis: UpAxis,
     pub ssaa: usize,
     pub threads: usize,
     pub yaw_deg: Option<f32>,
@@ -46,7 +47,7 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "Usage: ratshade [OPTIONS] <input.obj|input.ply>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: clay)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
+    "Usage: ratshade [OPTIONS] <input.obj|input.ply>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: clay)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: y)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -84,6 +85,20 @@ fn parse_finite_f32(s: &str, flag: &str) -> Result<f32, String> {
         return Err(format!("non-finite float for {flag}: '{s}'"));
     }
     Ok(val)
+}
+
+pub fn parse_up_axis(val: &str) -> Result<UpAxis, String> {
+    match val {
+        "y" | "+y" | "Y" | "+Y" => Ok(UpAxis::PosY),
+        "-y" | "-Y" => Ok(UpAxis::NegY),
+        "z" | "+z" | "Z" | "+Z" => Ok(UpAxis::PosZ),
+        "-z" | "-Z" => Ok(UpAxis::NegZ),
+        "x" | "+x" | "X" | "+X" => Ok(UpAxis::PosX),
+        "-x" | "-X" => Ok(UpAxis::NegX),
+        _ => Err(format!(
+            "invalid --up '{val}': expected y, z, x, -y, -z, or -x"
+        )),
+    }
 }
 
 pub fn parse_size(s: &str) -> Result<(usize, usize), String> {
@@ -159,6 +174,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut width: usize = DEFAULT_WIDTH;
     let mut height: usize = DEFAULT_HEIGHT;
     let mut views = ViewMode::Single;
+    let mut up_axis = UpAxis::PosY;
     let mut ssaa: usize = 1;
     let mut threads: usize = 0;
     let mut yaw_deg: Option<f32> = None;
@@ -230,6 +246,10 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     _ => return Err(format!("invalid --views '{val}': expected 1 or 4")),
                 }
             }
+            "--up" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                up_axis = parse_up_axis(val)?;
+            }
             "--ssaa" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 match val {
@@ -295,6 +315,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         width,
         height,
         views,
+        up_axis,
         ssaa,
         threads,
         yaw_deg,

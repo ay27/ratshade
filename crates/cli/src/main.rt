@@ -158,6 +158,7 @@ fn run(raw_args: &[String]) -> Result<(), String> {
 
     let mut config = RenderConfig::default_single(opts.width, opts.height);
     config.layout = opts.views.to_layout();
+    config.up_axis = opts.up_axis;
     config.ssaa = opts.ssaa;
     config.threads = args::resolve_threads(opts.threads);
     if let Some(yaw) = opts.yaw_deg {

@@ -14,7 +14,7 @@ let checker = if is_even {
 };
 
 let key_dir = normalize(vec3(0.45, 0.70, 0.55));
-let ndl = clamp(dot(normalize(normal), key_dir), 0.0, 1.0);
+let ndl = clamp(dot(normalize(view_normal), key_dir), 0.0, 1.0);
 let lit = checker * (0.40 + 0.60 * ndl);
 
 if out_of_range {

@@ -5,11 +5,11 @@ use mesh_io::{Mesh, MeshStats, Vec2, Vec3};
 use shader_dsl::{FragCtx, Program, eval_vm};
 use std::thread;
 
-use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera};
+use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera_with_up};
 use crate::math::{
     SQRT_3, Vec4, f32_add, f32_clamp, f32_ge, f32_gt, f32_le, f32_lt, f32_max, f32_min, f32_mul,
     f32_sub, f32_to_u8_color, f32_to_usize_sat, mat4_look_at, mat4_mul, mat4_mul_vec4,
-    mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_cross,
+    mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_cross, vec3_dot,
     vec3_is_finite, vec3_len, vec3_len_sq, vec3_normalize_or, vec3_sub,
 };
 
@@ -38,6 +38,7 @@ struct PreparedTri {
     uv1: Vec2,
     uv2: Vec2,
     face_normal: Vec3,
+    view_face_normal: Vec3,
     sx0: f32,
     sy0: f32,
     sx1: f32,
@@ -69,6 +70,9 @@ struct PreparedScene {
     tiles_x: usize,
     tiles_y: usize,
     camera_eye: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    cam_back: Vec3,
     near: f32,
     far: f32,
     tris: Vec<PreparedTri>,
@@ -200,6 +204,9 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
     );
     let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
     let view = mat4_look_at(camera.eye, camera.target, camera.up);
+    let cam_right = vec3(view.m[0], view.m[1], view.m[2]);
+    let cam_up = vec3(view.m[4], view.m[5], view.m[6]);
+    let cam_back = vec3(view.m[8], view.m[9], view.m[10]);
     let proj = mat4_perspective(camera.fov_y_deg, aspect, safe_near, safe_far);
     let vp = mat4_mul(&proj, &view);
 
@@ -222,6 +229,9 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             tiles_x,
             tiles_y,
             camera_eye: camera.eye,
+            cam_right,
+            cam_up,
+            cam_back,
             near: safe_near,
             far: safe_far,
             tris,
@@ -254,6 +264,14 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             continue;
         }
         let face_normal = vec3_normalize_or(cross, vec3(0.0, 1.0, 0.0));
+        let view_face_normal = vec3_normalize_or(
+            vec3(
+                vec3_dot(face_normal, cam_right),
+                vec3_dot(face_normal, cam_up),
+                vec3_dot(face_normal, cam_back),
+            ),
+            vec3(0.0, 0.0, 1.0),
+        );
         let tri_quality = compute_tri_quality(p0, p1, p2, area2_3d);
 
         let c0 = mat4_mul_vec4(&vp, Vec4 { x: p0.x, y: p0.y, z: p0.z, w: 1.0 });
@@ -364,6 +382,7 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             uv1: tri.uv1,
             uv2: tri.uv2,
             face_normal,
+            view_face_normal,
             sx0,
             sy0,
             sx1,
@@ -432,6 +451,9 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
         tiles_x,
         tiles_y,
         camera_eye: camera.eye,
+        cam_right,
+        cam_up,
+        cam_back,
         near: safe_near,
         far: safe_far,
         tris,
@@ -610,6 +632,14 @@ fn rasterize_tile(
                             let pos = interp_vec3(tri.p0, tri.p1, tri.p2, pc0, pc1, pc2);
                             let raw_n = interp_vec3(tri.n0, tri.n1, tri.n2, pc0, pc1, pc2);
                             let normal = vec3_normalize_or(raw_n, tri.face_normal);
+                            let view_normal = vec3_normalize_or(
+                                vec3(
+                                    vec3_dot(normal, scene.cam_right),
+                                    vec3_dot(normal, scene.cam_up),
+                                    vec3_dot(normal, scene.cam_back),
+                                ),
+                                tri.view_face_normal,
+                            );
                             let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
                             let view_dir = vec3_normalize_or(
                                 vec3_sub(scene.camera_eye, pos),
@@ -626,6 +656,12 @@ fn rasterize_tile(
                                 face_normal_x: tri.face_normal.x,
                                 face_normal_y: tri.face_normal.y,
                                 face_normal_z: tri.face_normal.z,
+                                view_normal_x: view_normal.x,
+                                view_normal_y: view_normal.y,
+                                view_normal_z: view_normal.z,
+                                view_face_normal_x: tri.view_face_normal.x,
+                                view_face_normal_y: tri.view_face_normal.y,
+                                view_face_normal_z: tri.view_face_normal.z,
                                 view_dir_x: view_dir.x,
                                 view_dir_y: view_dir.y,
                                 view_dir_z: view_dir.z,
@@ -910,12 +946,13 @@ fn render_quadrant(
         pitch_deg,
         fov_y_deg: base.fov_y_deg,
         layout: ViewLayout::Single,
+        up_axis: base.up_axis,
         bg_r: base.bg_r,
         bg_g: base.bg_g,
         bg_b: base.bg_b,
     };
     let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
-    let cam = auto_frame_camera(stats, aspect, yaw_deg, pitch_deg, base.fov_y_deg);
+    let cam = auto_frame_camera_with_up(stats, aspect, yaw_deg, pitch_deg, base.fov_y_deg, base.up_axis);
     render_with_camera(mesh, program, &cam, &sub_cfg)
 }
 
@@ -945,24 +982,26 @@ pub fn render(
     match config.layout {
         ViewLayout::Single => {
             let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
-            let cam = auto_frame_camera(
+            let cam = auto_frame_camera_with_up(
                 stats,
                 aspect,
                 config.yaw_deg,
                 config.pitch_deg,
                 config.fov_y_deg,
+                config.up_axis,
             );
             render_with_camera(mesh, program, &cam, config)
         }
         ViewLayout::FourView => {
             if config.width < 3 || config.height < 3 {
                 let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
-                let cam = auto_frame_camera(
+                let cam = auto_frame_camera_with_up(
                     stats,
                     aspect,
                     config.yaw_deg,
                     config.pitch_deg,
                     config.fov_y_deg,
+                    config.up_axis,
                 );
                 return render_with_camera(mesh, program, &cam, config);
             }
