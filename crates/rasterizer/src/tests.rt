@@ -1,6 +1,6 @@
 //! Unit tests for auto-framing, shader rendering, occlusion, SSAA, threads, and four-view.
 
-use mesh_io::{Mesh, MeshStats, Triangle, Vec2, Vec3, compute_stats};
+use mesh_io::{AlphaMode, Material, Mesh, MeshStats, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode, compute_stats};
 use shader_dsl::{Program, parse_and_compile};
 
 use crate::camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
@@ -40,6 +40,8 @@ clamp(n * 0.5 + vec3(0.5, 0.5, 0.5), 0.0, 1.0)\n";
 const DEPTH_COLOR_RSL: &[u8] = b"\
 if pos.z > -0.5 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }\n";
 
+const ALBEDO_RAW_RSL: &[u8] = b"clamp(albedo, 0.0, 1.0)\n";
+
 fn compile_shader(src: &[u8]) -> Program {
     match parse_and_compile(src) {
         Ok(p) => p,
@@ -65,6 +67,7 @@ fn push_quad(
         uv0: uv00,
         uv1: uv10,
         uv2: uv11,
+        material_id: 0,
     });
     tris.push(Triangle {
         i0: a,
@@ -73,6 +76,7 @@ fn push_quad(
         uv0: uv00,
         uv1: uv11,
         uv2: uv01,
+        material_id: 0,
     });
 }
 
@@ -100,7 +104,10 @@ fn make_unit_cube() -> Mesh {
     Mesh {
         positions,
         normals: Vec::new(),
+        tangents: Vec::new(),
         triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
     }
 }
 
@@ -116,8 +123,8 @@ fn make_two_overlapping_tris(near_first: bool) -> Mesh {
     positions.push(Vec3 { x: 0.0, y: 0.8, z: 0.0 });
 
     let uv = Vec2 { u: 0.0, v: 0.0 };
-    let far_tri = Triangle { i0: 0, i1: 1, i2: 2, uv0: uv, uv1: uv, uv2: uv };
-    let near_tri = Triangle { i0: 3, i1: 4, i2: 5, uv0: uv, uv1: uv, uv2: uv };
+    let far_tri = Triangle { i0: 0, i1: 1, i2: 2, uv0: uv, uv1: uv, uv2: uv, material_id: 0 };
+    let near_tri = Triangle { i0: 3, i1: 4, i2: 5, uv0: uv, uv1: uv, uv2: uv, material_id: 0 };
 
     let mut triangles: Vec<Triangle> = Vec::with_capacity(2);
     if near_first {
@@ -130,7 +137,10 @@ fn make_two_overlapping_tris(near_first: bool) -> Mesh {
     Mesh {
         positions,
         normals: Vec::new(),
+        tangents: Vec::new(),
         triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
     }
 }
 
@@ -339,4 +349,236 @@ fn auto_frame_camera_z_up_and_camrel_lighting() {
     let c = (32 * 64 + 32) * 3;
     assert!(fb_front.pixels[c] > 100 && fb_front.pixels[c + 1] > 100 && fb_front.pixels[c + 2] > 100);
     assert!(fb_back.pixels[c] > 100 && fb_back.pixels[c + 1] > 100 && fb_back.pixels[c + 2] > 100);
+}
+
+#[test]
+fn textured_quad_alpha_mask_and_normal_map() {
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 2.5 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let cfg = RenderConfig::default_single(64, 64);
+
+    // 1. 2x2 texture: top-left red, top-right green, bottom-left blue, bottom-right yellow.
+    let mut tex_px: Vec<u8> = Vec::new();
+    tex_px.extend_from_slice(&[255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255]);
+    let mut pos: Vec<Vec3> = Vec::new();
+    pos.push(Vec3 { x: -1.0, y: -1.0, z: 0.0 });
+    pos.push(Vec3 { x: 1.0, y: -1.0, z: 0.0 });
+    pos.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    pos.push(Vec3 { x: -1.0, y: 1.0, z: 0.0 });
+    let mut tris: Vec<Triangle> = Vec::new();
+    // Top-left (-1, 1) -> UV (0, 0); bottom-left (-1, -1) -> UV (0, 1).
+    tris.push(Triangle {
+        i0: 0, i1: 1, i2: 2,
+        uv0: Vec2 { u: 0.0, v: 1.0 },
+        uv1: Vec2 { u: 1.0, v: 1.0 },
+        uv2: Vec2 { u: 1.0, v: 0.0 },
+        material_id: 0,
+    });
+    tris.push(Triangle {
+        i0: 0, i1: 2, i2: 3,
+        uv0: Vec2 { u: 0.0, v: 1.0 },
+        uv1: Vec2 { u: 1.0, v: 0.0 },
+        uv2: Vec2 { u: 0.0, v: 0.0 },
+        material_id: 0,
+    });
+    let mut mats: Vec<Material> = Vec::new();
+    mats.push(Material {
+        base_color_factor: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        base_color_tex: Some(0),
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+    });
+    let mut texs: Vec<Texture> = Vec::new();
+    texs.push(Texture {
+        width: 2,
+        height: 2,
+        pixels: tex_px,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+    });
+    let quad = Mesh {
+        positions: pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris,
+        materials: mats,
+        textures: texs,
+    };
+    let albedo_prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb_tex = render_with_camera(&quad, &albedo_prog, &cam, &cfg);
+    assert!(fb_tex.pixels.len() == 64 * 64 * 3);
+    let tl = (4 * 64 + 4) * 3;
+    let tr = (4 * 64 + 59) * 3;
+    let bl = (59 * 64 + 4) * 3;
+    assert!(fb_tex.pixels[tl] > 180 && fb_tex.pixels[tl + 1] < 60 && fb_tex.pixels[tl + 2] < 60);
+    assert!(fb_tex.pixels[tr + 1] > 180 && fb_tex.pixels[tr] < 60);
+    assert!(fb_tex.pixels[bl + 2] > 180 && fb_tex.pixels[bl] < 60);
+
+    // 2. ALPHA_MASK cutout: near quad left half transparent, right half red; far quad solid green.
+    let mut m_pos: Vec<Vec3> = Vec::new();
+    // Far green quad at z = -0.5
+    m_pos.push(Vec3 { x: -1.0, y: -1.0, z: -0.5 });
+    m_pos.push(Vec3 { x: 1.0, y: -1.0, z: -0.5 });
+    m_pos.push(Vec3 { x: 1.0, y: 1.0, z: -0.5 });
+    m_pos.push(Vec3 { x: -1.0, y: 1.0, z: -0.5 });
+    // Near cutout quad at z = 0.0
+    m_pos.push(Vec3 { x: -1.0, y: -1.0, z: 0.0 });
+    m_pos.push(Vec3 { x: 1.0, y: -1.0, z: 0.0 });
+    m_pos.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    m_pos.push(Vec3 { x: -1.0, y: 1.0, z: 0.0 });
+    let mut m_tris: Vec<Triangle> = Vec::new();
+    let z_uv = Vec2 { u: 0.0, v: 0.0 };
+    m_tris.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z_uv, uv1: z_uv, uv2: z_uv, material_id: 0 });
+    m_tris.push(Triangle { i0: 0, i1: 2, i2: 3, uv0: z_uv, uv1: z_uv, uv2: z_uv, material_id: 0 });
+    m_tris.push(Triangle {
+        i0: 4, i1: 5, i2: 6,
+        uv0: Vec2 { u: 0.0, v: 1.0 },
+        uv1: Vec2 { u: 1.0, v: 1.0 },
+        uv2: Vec2 { u: 1.0, v: 0.0 },
+        material_id: 1,
+    });
+    m_tris.push(Triangle {
+        i0: 4, i1: 6, i2: 7,
+        uv0: Vec2 { u: 0.0, v: 1.0 },
+        uv1: Vec2 { u: 1.0, v: 0.0 },
+        uv2: Vec2 { u: 0.0, v: 0.0 },
+        material_id: 1,
+    });
+    let mut mask_px: Vec<u8> = Vec::new();
+    mask_px.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 255]);
+    let mut m_mats: Vec<Material> = Vec::new();
+    m_mats.push(Material {
+        base_color_factor: Vec4 { x: 0.0, y: 1.0, z: 0.0, w: 1.0 },
+        base_color_tex: None,
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+    });
+    m_mats.push(Material {
+        base_color_factor: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        base_color_tex: Some(0),
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: AlphaMode::Mask,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+    });
+    let mut m_texs: Vec<Texture> = Vec::new();
+    m_texs.push(Texture {
+        width: 2,
+        height: 1,
+        pixels: mask_px,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+    });
+    let mask_mesh = Mesh {
+        positions: m_pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: m_tris,
+        materials: m_mats,
+        textures: m_texs,
+    };
+    let fb_mask = render_with_camera(&mask_mesh, &albedo_prog, &cam, &cfg);
+    assert!(fb_mask.pixels.len() == 64 * 64 * 3);
+    let left_mid = (32 * 64 + 18) * 3;
+    let right_mid = (32 * 64 + 46) * 3;
+    assert!(fb_mask.pixels[left_mid + 1] > 200 && fb_mask.pixels[left_mid] < 20);
+    assert!(fb_mask.pixels[right_mid] > 200 && fb_mask.pixels[right_mid + 1] < 20);
+
+    // 3. Normal map perturbation tilts flat +Z normal toward +X.
+    let mut n_pos: Vec<Vec3> = Vec::new();
+    n_pos.push(Vec3 { x: -1.0, y: -1.0, z: 0.0 });
+    n_pos.push(Vec3 { x: 1.0, y: -1.0, z: 0.0 });
+    n_pos.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    n_pos.push(Vec3 { x: -1.0, y: 1.0, z: 0.0 });
+    let mut n_tris: Vec<Triangle> = Vec::new();
+    n_tris.push(Triangle {
+        i0: 0, i1: 1, i2: 2,
+        uv0: Vec2 { u: 0.0, v: 1.0 },
+        uv1: Vec2 { u: 1.0, v: 1.0 },
+        uv2: Vec2 { u: 1.0, v: 0.0 },
+        material_id: 0,
+    });
+    n_tris.push(Triangle {
+        i0: 0, i1: 2, i2: 3,
+        uv0: Vec2 { u: 0.0, v: 1.0 },
+        uv1: Vec2 { u: 1.0, v: 0.0 },
+        uv2: Vec2 { u: 0.0, v: 0.0 },
+        material_id: 0,
+    });
+    let mut n_px: Vec<u8> = Vec::new();
+    // Tangent-space normal tilted strongly along +X.
+    n_px.extend_from_slice(&[240, 128, 180, 255]);
+    let mut n_mats: Vec<Material> = Vec::new();
+    n_mats.push(Material {
+        base_color_factor: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        base_color_tex: None,
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: Some(0),
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+    });
+    let mut n_texs: Vec<Texture> = Vec::new();
+    n_texs.push(Texture {
+        width: 1,
+        height: 1,
+        pixels: n_px,
+        wrap_s: WrapMode::ClampToEdge,
+        wrap_t: WrapMode::ClampToEdge,
+    });
+    let n_mesh = Mesh {
+        positions: n_pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: n_tris,
+        materials: n_mats,
+        textures: n_texs,
+    };
+    let n_prog = compile_shader(NORMAL_RSL);
+    let fb_norm = render_with_camera(&n_mesh, &n_prog, &cam, &cfg);
+    assert!(fb_norm.pixels.len() == 64 * 64 * 3);
+    let center = (32 * 64 + 32) * 3;
+    // Perturbed world normal X > 0.5 maps to R > 190 (unperturbed would be ~128).
+    assert!(fb_norm.pixels[center] > 190);
 }

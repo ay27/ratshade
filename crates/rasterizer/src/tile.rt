@@ -1,7 +1,7 @@
 //! Triangle pre-projection, 32x32 tile binning, supersampled rasterization,
 //! fork-join multithreading, and single / four-view compositing.
 
-use mesh_io::{Mesh, MeshStats, Vec2, Vec3};
+use mesh_io::{AlphaMode, Material, Mesh, MeshStats, Vec2, Vec3};
 use shader_dsl::{FragCtx, Program, eval_vm};
 use std::thread;
 
@@ -9,9 +9,10 @@ use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera_with_up}
 use crate::math::{
     SQRT_3, Vec4, f32_add, f32_clamp, f32_ge, f32_gt, f32_le, f32_lt, f32_max, f32_min, f32_mul,
     f32_sub, f32_to_u8_color, f32_to_usize_sat, mat4_look_at, mat4_mul, mat4_mul_vec4,
-    mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_cross, vec3_dot,
-    vec3_is_finite, vec3_len, vec3_len_sq, vec3_normalize_or, vec3_sub,
+    mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_add, vec3_cross,
+    vec3_dot, vec3_is_finite, vec3_len, vec3_len_sq, vec3_normalize_or, vec3_scale, vec3_sub,
 };
+use crate::texture::sample_texture_rgba;
 
 const EDGE_EPS: f32 = -1.0e-6;
 const NEAR_CLIP_W_MIN: f32 = 1.0e-5;
@@ -37,6 +38,11 @@ struct PreparedTri {
     uv0: Vec2,
     uv1: Vec2,
     uv2: Vec2,
+    t0: Vec3,
+    t1: Vec3,
+    t2: Vec3,
+    tangent_sign: f32,
+    material_id: usize,
     face_normal: Vec3,
     view_face_normal: Vec3,
     sx0: f32,
@@ -136,6 +142,105 @@ fn vertex_normal(mesh: &Mesh, idx: usize, fallback: Vec3) -> Vec3 {
         }
     }
     fallback
+}
+
+#[inline]
+fn vec3_neg(v: Vec3) -> Vec3 {
+    Vec3 {
+        x: f32_sub(0.0, v.x),
+        y: f32_sub(0.0, v.y),
+        z: f32_sub(0.0, v.z),
+    }
+}
+
+#[inline]
+fn fallback_tangent_for_normal(n: Vec3) -> Vec3 {
+    let up = if f32_lt(f32_max(n.y, f32_sub(0.0, n.y)), 0.99) {
+        vec3(0.0, 1.0, 0.0)
+    } else {
+        vec3(1.0, 0.0, 0.0)
+    };
+    vec3_normalize_or(vec3_cross(up, n), vec3(1.0, 0.0, 0.0))
+}
+
+fn compute_triangle_tangent(
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    face_normal: Vec3,
+) -> (Vec3, f32) {
+    let e1 = vec3_sub(p1, p0);
+    let e2 = vec3_sub(p2, p0);
+    let du1 = f32_sub(uv1.u, uv0.u);
+    let dv1 = f32_sub(uv1.v, uv0.v);
+    let du2 = f32_sub(uv2.u, uv0.u);
+    let dv2 = f32_sub(uv2.v, uv0.v);
+    let det = f32_sub(f32_mul(du1, dv2), f32_mul(du2, dv1));
+    let abs_det = f32_max(det, f32_sub(0.0, det));
+    if !abs_det.is_finite() || f32_le(abs_det, 1.0e-10) {
+        return (fallback_tangent_for_normal(face_normal), 1.0);
+    }
+    let inv_det = safe_div(1.0, det);
+    let t_raw = vec3_scale(vec3_sub(vec3_scale(e1, dv2), vec3_scale(e2, dv1)), inv_det);
+    let b_gltf = vec3_scale(vec3_sub(vec3_scale(e2, du1), vec3_scale(e1, du2)), inv_det);
+    // glTF normal maps use OpenGL +Y up (opposite glTF's top-down +V coordinate).
+    let b_gl = vec3_neg(b_gltf);
+    let t_ortho = vec3_sub(t_raw, vec3_scale(face_normal, vec3_dot(face_normal, t_raw)));
+    let t_norm = vec3_normalize_or(t_ortho, fallback_tangent_for_normal(face_normal));
+    let sign = if f32_lt(vec3_dot(vec3_cross(face_normal, t_norm), b_gl), 0.0) {
+        -1.0
+    } else {
+        1.0
+    };
+    (t_norm, sign)
+}
+
+#[inline]
+fn valid_tex_at<'a>(mesh: &'a Mesh, idx_opt: Option<usize>) -> Option<&'a mesh_io::Texture> {
+    match idx_opt {
+        Some(idx) if idx < mesh.textures.len() => {
+            let tex = &mesh.textures[idx];
+            if tex.width > 0 && tex.height > 0 {
+                if let Some(need) = tex.width.checked_mul(tex.height).and_then(|n| n.checked_mul(4)) {
+                    if tex.pixels.len() >= need {
+                        return Some(tex);
+                    }
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn sample_material_albedo(
+    mesh: &Mesh,
+    mat: &Material,
+    uv: Vec2,
+) -> (f32, f32, f32, f32, bool) {
+    match valid_tex_at(mesh, mat.base_color_tex) {
+        Some(tex) => {
+            let s = sample_texture_rgba(tex, uv.u, uv.v, true);
+            (
+                f32_clamp(f32_mul(s.0, mat.base_color_factor.x), 0.0, 1.0),
+                f32_clamp(f32_mul(s.1, mat.base_color_factor.y), 0.0, 1.0),
+                f32_clamp(f32_mul(s.2, mat.base_color_factor.z), 0.0, 1.0),
+                f32_clamp(f32_mul(s.3, mat.base_color_factor.w), 0.0, 1.0),
+                true,
+            )
+        }
+        None => (
+            f32_clamp(mat.base_color_factor.x, 0.0, 1.0),
+            f32_clamp(mat.base_color_factor.y, 0.0, 1.0),
+            f32_clamp(mat.base_color_factor.z, 0.0, 1.0),
+            f32_clamp(mat.base_color_factor.w, 0.0, 1.0),
+            false,
+        ),
+    }
 }
 
 #[inline]
@@ -370,6 +475,33 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
         let n1 = vertex_normal(mesh, tri.i1, face_normal);
         let n2 = vertex_normal(mesh, tri.i2, face_normal);
 
+        let (t0, t1, t2, tangent_sign) = if mesh.tangents.len() == vlen {
+            let mt0 = mesh.tangents[tri.i0];
+            let mt1 = mesh.tangents[tri.i1];
+            let mt2 = mesh.tangents[tri.i2];
+            let tv0 = vec3(mt0.x, mt0.y, mt0.z);
+            let tv1 = vec3(mt1.x, mt1.y, mt1.z);
+            let tv2 = vec3(mt2.x, mt2.y, mt2.z);
+            if f32_gt(vec3_len(tv0), 1.0e-4)
+                && f32_gt(vec3_len(tv1), 1.0e-4)
+                && f32_gt(vec3_len(tv2), 1.0e-4)
+            {
+                let sign = if f32_lt(mt0.w, 0.0) { -1.0 } else { 1.0 };
+                (
+                    vec3_normalize_or(tv0, fallback_tangent_for_normal(n0)),
+                    vec3_normalize_or(tv1, fallback_tangent_for_normal(n1)),
+                    vec3_normalize_or(tv2, fallback_tangent_for_normal(n2)),
+                    sign,
+                )
+            } else {
+                let (ft, fs) = compute_triangle_tangent(p0, p1, p2, tri.uv0, tri.uv1, tri.uv2, face_normal);
+                (ft, ft, ft, fs)
+            }
+        } else {
+            let (ft, fs) = compute_triangle_tangent(p0, p1, p2, tri.uv0, tri.uv1, tri.uv2, face_normal);
+            (ft, ft, ft, fs)
+        };
+
         let prepared_idx = tris.len();
         tris.push(PreparedTri {
             p0,
@@ -381,6 +513,11 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             uv0: tri.uv0,
             uv1: tri.uv1,
             uv2: tri.uv2,
+            t0,
+            t1,
+            t2,
+            tangent_sign,
+            material_id: tri.material_id,
             face_normal,
             view_face_normal,
             sx0,
@@ -462,6 +599,7 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
 }
 
 fn rasterize_tile(
+    mesh: &Mesh,
     scene: &PreparedScene,
     program: &Program,
     config: &RenderConfig,
@@ -628,10 +766,119 @@ fn rasterize_tile(
                             && local_idx < zbuf.len()
                             && f32_lt(depth, zbuf[local_idx])
                         {
+                            let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
+                            let mat_opt: Option<&Material> = if tri.material_id < mesh.materials.len() {
+                                Some(&mesh.materials[tri.material_id])
+                            } else {
+                                None
+                            };
+
+                            let (albedo_r, albedo_g, albedo_b, alpha, has_texture) = match mat_opt {
+                                Some(mat) => sample_material_albedo(mesh, mat, uv),
+                                None => (0.54, 0.56, 0.59, 1.0, false),
+                            };
+
+                            if let Some(mat) = mat_opt {
+                                match mat.alpha_mode {
+                                    AlphaMode::Mask => {
+                                        if f32_lt(alpha, mat.alpha_cutoff) {
+                                            px += 1;
+                                            continue;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+
                             zbuf[local_idx] = depth;
                             let pos = interp_vec3(tri.p0, tri.p1, tri.p2, pc0, pc1, pc2);
                             let raw_n = interp_vec3(tri.n0, tri.n1, tri.n2, pc0, pc1, pc2);
-                            let normal = vec3_normalize_or(raw_n, tri.face_normal);
+                            let mut normal = vec3_normalize_or(raw_n, tri.face_normal);
+                            let mut face_normal = tri.face_normal;
+
+                            let (metallic, roughness, ao, emissive_r, emissive_g, emissive_b) =
+                                match mat_opt {
+                                    Some(mat) => {
+                                        let (met, rough) = match valid_tex_at(mesh, mat.metallic_roughness_tex) {
+                                            Some(tex) => {
+                                                let mr = sample_texture_rgba(tex, uv.u, uv.v, false);
+                                                (
+                                                    f32_clamp(f32_mul(mr.2, mat.metallic_factor), 0.0, 1.0),
+                                                    f32_clamp(f32_mul(mr.1, mat.roughness_factor), 0.0, 1.0),
+                                                )
+                                            }
+                                            None => (
+                                                f32_clamp(mat.metallic_factor, 0.0, 1.0),
+                                                f32_clamp(mat.roughness_factor, 0.0, 1.0),
+                                            ),
+                                        };
+                                        let ao_val = match valid_tex_at(mesh, mat.occlusion_tex) {
+                                            Some(tex) => {
+                                                let oc = sample_texture_rgba(tex, uv.u, uv.v, false);
+                                                f32_clamp(
+                                                    f32_add(1.0, f32_mul(mat.occlusion_strength, f32_sub(oc.0, 1.0))),
+                                                    0.0,
+                                                    1.0,
+                                                )
+                                            }
+                                            None => 1.0,
+                                        };
+                                        let (er, eg, eb) = match valid_tex_at(mesh, mat.emissive_tex) {
+                                            Some(tex) => {
+                                                let em = sample_texture_rgba(tex, uv.u, uv.v, true);
+                                                (
+                                                    f32_max(f32_mul(em.0, mat.emissive_factor.x), 0.0),
+                                                    f32_max(f32_mul(em.1, mat.emissive_factor.y), 0.0),
+                                                    f32_max(f32_mul(em.2, mat.emissive_factor.z), 0.0),
+                                                )
+                                            }
+                                            None => (
+                                                f32_max(mat.emissive_factor.x, 0.0),
+                                                f32_max(mat.emissive_factor.y, 0.0),
+                                                f32_max(mat.emissive_factor.z, 0.0),
+                                            ),
+                                        };
+
+                                        if let Some(ntex) = valid_tex_at(mesh, mat.normal_tex) {
+                                            let ns = sample_texture_rgba(ntex, uv.u, uv.v, false);
+                                            let scale = if mat.normal_scale.is_finite() {
+                                                mat.normal_scale
+                                            } else {
+                                                1.0
+                                            };
+                                            let tx = f32_mul(f32_sub(f32_mul(ns.0, 2.0), 1.0), scale);
+                                            let ty = f32_mul(f32_sub(f32_mul(ns.1, 2.0), 1.0), scale);
+                                            let tz = f32_sub(f32_mul(ns.2, 2.0), 1.0);
+                                            let raw_t = interp_vec3(tri.t0, tri.t1, tri.t2, pc0, pc1, pc2);
+                                            let t_ortho = vec3_sub(
+                                                raw_t,
+                                                vec3_scale(normal, vec3_dot(normal, raw_t)),
+                                            );
+                                            let t_unit = vec3_normalize_or(
+                                                t_ortho,
+                                                fallback_tangent_for_normal(normal),
+                                            );
+                                            let b_unit = vec3_scale(
+                                                vec3_cross(normal, t_unit),
+                                                tri.tangent_sign,
+                                            );
+                                            let perturbed = vec3_add(
+                                                vec3_add(vec3_scale(t_unit, tx), vec3_scale(b_unit, ty)),
+                                                vec3_scale(normal, tz),
+                                            );
+                                            normal = vec3_normalize_or(perturbed, normal);
+                                        }
+
+                                        if mat.double_sided && !tri.front_facing {
+                                            normal = vec3_neg(normal);
+                                            face_normal = vec3_neg(face_normal);
+                                        }
+
+                                        (met, rough, ao_val, er, eg, eb)
+                                    }
+                                    None => (0.0, 0.72, 1.0, 0.0, 0.0, 0.0),
+                                };
+
                             let view_normal = vec3_normalize_or(
                                 vec3(
                                     vec3_dot(normal, scene.cam_right),
@@ -640,7 +887,14 @@ fn rasterize_tile(
                                 ),
                                 tri.view_face_normal,
                             );
-                            let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
+                            let view_face_normal = vec3_normalize_or(
+                                vec3(
+                                    vec3_dot(face_normal, scene.cam_right),
+                                    vec3_dot(face_normal, scene.cam_up),
+                                    vec3_dot(face_normal, scene.cam_back),
+                                ),
+                                tri.view_face_normal,
+                            );
                             let view_dir = vec3_normalize_or(
                                 vec3_sub(scene.camera_eye, pos),
                                 vec3(0.0, 0.0, 1.0),
@@ -653,15 +907,15 @@ fn rasterize_tile(
                                 normal_x: normal.x,
                                 normal_y: normal.y,
                                 normal_z: normal.z,
-                                face_normal_x: tri.face_normal.x,
-                                face_normal_y: tri.face_normal.y,
-                                face_normal_z: tri.face_normal.z,
+                                face_normal_x: face_normal.x,
+                                face_normal_y: face_normal.y,
+                                face_normal_z: face_normal.z,
                                 view_normal_x: view_normal.x,
                                 view_normal_y: view_normal.y,
                                 view_normal_z: view_normal.z,
-                                view_face_normal_x: tri.view_face_normal.x,
-                                view_face_normal_y: tri.view_face_normal.y,
-                                view_face_normal_z: tri.view_face_normal.z,
+                                view_face_normal_x: view_face_normal.x,
+                                view_face_normal_y: view_face_normal.y,
+                                view_face_normal_z: view_face_normal.z,
                                 view_dir_x: view_dir.x,
                                 view_dir_y: view_dir.y,
                                 view_dir_z: view_dir.z,
@@ -674,6 +928,17 @@ fn rasterize_tile(
                                 front_facing: tri.front_facing,
                                 face_id: usize_to_f32(tri.face_id),
                                 tri_quality: tri.tri_quality,
+                                albedo_r,
+                                albedo_g,
+                                albedo_b,
+                                alpha,
+                                metallic,
+                                roughness,
+                                ao,
+                                emissive_r,
+                                emissive_g,
+                                emissive_b,
+                                has_texture,
                             };
                             let rgb = eval_vm(program, &ctx);
                             if let Some(base) = local_idx.checked_mul(3) {
@@ -786,6 +1051,7 @@ fn rasterize_tile(
 }
 
 fn render_tile_range(
+    mesh: &Mesh,
     scene: &PreparedScene,
     program: &Program,
     config: &RenderConfig,
@@ -800,7 +1066,7 @@ fn render_tile_range(
         let mut out: Vec<TileOutput> = Vec::with_capacity(count);
         let mut tid = start_tile;
         while tid < end_tile {
-            out.push(rasterize_tile(scene, program, config, tid));
+            out.push(rasterize_tile(mesh, scene, program, config, tid));
             tid += 1;
         }
         return out;
@@ -810,8 +1076,8 @@ fn render_tile_range(
     let left_workers = workers / 2;
     let right_workers = workers - left_workers;
     let (mut left_out, mut right_out) = thread::join(
-        move || render_tile_range(scene, program, config, start_tile, mid_tile, left_workers),
-        move || render_tile_range(scene, program, config, mid_tile, end_tile, right_workers),
+        move || render_tile_range(mesh, scene, program, config, start_tile, mid_tile, left_workers),
+        move || render_tile_range(mesh, scene, program, config, mid_tile, end_tile, right_workers),
     );
     left_out.append(&mut right_out);
     left_out
@@ -914,7 +1180,7 @@ pub fn render_with_camera(
         1
     };
 
-    let tiles = render_tile_range(&scene, program, config, 0, total_tiles, workers);
+    let tiles = render_tile_range(mesh, &scene, program, config, 0, total_tiles, workers);
     let mut fb = fill_framebuffer(config.width, config.height, config.bg_r, config.bg_g, config.bg_b);
     let mut i: usize = 0;
     while i < tiles.len() {
