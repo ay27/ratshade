@@ -15,6 +15,7 @@ fn assert_bytes_eq(actual: &[u8], expected: &[u8]) {
 }
 
 fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
+    assert!(offset <= bytes.len() && bytes.len() - offset >= 4);
     u32::from_be_bytes([
         bytes[offset],
         bytes[offset + 1],
@@ -24,6 +25,7 @@ fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
 }
 
 fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    assert!(offset <= bytes.len() && bytes.len() - offset >= 2);
     u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
 }
 
@@ -117,10 +119,19 @@ fn decode_stored_zlib(zlib: &[u8]) -> (Vec<u8>, Vec<u16>, u32) {
 }
 
 fn assert_filtered_scanlines(width: usize, height: usize, raw: &[u8], rgb: &[u8]) {
+    assert!(width <= 0x1000_0000 && height <= 0x1000_0000);
     let row_bytes = width * 3;
     let stride = row_bytes + 1;
-    assert!(raw.len() == height * stride);
-    assert!(rgb.len() == height * row_bytes);
+    let expected_raw = match height.checked_mul(stride) {
+        Some(v) => v,
+        None => panic!(),
+    };
+    let expected_rgb = match height.checked_mul(row_bytes) {
+        Some(v) => v,
+        None => panic!(),
+    };
+    assert!(raw.len() == expected_raw);
+    assert!(rgb.len() == expected_rgb);
 
     let mut y: usize = 0;
     while y < height {

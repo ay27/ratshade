@@ -31,10 +31,12 @@ pub struct Crc32 {
 }
 
 impl Crc32 {
+    #[total]
     pub fn new() -> Crc32 {
         Crc32 { state: 0xFFFF_FFFF }
     }
 
+    #[total]
     pub fn update_byte(&mut self, byte: u8) {
         let low_idx = ((self.state ^ (byte as u32)) & 0x0F) as usize;
         self.state = (self.state >> 4) ^ CRC32_NIBBLE_TABLE[low_idx];
@@ -42,14 +44,16 @@ impl Crc32 {
         self.state = (self.state >> 4) ^ CRC32_NIBBLE_TABLE[high_idx];
     }
 
+    #[total]
     pub fn update(&mut self, data: &[u8]) {
         let mut i: usize = 0;
-        while i < data.len() {
+        'crc_loop: while i < data.len() {
             self.update_byte(data[i]);
             i += 1;
         }
     }
 
+    #[total]
     pub fn finish(self) -> u32 {
         !self.state
     }
@@ -62,24 +66,27 @@ pub struct Adler32 {
 }
 
 impl Adler32 {
+    #[total]
     pub fn new() -> Adler32 {
         Adler32 { s1: 1, s2: 0 }
     }
 
+    #[total]
     pub fn update_byte(&mut self, byte: u8) {
         self.s1 = self.s1.wrapping_add(byte as u32) % ADLER_MOD;
         self.s2 = self.s2.wrapping_add(self.s1) % ADLER_MOD;
     }
 
+    #[total]
     pub fn update(&mut self, data: &[u8]) {
         let mut s1 = self.s1;
         let mut s2 = self.s2;
         let mut pos: usize = 0;
-        while pos < data.len() {
+        'outer: while pos < data.len() {
             let remaining = data.len() - pos;
             let chunk = if remaining < ADLER_NMAX { remaining } else { ADLER_NMAX };
             let end = pos + chunk;
-            while pos < end {
+            'inner: while pos < end {
                 s1 = s1.wrapping_add(data[pos] as u32);
                 s2 = s2.wrapping_add(s1);
                 pos += 1;
@@ -91,6 +98,7 @@ impl Adler32 {
         self.s2 = s2;
     }
 
+    #[total]
     pub fn finish(self) -> u32 {
         (self.s2 << 16) | self.s1
     }

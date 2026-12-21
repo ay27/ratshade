@@ -1,0 +1,14 @@
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub png_sig : List ℕ
+png_sig = [ 137, 80, 78, 71, 13, 10, 26, 10 ]
+
+abbrev pub extends : List ℕ → List ℕ → Type 0
+extends old new = (suffix : List ℕ) × (new ≡ old ++ suffix)
+
+abbrev pub is_png_header : List ℕ → Type 0
+is_png_header bs = (57 ≤ length bs) × (suffix : List ℕ) × (bs ≡ png_sig ++ suffix)

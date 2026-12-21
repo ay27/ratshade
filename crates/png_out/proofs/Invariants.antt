@@ -1,0 +1,41 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.png_out.crate.given use
+    checksum-impl-Adler32-update-given, checksum-impl-Crc32-update-given, write_idat-given
+from Rattle.png_out.specs use extends
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub checksum-impl-Crc32-update {𝓁} : checksum-impl-Crc32-update-given {𝓁, _}
+checksum-impl-Crc32-update = record {
+  crc_loop = λ now. now.i ≤ length now.data.now;
+  crc_loop-measure = λ now. length now.data - now.i;
+}
+
+abbrev pub checksum-impl-Adler32-update {𝓁} : checksum-impl-Adler32-update-given {𝓁, _}
+checksum-impl-Adler32-update = record {
+  outer = λ now. now.pos ≤ length now.data.now;
+  outer-measure = λ now. length now.data - now.pos;
+  inner = λ now. (now.pos ≤ now.end) × (now.end ≤ length now.data.now);
+  inner-measure = λ now. now.end - now.pos;
+}
+
+abbrev pub write_idat {𝓁} : write_idat-given {𝓁, _}
+write_idat = record {
+  blocks = λ now.
+    (now.col < now.stride)
+    × (now.row ≤ now.height)
+    × (extends now.args.out.old now.out.old)
+    × (length now.args.out.old + 10 ≤ length now.out.old);
+  blocks-measure = λ now. now.remaining_total;
+  scan = λ now.
+    (now.col < now.stride)
+    × (now.row ≤ now.height)
+    × (extends now.args.out.old now.out.old)
+    × (length now.args.out.old + 10 ≤ length now.out.old);
+  scan-measure = λ now. now.block_rem;
+}

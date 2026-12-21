@@ -25,12 +25,19 @@ pub enum EncodeError {
     BufferSizeMismatch,
 }
 
-fn push_with_crc(out: &mut Vec<u8>, crc: &mut Crc32, bytes: &[u8]) {
+#[total]
+fn push_with_crc(out: &mut Vec<u8>, crc: &mut Crc32, bytes: &[u8])
+    ensures { out.new ≡ out.old ++ bytes.now }
+{
     out.extend_from_slice(bytes);
     crc.update(bytes);
 }
 
-fn write_ihdr(out: &mut Vec<u8>, width: u32, height: u32) {
+#[total]
+fn write_ihdr(out: &mut Vec<u8>, width: u32, height: u32)
+    ensures ext { specs.extends out.old out.new }
+    ensures min_len { length out.old + 25 ≤ length out.new }
+{
     let len_bytes = (IHDR_DATA_LEN as u32).to_be_bytes();
     out.extend_from_slice(&len_bytes);
 
@@ -50,6 +57,7 @@ fn write_ihdr(out: &mut Vec<u8>, width: u32, height: u32) {
     out.extend_from_slice(&crc.finish().to_be_bytes());
 }
 
+#[total]
 fn write_idat(
     out: &mut Vec<u8>,
     height: usize,
@@ -58,7 +66,17 @@ fn write_idat(
     raw_len: usize,
     idat_len: u32,
     rgb: &[u8],
-) {
+)
+    requires h_pos { 1 ≤ height }
+    requires rb_pos { 3 ≤ row_bytes }
+    requires stride_eq { stride ≡ row_bytes + 1 }
+    requires raw_eq { raw_len ≡ stride * height }
+    requires rgb_len { length rgb.now ≡ row_bytes * height }
+    requires rgb_bound { row_bytes * height ≤ 0x7FFF_FFFF }
+    requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
+    ensures ext { specs.extends out.old out.new }
+    ensures min_len { length out.old + 12 ≤ length out.new }
+{
     out.extend_from_slice(&idat_len.to_be_bytes());
 
     let mut crc = Crc32::new();
@@ -72,7 +90,7 @@ fn write_idat(
     // col == 0 emits the scanline filter byte (0); col in 1..=row_bytes emits RGB data.
     let mut col: usize = 0;
 
-    while remaining_total > 0 {
+    'blocks: while remaining_total > 0 {
         let block_len = if remaining_total < MAX_STORED_BLOCK {
             remaining_total
         } else {
@@ -94,7 +112,7 @@ fn write_idat(
         push_with_crc(out, &mut crc, &block_header);
 
         let mut block_rem = block_len;
-        while block_rem > 0 && row < height {
+        'scan: while block_rem > 0 && row < height {
             if col == 0 {
                 let filter_byte: u8 = 0;
                 out.push(filter_byte);
@@ -128,12 +146,20 @@ fn write_idat(
     out.extend_from_slice(&crc.finish().to_be_bytes());
 }
 
-fn write_iend(out: &mut Vec<u8>) {
+#[total]
+fn write_iend(out: &mut Vec<u8>)
+    ensures ext { specs.extends out.old out.new }
+    ensures min_len { length out.old + 12 ≤ length out.new }
+{
     out.extend_from_slice(&IEND_CHUNK);
 }
 
 /// Encodes an RGB8 pixel buffer (row-major, 3 bytes per pixel) into a PNG byte vector.
-pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, EncodeError> {
+#[total]
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, EncodeError>
+    ensures valid_png { (bs : List ℕ) → result ≡ Ok bs → specs.is_png_header bs }
+    ensures bad_dims { (width ≡ 0) ⊎ (height ≡ 0) → result ≡ Err types.InvalidDimensions }
+{
     if width == 0 || height == 0 || width > PNG_MAX_U31 || height > PNG_MAX_U31 {
         return Err(EncodeError::InvalidDimensions);
     }
@@ -165,10 +191,12 @@ pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, En
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
-    let idat_len_usize = match raw_len
-        .checked_add(block_overhead)
-        .and_then(|v| v.checked_add(6)) // 2-byte zlib header + 4-byte Adler-32
-    {
+    let with_overhead = match raw_len.checked_add(block_overhead) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+    // 2-byte zlib header + 4-byte Adler-32
+    let idat_len_usize = match with_overhead.checked_add(6) {
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
