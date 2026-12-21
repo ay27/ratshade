@@ -1,0 +1,17 @@
+# Bazel build outputs
+bazel-*
+
+# Local environment & remote sync settings
+.env.local
+
+# Build / render / benchmark artifacts
+out/
+target/
+*.png
+*.ppm
+bench/fixtures/
+
+# Python / OS noise
+__pycache__/
+*.pyc
+.DS_Store

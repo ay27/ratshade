@@ -1,0 +1,70 @@
+//! Verified OBJ & PLY (ASCII + Binary LE) mesh loader and topology diagnostics.
+//!
+//! Planned Phase 2 proof obligations:
+//! 1. `parse_obj` and `parse_ply` are `#[total]` on arbitrary byte slices.
+//! 2. Every emitted triangle index satisfies `idx < vertices.len()`.
+
+#![targets("x86_64-linux")]
+
+pub struct Vec3 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+pub struct Vec2 {
+    pub u: f32,
+    pub v: f32,
+}
+
+pub struct Triangle {
+    pub i0: usize,
+    pub i1: usize,
+    pub i2: usize,
+    pub uv0: Vec2,
+    pub uv1: Vec2,
+    pub uv2: Vec2,
+}
+
+pub struct Mesh {
+    pub positions: Vec<Vec3>,
+    pub normals: Vec<Vec3>,
+    pub triangles: Vec<Triangle>,
+}
+
+pub struct MeshStats {
+    pub vertex_count: usize,
+    pub triangle_count: usize,
+    pub degenerate_triangles: usize,
+    pub boundary_edges: usize,
+    pub non_manifold_edges: usize,
+    pub bbox_min: Vec3,
+    pub bbox_max: Vec3,
+}
+
+pub enum ParseError {
+    EmptyInput,
+    UnsupportedFormat,
+    InvalidHeader,
+    MalformedData,
+}
+
+pub fn parse_obj(_bytes: &[u8]) -> Result<Mesh, ParseError> {
+    Err(ParseError::MalformedData)
+}
+
+pub fn parse_ply(_bytes: &[u8]) -> Result<Mesh, ParseError> {
+    Err(ParseError::MalformedData)
+}
+
+pub fn compute_stats(mesh: &Mesh) -> MeshStats {
+    MeshStats {
+        vertex_count: mesh.positions.len(),
+        triangle_count: mesh.triangles.len(),
+        degenerate_triangles: 0,
+        boundary_edges: 0,
+        non_manifold_edges: 0,
+        bbox_min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        bbox_max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    }
+}

@@ -1,0 +1,10 @@
+// Clay shading with anti-aliased barycentric wireframe overlay (v0.1 .rsl)
+let key_dir = normalize(vec3(0.55, 0.78, 0.45));
+let n = normalize(normal);
+let ndl = clamp(dot(n, key_dir), 0.0, 1.0);
+
+let clay = vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl);
+let edge = wireframe(bary, 1.25);
+let line_color = vec3(0.08, 0.11, 0.16);
+
+mix(clay, line_color, edge * 0.78)

@@ -1,0 +1,26 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "ratshade",
+    proved = False,
+    deps = [
+        "//crates/mesh_io",
+        "//crates/png_out",
+        "//crates/rasterizer",
+        "//crates/shader_dsl",
+        "@rattle//library/std",
+    ],
+)
+
+rattle_binary(
+    name = "ratshade_o3",
+    o3 = True,
+    proved = False,
+    deps = [
+        "//crates/mesh_io",
+        "//crates/png_out",
+        "//crates/rasterizer",
+        "//crates/shader_dsl",
+        "@rattle//library/std",
+    ],
+)

@@ -1,0 +1,88 @@
+//! Provably terminating diagnostic fragment Shader DSL (`.rsl`).
+//!
+//! See `docs/SHADER_DSL.md` for the v0.1 specification.
+//! Planned Phase 2 proof obligations:
+//! 1. Every well-typed `Program` terminates within `code.len()` steps.
+//! 2. Every register access satisfies `reg < max_regs` and output RGB is finite in `[0.0, 1.0]`.
+//! 3. `eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)`.
+
+#![targets("x86_64-linux")]
+
+pub struct Rgb {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+pub struct FragCtx {
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub pos_z: f32,
+    pub normal_x: f32,
+    pub normal_y: f32,
+    pub normal_z: f32,
+    pub face_normal_x: f32,
+    pub face_normal_y: f32,
+    pub face_normal_z: f32,
+    pub view_dir_x: f32,
+    pub view_dir_y: f32,
+    pub view_dir_z: f32,
+    pub uv_x: f32,
+    pub uv_y: f32,
+    pub bary_x: f32,
+    pub bary_y: f32,
+    pub bary_z: f32,
+    pub depth: f32,
+    pub front_facing: bool,
+    pub face_id: f32,
+    pub tri_quality: f32,
+}
+
+pub enum Value {
+    Float(f32),
+    Vec2(f32, f32),
+    Vec3(f32, f32, f32),
+    Vec4(f32, f32, f32, f32),
+    Bool(bool),
+}
+
+pub enum Expr {
+    LitFloat(f32),
+    LitBool(bool),
+    LitVec3(f32, f32, f32),
+}
+
+pub enum Instr {
+    LoadConst(usize, Value),
+    Return(usize),
+}
+
+pub struct Program {
+    pub max_regs: usize,
+    pub code: Vec<Instr>,
+}
+
+pub enum CompileError {
+    LexError,
+    ParseError,
+    TypeError,
+}
+
+pub fn eval_ast(_expr: &Expr, _ctx: &FragCtx) -> Rgb {
+    Rgb { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+pub fn compile(_expr: &Expr) -> Program {
+    Program {
+        max_regs: 1,
+        code: Vec::new(),
+    }
+}
+
+pub fn eval_vm(_program: &Program, _ctx: &FragCtx) -> Rgb {
+    Rgb { r: 0.0, g: 0.0, b: 0.0 }
+}
+
+pub fn parse_and_compile(_source: &[u8]) -> Result<Program, CompileError> {
+    Err(CompileError::ParseError)
+}

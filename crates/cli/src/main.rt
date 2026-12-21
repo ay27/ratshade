@@ -1,0 +1,7 @@
+//! CLI entry point for ratshade (Phase 0 scaffold).
+
+#![dialect(Rust)]
+
+fn main() {
+    println!("ratshade v0.1.0 (Phase 0 scaffold)");
+}

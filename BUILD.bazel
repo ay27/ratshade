@@ -1,0 +1,9 @@
+alias(
+    name = "ratshade",
+    actual = "//crates/cli:ratshade",
+)
+
+alias(
+    name = "ratshade_o3",
+    actual = "//crates/cli:ratshade_o3",
+)

@@ -1,0 +1,6 @@
+# Import local Rattle options when present
+try-import %workspace%/../rattle/rattle/user.bazelrc
+
+# Clean build output defaults
+build --show_result=5
+build --verbose_failures

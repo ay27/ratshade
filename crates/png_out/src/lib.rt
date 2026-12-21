@@ -1,0 +1,19 @@
+//! Pure Rattle zero-dependency RGB8 PNG encoder (stored DEFLATE + CRC32 + Adler32).
+
+#![targets("x86_64-linux")]
+
+pub enum EncodeError {
+    InvalidDimensions,
+    BufferSizeMismatch,
+}
+
+pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, EncodeError> {
+    if width == 0 || height == 0 {
+        return Err(EncodeError::InvalidDimensions);
+    }
+    let expected = (width as usize) * (height as usize) * 3;
+    if rgb.len() != expected {
+        return Err(EncodeError::BufferSizeMismatch);
+    }
+    Ok(Vec::new())
+}

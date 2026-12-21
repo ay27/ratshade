@@ -1,0 +1,13 @@
+// Winding / backface orientation diagnostic shader (v0.1 .rsl)
+let key_dir = normalize(vec3(0.50, 0.75, 0.60));
+let n = normalize(face_normal);
+let ndl = clamp(abs(dot(n, key_dir)), 0.0, 1.0);
+let edge = wireframe(bary, 0.9);
+
+let tone = if front_facing {
+    vec3(0.24, 0.56, 0.86) * (0.35 + 0.65 * ndl)
+} else {
+    vec3(0.92, 0.18, 0.16) * (0.45 + 0.55 * ndl)
+};
+
+mix(tone, vec3(0.05, 0.06, 0.08), edge * 0.35)

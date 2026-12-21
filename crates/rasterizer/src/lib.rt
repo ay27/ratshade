@@ -1,0 +1,44 @@
+//! Multithreaded 32x32 CPU tile rasterizer for engineering mesh diagnostics.
+//!
+//! Planned Phase 2 proof obligation:
+//! Every pixel write `(x, y)` satisfies `x < fb.width && y < fb.height`.
+
+#![targets("x86_64-linux")]
+
+use mesh_io::Mesh;
+use shader_dsl::Program;
+
+pub struct RenderConfig {
+    pub width: usize,
+    pub height: usize,
+    pub tile_size: usize,
+    pub bg_r: u8,
+    pub bg_g: u8,
+    pub bg_b: u8,
+}
+
+pub struct Framebuffer {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+pub fn render_tile(
+    _mesh: &Mesh,
+    _program: &Program,
+    _config: &RenderConfig,
+    _fb: &mut Framebuffer,
+    _tile_x: usize,
+    _tile_y: usize,
+) {
+}
+
+pub fn render(mesh: &Mesh, program: &Program, config: &RenderConfig) -> Framebuffer {
+    let mut fb = Framebuffer {
+        width: config.width,
+        height: config.height,
+        pixels: Vec::new(),
+    };
+    render_tile(mesh, program, config, &mut fb, 0, 0);
+    fb
+}
