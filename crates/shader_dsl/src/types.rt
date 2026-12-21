@@ -204,6 +204,7 @@ pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
 
 /// Convert `MaybeNan<f32>` to `f32` deterministically (canonical quiet NaN bits on NaN).
 #[inline]
+#[total]
 pub fn mn_to_f32(m: MaybeNan<f32>) -> f32 {
     if m.is_nan() {
         f32::NAN
@@ -213,42 +214,50 @@ pub fn mn_to_f32(m: MaybeNan<f32>) -> f32 {
 }
 
 #[inline]
+#[total]
 pub fn f32_add(a: f32, b: f32) -> f32 {
     mn_to_f32(MaybeNan::<f32>::new(a) + MaybeNan::<f32>::new(b))
 }
 
 #[inline]
+#[total]
 pub fn f32_sub(a: f32, b: f32) -> f32 {
     mn_to_f32(MaybeNan::<f32>::new(a) - MaybeNan::<f32>::new(b))
 }
 
 #[inline]
+#[total]
 pub fn f32_mul(a: f32, b: f32) -> f32 {
     mn_to_f32(MaybeNan::<f32>::new(a) * MaybeNan::<f32>::new(b))
 }
 
 #[inline]
+#[total]
 pub fn f32_neg(a: f32) -> f32 {
     mn_to_f32(-MaybeNan::<f32>::new(a))
 }
 
 #[inline]
+#[total]
 pub fn f32_abs(a: f32) -> f32 {
     mn_to_f32(MaybeNan::<f32>::new(a).abs())
 }
 
 #[inline]
+#[total]
 pub fn f32_min(a: f32, b: f32) -> f32 {
     mn_to_f32(MaybeNan::<f32>::new(a).min(MaybeNan::<f32>::new(b)))
 }
 
 #[inline]
+#[total]
 pub fn f32_max(a: f32, b: f32) -> f32 {
     mn_to_f32(MaybeNan::<f32>::new(a).max(MaybeNan::<f32>::new(b)))
 }
 
 /// Deterministic clamp avoiding `PartialOrd::clamp` panics on NaN or `lo > hi`.
 #[inline]
+#[total]
 pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
     if lo.is_nan() || hi.is_nan() {
         0.0
@@ -261,6 +270,7 @@ pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
 
 /// Division returning `0.0` when `b == 0.0` or `!b.is_finite()`.
 #[inline]
+#[total]
 pub fn safe_div(a: f32, b: f32) -> f32 {
     if !b.is_finite() || b == 0.0 {
         0.0
@@ -271,6 +281,7 @@ pub fn safe_div(a: f32, b: f32) -> f32 {
 
 /// Square root returning `0.0` for negative or non-finite inputs.
 #[inline]
+#[total]
 pub fn safe_sqrt(a: f32) -> f32 {
     if !a.is_finite() || a < 0.0 {
         0.0
@@ -281,6 +292,7 @@ pub fn safe_sqrt(a: f32) -> f32 {
 
 /// Floor returning `0.0` for non-finite inputs.
 #[inline]
+#[total]
 pub fn safe_floor(a: f32) -> f32 {
     if !a.is_finite() {
         0.0
@@ -292,6 +304,7 @@ pub fn safe_floor(a: f32) -> f32 {
 /// Safe power returning `0.0` for non-finite inputs, `base < 0` with non-integer exponent,
 /// `base == 0 && exp <= 0`, or non-finite results.
 #[inline]
+#[total]
 pub fn safe_pow(base: f32, exp: f32) -> f32 {
     if !base.is_finite() || !exp.is_finite() {
         0.0
@@ -312,6 +325,7 @@ pub fn safe_pow(base: f32, exp: f32) -> f32 {
 
 /// Euclidean norm of a `vec3`, returning `0.0` if non-finite.
 #[inline]
+#[total]
 pub fn vec3_length(x: f32, y: f32, z: f32) -> f32 {
     if !x.is_finite() || !y.is_finite() || !z.is_finite() {
         return 0.0;
@@ -322,6 +336,7 @@ pub fn vec3_length(x: f32, y: f32, z: f32) -> f32 {
 
 /// Safe unit normalization returning `(0.0, 0.0, 0.0)` for zero or non-finite vectors.
 #[inline]
+#[total]
 pub fn safe_normalize(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
     let len = vec3_length(x, y, z);
     if !len.is_finite() || len == 0.0 {
@@ -333,12 +348,14 @@ pub fn safe_normalize(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
 
 /// Linear interpolation `a * (1.0 - t) + b * t`.
 #[inline]
+#[total]
 pub fn f32_mix(a: f32, b: f32, t: f32) -> f32 {
     f32_add(f32_mul(a, f32_sub(1.0, t)), f32_mul(b, t))
 }
 
 /// Hermite smoothstep on `[e0, e1]`, safe when `e0 == e1` or inputs are non-finite.
 #[inline]
+#[total]
 pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     if !e0.is_finite() || !e1.is_finite() || !x.is_finite() {
         return 0.0;
@@ -356,6 +373,7 @@ pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
 /// v0.1 `FragCtx` omits screen-space derivatives, so `width` is scaled by a fixed
 /// barycentric band factor (`0.02`).
 #[inline]
+#[total]
 pub fn wireframe(bx: f32, by: f32, bz: f32, width: f32) -> f32 {
     if !bx.is_finite() || !by.is_finite() || !bz.is_finite() || !width.is_finite() {
         return 0.0;
@@ -371,7 +389,10 @@ pub fn wireframe(bx: f32, by: f32, bz: f32, width: f32) -> f32 {
 
 /// Clamp a single channel to finite `[0.0, 1.0]`, mapping NaN/Inf and `-0.0` to `+0.0`.
 #[inline]
-pub fn sanitize_channel(c: f32) -> f32 {
+#[total]
+pub fn sanitize_channel(c: f32) -> f32
+    ensures finite { specs.is_finite_f32 result }
+{
     if !c.is_finite() {
         0.0
     } else if c <= 0.0 {
@@ -385,7 +406,10 @@ pub fn sanitize_channel(c: f32) -> f32 {
 
 /// Clamp an RGB triple to finite `[0.0, 1.0]`.
 #[inline]
-pub fn sanitize_rgb(r: f32, g: f32, b: f32) -> Rgb {
+#[total]
+pub fn sanitize_rgb(r: f32, g: f32, b: f32) -> Rgb
+    ensures finite { specs.is_finite_rgb result }
+{
     Rgb {
         r: sanitize_channel(r),
         g: sanitize_channel(g),
@@ -394,6 +418,7 @@ pub fn sanitize_rgb(r: f32, g: f32, b: f32) -> Rgb {
 }
 
 #[inline]
+#[total]
 pub fn as_bool(v: Value) -> bool {
     match v {
         Value::Bool(b) => b,
@@ -402,6 +427,7 @@ pub fn as_bool(v: Value) -> bool {
 }
 
 #[inline]
+#[total]
 pub fn as_f32(v: Value) -> f32 {
     match v {
         Value::Float(x) => x,
@@ -410,6 +436,7 @@ pub fn as_f32(v: Value) -> f32 {
 }
 
 #[inline]
+#[total]
 pub fn as_vec3(v: Value) -> (f32, f32, f32) {
     match v {
         Value::Vec3(x, y, z) => (x, y, z),
@@ -419,6 +446,7 @@ pub fn as_vec3(v: Value) -> (f32, f32, f32) {
 
 /// Load a read-only input value from `FragCtx`.
 #[inline]
+#[total]
 pub fn load_input(kind: InputKind, ctx: &FragCtx) -> Value {
     match kind {
         InputKind::Pos => Value::Vec3(ctx.pos_x, ctx.pos_y, ctx.pos_z),
@@ -436,6 +464,7 @@ pub fn load_input(kind: InputKind, ctx: &FragCtx) -> Value {
 
 /// Shared unary operator evaluation.
 #[inline]
+#[total]
 pub fn eval_unary(op: UnaryOp, operand: Value) -> Value {
     match op {
         UnaryOp::Neg => match operand {
@@ -450,6 +479,7 @@ pub fn eval_unary(op: UnaryOp, operand: Value) -> Value {
 }
 
 #[inline]
+#[total]
 fn apply_arith(op: BinaryOp, a: f32, b: f32) -> f32 {
     match op {
         BinaryOp::Add => f32_add(a, b),
@@ -461,11 +491,13 @@ fn apply_arith(op: BinaryOp, a: f32, b: f32) -> f32 {
 }
 
 #[inline]
+#[total]
 fn f32_eq(a: f32, b: f32) -> bool {
     MaybeNan::<f32>::new(a) == MaybeNan::<f32>::new(b)
 }
 
 #[inline]
+#[total]
 fn values_eq(lhs: Value, rhs: Value) -> bool {
     match (lhs, rhs) {
         (Value::Float(a), Value::Float(b)) => f32_eq(a, b),
@@ -483,6 +515,7 @@ fn values_eq(lhs: Value, rhs: Value) -> bool {
 
 /// Shared binary operator evaluation including scalar broadcasts and comparisons.
 #[inline]
+#[total]
 pub fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Value {
     match op {
         BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => match (lhs, rhs) {
@@ -544,6 +577,7 @@ pub fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Value {
 
 /// Shared vector component extraction.
 #[inline]
+#[total]
 pub fn eval_swizzle(v: Value, comp: Comp) -> Value {
     let out = match (v, comp) {
         (Value::Vec2(x, _), Comp::X) => x,
@@ -562,6 +596,7 @@ pub fn eval_swizzle(v: Value, comp: Comp) -> Value {
 
 /// Shared 1-argument built-in evaluation.
 #[inline]
+#[total]
 pub fn eval_builtin1(b: Builtin1, a: Value) -> Value {
     match b {
         Builtin1::Vec3Splat => {
@@ -592,6 +627,7 @@ pub fn eval_builtin1(b: Builtin1, a: Value) -> Value {
 
 /// Shared 2-argument built-in evaluation.
 #[inline]
+#[total]
 pub fn eval_builtin2(b: Builtin2, a: Value, b_val: Value) -> Value {
     match b {
         Builtin2::Vec2 => Value::Vec2(as_f32(a), as_f32(b_val)),
@@ -631,6 +667,7 @@ pub fn eval_builtin2(b: Builtin2, a: Value, b_val: Value) -> Value {
 
 /// Shared 3-argument built-in evaluation.
 #[inline]
+#[total]
 pub fn eval_builtin3(b: Builtin3, a: Value, b_val: Value, c: Value) -> Value {
     match b {
         Builtin3::Vec3 => Value::Vec3(as_f32(a), as_f32(b_val), as_f32(c)),
@@ -654,6 +691,7 @@ pub fn eval_builtin3(b: Builtin3, a: Value, b_val: Value, c: Value) -> Value {
 
 /// Shared 4-argument built-in evaluation.
 #[inline]
+#[total]
 pub fn eval_builtin4(b: Builtin4, a: Value, b_val: Value, c: Value, d: Value) -> Value {
     match b {
         Builtin4::Vec4 => Value::Vec4(as_f32(a), as_f32(b_val), as_f32(c), as_f32(d)),

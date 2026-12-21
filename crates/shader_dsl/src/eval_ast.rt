@@ -109,7 +109,9 @@ fn eval_node(
 }
 
 /// Evaluate a type-checked shader AST against a fragment context, clamping output RGB to `[0.0, 1.0]`.
-pub fn eval_ast(ast: &TypedAst, ctx: &FragCtx) -> Rgb {
+pub fn eval_ast(ast: &TypedAst, ctx: &FragCtx) -> Rgb
+    ensures finite { specs.is_finite_rgb result }
+{
     let mut locals: Vec<Value> = Vec::with_capacity(ast.max_locals);
     while locals.len() < ast.max_locals {
         locals.push(Value::Float(0.0));

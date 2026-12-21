@@ -32,13 +32,17 @@ pub use types::{
 };
 
 /// Lex, parse, and statically type-check a `.rsl` shader source buffer.
-pub fn parse_and_typecheck(source: &[u8]) -> Result<TypedAst, CompileError> {
+pub fn parse_and_typecheck(source: &[u8]) -> Result<TypedAst, CompileError>
+    ensures valid { (t : _) → result ≡ Ok t → specs.valid_typed_ast t }
+{
     let ast = parse(source)?;
     typecheck(&ast)
 }
 
 /// Lex, parse, type-check, and compile a `.rsl` shader source buffer to flat bytecode.
-pub fn parse_and_compile(source: &[u8]) -> Result<Program, CompileError> {
+pub fn parse_and_compile(source: &[u8]) -> Result<Program, CompileError>
+    ensures valid { (p : _) → result ≡ Ok p → specs.valid_program p }
+{
     let typed = parse_and_typecheck(source)?;
     Ok(compile(&typed))
 }

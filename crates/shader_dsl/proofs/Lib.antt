@@ -1,0 +1,315 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_set_other, at_set_same, at_take
+from Rattle.shader_dsl.crate.needs use
+    typecheck-impl-Checker-a-check_node-loop-lets-init-goal,
+    typecheck-impl-Checker-a-check_node-loop-lets-preserved-goal,
+    typecheck-impl-Checker-a-check_node-loop-node_id-preserved-goal,
+    typecheck-impl-Checker-a-check_node-returns-in-Err-2-clause-scope_ok-goal,
+    typecheck-impl-Checker-a-check_node-returns-in-Err-3-clause-scope_ok-goal,
+    typecheck-impl-Checker-a-check_node-returns-in-Err-clause-scope_ok-goal,
+    typecheck-impl-Checker-a-check_node-returns-then-node_id-len-clause-scope_ok-goal,
+    typecheck-impl-Checker-a-push_local-returns-clause-scope_ok-goal,
+    typecheck-impl-Checker-a-push_typed-returns-clause-nodes_ok-goal
+from Rattle.shader_dsl.specs use valid_code, valid_instr, valid_typed_ast, valid_typed_kind
+from Rattle.shader_dsl.types use
+    BinOp, Call1, Call2, Call3, Call4, Copy, Jump, JumpIfFalse, Let, LoadConst, LoadInput,
+    LoadLocal, Return, Swizzle, UnOp, bytecode-Instr, typecheck-Binding, typecheck-LetLink,
+    typecheck-TypedKind, typecheck-TypedNode
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?, get_elem?-eq-none, lengths, set
+from std.List use append-nil, append_assoc
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub valid_instr-mono :
+  (r1 r2 l1 l2 pc : ℕ) (ins : bytecode-Instr) →
+  r1 ≤ r2 → l1 ≤ l2 → valid_instr r1 l1 pc ins → valid_instr r2 l2 pc ins
+valid_instr-mono r1 r2 l1 l2 pc (LoadConst _ _) hr hl h = omega
+valid_instr-mono r1 r2 l1 l2 pc (LoadInput _ _) hr hl h = omega
+valid_instr-mono r1 r2 l1 l2 pc (Copy _ _) hr hl h = (omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (UnOp _ _ _) hr hl h = (omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (BinOp _ _ _ _) hr hl h = (omega, omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Call1 _ _ _) hr hl h = (omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Call2 _ _ _ _) hr hl h = (omega, omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Call3 _ _ _ _ _) hr hl h = (omega, omega, omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Call4 _ _ _ _ _ _) hr hl h = (omega, omega, omega, omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Swizzle _ _ _) hr hl h = (omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (JumpIfFalse _ _) hr hl h = (omega, omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Jump _) hr hl h = (omega, omega)
+valid_instr-mono r1 r2 l1 l2 pc (Return _) hr hl h = omega
+
+pub valid_code-mono-regs :
+  (r1 r2 : ℕ) (code : List bytecode-Instr) →
+  r1 ≤ r2 → valid_code r1 code → valid_code r2 code
+valid_code-mono-regs r1 r2 code hr hc pc ins hget =
+  valid_instr-mono r1 r2 (length code) (length code) pc ins hr omega (hc pc ins hget)
+
+pub valid_code-push :
+  (r : ℕ) (code : List bytecode-Instr) (ins : bytecode-Instr) →
+  valid_code r code →
+  valid_instr r (length code + 1) (length code) ins →
+  valid_code r (code ++ [ ins ])
+valid_code-push r code ins hc hi pc x hget =
+  let hlen : length (code ++ [ ins ]) ≡ length code + 1 = grind (lengths) in
+  let cases : (pc < length code) ⊎ (pc ≡ length code) ⊎ (length code < pc) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? code pc ≡ Some x =
+        sym (at_front code [ ins ] pc lt) ∙ hget in
+      valid_instr-mono r r (length code) (length (code ++ [ ins ])) pc x omega omega (hc pc x old_eq)
+    | inr rest ↦ elim rest [
+        inl eq ↦
+          let x_eq : Some ins ≡ Some x =
+            sym (at_back code [ ins ] pc 0 omega) ∙ hget in
+          grind (eq, hlen, x_eq, hi)
+        | inr gt ↦
+          grind (gt, hlen, hget, get_elem?-eq-none)
+      ]
+  ]
+
+pub valid_code-set :
+  (r : ℕ) (code : List bytecode-Instr) (idx : ℕ) (ins : bytecode-Instr) →
+  idx < length code →
+  valid_code r code →
+  valid_instr r (length code) idx ins →
+  valid_code r (set code idx ins)
+valid_code-set r code idx ins hidx hc hi pc x hget =
+  let hlen : length (set code idx ins) ≡ length code = grind (lengths) in
+  let cases : (pc ≡ idx) ⊎ (pc ≢ idx) = grind in
+  elim cases [
+    inl eq ↦
+      let x_eq : ins ≡ x = grind (eq, hidx, hget, at_set_same) in
+      grind (eq, hlen, x_eq, hi)
+    | inr neq ↦
+      let old_eq : get_elem? code pc ≡ Some x =
+        sym (at_set_other code idx pc ins neq) ∙ hget in
+      grind (hlen, hc pc x old_eq)
+  ]
+
+pub valid_typed_kind-mono :
+  (m1 m2 : ℕ) (k : typecheck-TypedKind) →
+  m1 ≤ m2 → valid_typed_kind m1 k → valid_typed_kind m2 k
+valid_typed_kind-mono m1 m2 (Let _ _ _) hm h = omega
+valid_typed_kind-mono m1 m2 (LoadLocal _) hm h = omega
+valid_typed_kind-mono _ _ _ _ _ = tt
+
+pub valid_nodes-push :
+  (m : ℕ) (nodes : List typecheck-TypedNode) (node : typecheck-TypedNode) →
+  ((i : ℕ) (n : typecheck-TypedNode) → get_elem? nodes i ≡ Some n → valid_typed_kind m n.kind) →
+  valid_typed_kind m node.kind →
+  (i : ℕ) (n : typecheck-TypedNode) → get_elem? (nodes ++ [ node ]) i ≡ Some n → valid_typed_kind m n.kind
+valid_nodes-push m nodes node hn hnode i n hget =
+  let hlen : length (nodes ++ [ node ]) ≡ length nodes + 1 = grind (lengths) in
+  let cases : (i < length nodes) ⊎ (i ≡ length nodes) ⊎ (length nodes < i) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? nodes i ≡ Some n = sym (at_front nodes [ node ] i lt) ∙ hget in
+      hn i n old_eq
+    | inr rest ↦ elim rest [
+        inl eq ↦
+          let n_eq : Some node ≡ Some n = sym (at_back nodes [ node ] i 0 omega) ∙ hget in
+          grind (n_eq, hnode)
+        | inr gt ↦ grind (gt, hlen, hget, get_elem?-eq-none)
+      ]
+  ]
+
+pub valid_scope-push :
+  (m : ℕ) (scope : List typecheck-Binding) (b : typecheck-Binding) →
+  ((i : ℕ) (x : typecheck-Binding) → get_elem? scope i ≡ Some x → x.slot < m) →
+  b.slot < m →
+  (i : ℕ) (x : typecheck-Binding) → get_elem? (scope ++ [ b ]) i ≡ Some x → x.slot < m
+valid_scope-push m scope b hs hb i x hget =
+  let hlen : length (scope ++ [ b ]) ≡ length scope + 1 = grind (lengths) in
+  let cases : (i < length scope) ⊎ (i ≡ length scope) ⊎ (length scope < i) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? scope i ≡ Some x = sym (at_front scope [ b ] i lt) ∙ hget in
+      hs i x old_eq
+    | inr rest ↦ elim rest [
+        inl eq ↦
+          let x_eq : Some b ≡ Some x = sym (at_back scope [ b ] i 0 omega) ∙ hget in
+          grind (x_eq, hb)
+        | inr gt ↦ grind (gt, hlen, hget, get_elem?-eq-none)
+      ]
+  ]
+
+pub valid_scope-take :
+  (m k : ℕ) (scope : List typecheck-Binding) →
+  ((i : ℕ) (x : typecheck-Binding) → get_elem? scope i ≡ Some x → x.slot < m) →
+  (i : ℕ) (x : typecheck-Binding) → get_elem? (take k scope) i ≡ Some x → x.slot < m
+valid_scope-take m k scope hs i x hget =
+  let cases : (i < k) ⊎ (k ≤ i) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? scope i ≡ Some x = sym (at_take scope k i lt) ∙ hget in
+      hs i x old_eq
+    | inr ge ↦
+      let hlen : length (take k scope) ≤ k = grind (lengths) in
+      grind (ge, hlen, hget, get_elem?-eq-none)
+  ]
+
+pub valid_lets-push :
+  (m : ℕ) (lets : List typecheck-LetLink) (l : typecheck-LetLink) →
+  ((i : ℕ) (x : typecheck-LetLink) → get_elem? lets i ≡ Some x → x.slot < m) →
+  l.slot < m →
+  (i : ℕ) (x : typecheck-LetLink) → get_elem? (lets ++ [ l ]) i ≡ Some x → x.slot < m
+valid_lets-push m lets l hl hnew i x hget =
+  let hlen : length (lets ++ [ l ]) ≡ length lets + 1 = grind (lengths) in
+  let cases : (i < length lets) ⊎ (i ≡ length lets) ⊎ (length lets < i) = omega in
+  elim cases [
+    inl lt ↦
+      let old_eq : get_elem? lets i ≡ Some x = sym (at_front lets [ l ] i lt) ∙ hget in
+      hl i x old_eq
+    | inr rest ↦ elim rest [
+        inl eq ↦
+          let x_eq : Some l ≡ Some x = sym (at_back lets [ l ] i 0 omega) ∙ hget in
+          grind (x_eq, hnew)
+        | inr gt ↦ grind (gt, hlen, hget, get_elem?-eq-none)
+      ]
+  ]
+
+pub valid_lets-pop :
+  (m : ℕ) (lets : List typecheck-LetLink) (rest : List typecheck-LetLink) (l : typecheck-LetLink) →
+  lets ≡ rest ++ [ l ] →
+  ((i : ℕ) (x : typecheck-LetLink) → get_elem? lets i ≡ Some x → x.slot < m) →
+  (l.slot < m) × ((i : ℕ) (x : typecheck-LetLink) → get_elem? rest i ≡ Some x → x.slot < m)
+valid_lets-pop m lets rest l heq hl =
+  ( hl (length rest) l (grind (heq, at_back rest [ l ] (length rest) 0 omega))
+  , λ i x hget.
+      let cases : (i < length rest) ⊎ (length rest ≤ i) = omega in
+      elim cases [
+        inl lt ↦ hl i x (grind (heq, hget, at_front rest [ l ] i lt))
+        | inr ge ↦ grind (ge, hget, get_elem?-eq-none)
+      ]
+  )
+
+pub ruleset default_tactic = (auto, with_elements, with_lists, append-nil, append_assoc, valid_instr-mono, valid_code-mono-regs, valid_code-push, valid_code-set, valid_typed_kind-mono, valid_nodes-push, valid_scope-push, valid_scope-take, valid_lets-push, valid_lets-pop)
+
+pub valid_lets-take :
+  (m k : ℕ) (lets : List typecheck-LetLink) →
+  ((i : ℕ) (x : typecheck-LetLink) → get_elem? lets i ≡ Some x → x.slot < m) →
+  (i : ℕ) (x : typecheck-LetLink) → get_elem? (take k lets) i ≡ Some x → x.slot < m
+valid_lets-take m k lets hl i x hget =
+  let cases : (i < k) ⊎ (k ≤ i) = omega in
+  elim cases [
+    inl lt ↦ hl i x (sym (at_take lets k i lt) ∙ hget)
+    | inr ge ↦
+      let hlen : length (take k lets) ≤ k = grind (lengths) in
+      grind (ge, hlen, hget, get_elem?-eq-none)
+  ]
+
+pub typecheck-impl-Checker-a-push_typed-returns-clause-nodes_ok {𝓁} : typecheck-impl-Checker-a-push_typed-returns-clause-nodes_ok-goal {𝓁}
+typecheck-impl-Checker-a-push_typed-returns-clause-nodes_ok known i n hget =
+  let hmax : known.args.self.new.max_locals ≡ known.args.self.old.max_locals =
+    grind (known.end-self) in
+  let hget2 : get_elem? (known.args.self.old.nodes ++ [ record { ty = known.args.ty; kind = known.args.kind } ]) i ≡ Some n =
+    grind (known.end-self, known.push.ensures.value, hget) in
+  valid_typed_kind-mono known.args.self.old.max_locals known.args.self.new.max_locals n.kind
+    (grind hmax)
+    (valid_nodes-push known.args.self.old.max_locals known.args.self.old.nodes
+      (record { ty = known.args.ty; kind = known.args.kind })
+      known.requires.nodes_ok known.requires.kind_ok i n hget2)
+
+pub typecheck-impl-Checker-a-push_local-returns-clause-scope_ok {𝓁} : typecheck-impl-Checker-a-push_local-returns-clause-scope_ok-goal {𝓁}
+typecheck-impl-Checker-a-push_local-returns-clause-scope_ok known i b hget =
+  let hmax_le : known.args.self.old.max_locals ≤ known.args.self.new.max_locals =
+    elim known.if-len-max_locals.branch [
+      inl way ↦ grind (known.end-self, way.self-max_locals-is, way.if-len-max_locals.is)
+      | inr way ↦ grind (known.end-self, way.self-max_locals-is)
+    ] in
+  let hlen_new : length known.borrow-push.new ≡ known.len-slot.result + 1 =
+    grind (known.push.ensures.value, known.len-slot.ensures.value, lengths) in
+  let hslot_lt : known.len-slot.result < known.args.self.new.max_locals =
+    elim known.if-len-max_locals.branch [
+      inl way ↦ grind (known.end-self, way.self-max_locals-is, way.len-max_locals.ensures.value, hlen_new)
+      | inr way ↦ grind (known.end-self, way.self-max_locals-is, way.if-len-max_locals.is, known.len-2.ensures.value, hlen_new)
+    ] in
+  let hget2 : get_elem? (known.args.self.old.scope ++ [ record { name_start = known.args.name_start; name_end = known.args.name_end; ty = known.args.ty; slot = known.len-slot.result } ]) i ≡ Some b =
+    grind (known.end-self, known.push.ensures.value, hget) in
+  valid_scope-push known.args.self.new.max_locals known.args.self.old.scope
+    (record { name_start = known.args.name_start; name_end = known.args.name_end; ty = known.args.ty; slot = known.len-slot.result })
+    (λ j x hg. let hlt : x.slot < known.args.self.old.max_locals = known.requires.scope_ok j x hg in omega (hlt, hmax_le))
+    hslot_lt i b hget2
+
+pub typecheck-impl-Checker-a-check_node-returns-then-node_id-len-clause-scope_ok {𝓁} : typecheck-impl-Checker-a-check_node-returns-then-node_id-len-clause-scope_ok-goal {𝓁}
+typecheck-impl-Checker-a-check_node-returns-then-node_id-len-clause-scope_ok known i b hget =
+  let h : b.slot < known.loop-node_id.self.max_locals =
+    valid_scope-take known.loop-node_id.self.max_locals known.len-saved_scope_len.result known.loop-node_id.self.scope
+      known.loop-node_id.invariant.3 i b (grind (known.end-self, known.truncate.ensures.keeps, hget)) in
+  grind (known.end-self, h)
+
+pub typecheck-impl-Checker-a-check_node-returns-in-Err-clause-scope_ok {𝓁} : typecheck-impl-Checker-a-check_node-returns-in-Err-clause-scope_ok-goal {𝓁}
+typecheck-impl-Checker-a-check_node-returns-in-Err-clause-scope_ok known i b hget =
+  let h : b.slot < known.borrow-check_node.new.max_locals =
+    valid_scope-take known.borrow-check_node.new.max_locals known.len-saved_scope_len.result known.borrow-check_node.new.scope
+      known.check_node.ensures.scope_ok i b (grind (known.end-self, known.truncate-in-Err.ensures.keeps, hget)) in
+  grind (known.end-self, h)
+
+pub typecheck-impl-Checker-a-check_node-returns-in-Err-2-clause-scope_ok {𝓁} : typecheck-impl-Checker-a-check_node-returns-in-Err-2-clause-scope_ok-goal {𝓁}
+typecheck-impl-Checker-a-check_node-returns-in-Err-2-clause-scope_ok known i b hget =
+  let h : b.slot < known.borrow-push_local.new.max_locals =
+    valid_scope-take known.borrow-push_local.new.max_locals known.len-saved_scope_len.result known.borrow-push_local.new.scope
+      known.push_local.ensures.scope_ok i b (grind (known.end-self, known.truncate-in-Err-2.ensures.keeps, hget)) in
+  grind (known.end-self, h)
+
+pub typecheck-impl-Checker-a-check_node-returns-in-Err-3-clause-scope_ok {𝓁} : typecheck-impl-Checker-a-check_node-returns-in-Err-3-clause-scope_ok-goal {𝓁}
+typecheck-impl-Checker-a-check_node-returns-in-Err-3-clause-scope_ok known i b hget =
+  let h : b.slot < known.borrow-check_non_let.new.max_locals =
+    valid_scope-take known.borrow-check_non_let.new.max_locals known.len-saved_scope_len.result known.borrow-check_non_let.new.scope
+      known.check_non_let-res.ensures.scope_ok i b (grind (known.end-self, known.truncate-in-Err-3.ensures.keeps, hget)) in
+  grind (known.end-self, h)
+
+pub typecheck-impl-Checker-a-check_node-loop-node_id-preserved {𝓁} : typecheck-impl-Checker-a-check_node-loop-node_id-preserved-goal {𝓁}
+typecheck-impl-Checker-a-check_node-loop-node_id-preserved known =
+  ( known.push_local.ensures.locals_ok known.check_node.ensures.locals_ok
+  , omega
+  , grind (known.loop-node_id.invariant.2, known.check_node.ensures.ast_same, known.push_local.ensures.ast_same)
+  , known.push_local.ensures.scope_ok
+  , λ i n hget.
+      valid_typed_kind-mono known.borrow-check_node.new.max_locals known.borrow-push_local.new.max_locals n.kind
+        known.push_local.ensures.max_grows
+        (known.check_node.ensures.nodes_ok i n (grind (known.push_local.ensures.nodes_same, hget)))
+  , λ i x hget.
+      valid_lets-push known.borrow-push_local.new.max_locals known.loop-node_id.lets
+        (record { slot = known.in-Ok-push_local.field-0; init = known.in-Ok.field-0.0 })
+        (λ j y hg.
+          let h1 : y.slot < known.loop-node_id.self.max_locals = known.loop-node_id.invariant.5 j y hg in
+          omega (h1, known.check_node.ensures.max_grows, known.push_local.ensures.max_grows))
+        (known.push_local.ensures.slot_ok known.in-Ok-push_local.field-0 known.in-Ok-push_local.is)
+        i x (grind (known.push.ensures.value, hget))
+  )
+
+pub typecheck-impl-Checker-a-check_node-loop-lets-init {𝓁} : typecheck-impl-Checker-a-check_node-loop-lets-init-goal {𝓁}
+typecheck-impl-Checker-a-check_node-loop-lets-init known =
+  ( known.check_non_let-res.ensures.locals_ok
+  , omega
+  , refl
+  , λ i b hget.
+      valid_scope-take known.borrow-check_non_let.new.max_locals known.len-saved_scope_len.result known.borrow-check_non_let.new.scope
+        known.check_non_let-res.ensures.scope_ok i b (grind (known.truncate-2.ensures.keeps, hget))
+  , known.check_non_let-res.ensures.nodes_ok
+  , λ i l hg.
+      let h1 : l.slot < known.loop-node_id.self.max_locals = known.loop-node_id.invariant.5 i l hg in
+      omega (h1, known.check_non_let-res.ensures.max_grows)
+  )
+
+pub typecheck-impl-Checker-a-check_node-loop-lets-preserved {𝓁} : typecheck-impl-Checker-a-check_node-loop-lets-preserved-goal {𝓁}
+typecheck-impl-Checker-a-check_node-loop-lets-preserved known =
+  ( grind (known.loop-lets.invariant.0, known.push_typed-body_id.ensures.max_same)
+  , grind (known.loop-lets.invariant.1, known.push_typed-body_id.ensures.max_same)
+  , grind (known.loop-lets.invariant.2, known.push_typed-body_id.ensures.ast_same)
+  , grind (known.loop-lets.invariant.3, known.push_typed-body_id.ensures.scope_same, known.push_typed-body_id.ensures.max_same)
+  , known.push_typed-body_id.ensures.nodes_ok
+  , λ i l hg.
+      let hg2 : get_elem? (take (length known.loop-lets.lets - 1) known.loop-lets.lets) i ≡ Some l =
+        grind (known.pop.ensures.rest, hg) in
+      let h1 : l.slot < known.loop-lets.self.max_locals =
+        valid_lets-take known.loop-lets.self.max_locals (length known.loop-lets.lets - 1) known.loop-lets.lets known.loop-lets.invariant.5 i l hg2 in
+      grind (known.push_typed-body_id.ensures.max_same, h1)
+  )

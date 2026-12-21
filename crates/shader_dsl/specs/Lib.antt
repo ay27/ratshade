@@ -1,0 +1,52 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.F64.Plain use is_finite
+from RattleIeee.Float use Float
+from Rattle.shader_dsl.types use
+    BinOp, Call1, Call2, Call3, Call4, Copy, Jump, JumpIfFalse, Let, LoadConst, LoadInput,
+    LoadLocal, Return, Swizzle, UnOp, bytecode-Instr, bytecode-Program,
+    typecheck-TypedAst, typecheck-TypedKind, typecheck-TypedNode, types-Rgb
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+from native.List use get_elem?
+
+abbrev pub is_finite_f32 : Float → Type 0
+is_finite_f32 c = is_finite c ≡ true
+
+abbrev pub is_finite_rgb : types-Rgb → Type 0
+is_finite_rgb rgb = (is_finite rgb.r ≡ true) × (is_finite rgb.g ≡ true) × (is_finite rgb.b ≡ true)
+
+abbrev pub valid_instr : ℕ → ℕ → ℕ → bytecode-Instr → Type 0
+valid_instr max_regs _ _ (LoadConst dst _) = dst < max_regs
+valid_instr max_regs _ _ (LoadInput dst _) = dst < max_regs
+valid_instr max_regs _ _ (Copy dst src) = (dst < max_regs) × (src < max_regs)
+valid_instr max_regs _ _ (UnOp dst _ src) = (dst < max_regs) × (src < max_regs)
+valid_instr max_regs _ _ (BinOp dst _ lhs rhs) = (dst < max_regs) × (lhs < max_regs) × (rhs < max_regs)
+valid_instr max_regs _ _ (Call1 dst _ a) = (dst < max_regs) × (a < max_regs)
+valid_instr max_regs _ _ (Call2 dst _ a b) = (dst < max_regs) × (a < max_regs) × (b < max_regs)
+valid_instr max_regs _ _ (Call3 dst _ a b c) = (dst < max_regs) × (a < max_regs) × (b < max_regs) × (c < max_regs)
+valid_instr max_regs _ _ (Call4 dst _ a b c d) =
+  (dst < max_regs) × (a < max_regs) × (b < max_regs) × (c < max_regs) × (d < max_regs)
+valid_instr max_regs _ _ (Swizzle dst src _) = (dst < max_regs) × (src < max_regs)
+valid_instr max_regs code_len pc (JumpIfFalse cond_reg target) =
+  (cond_reg < max_regs) × (pc < target) × (target ≤ code_len)
+valid_instr _ code_len pc (Jump target) = (pc < target) × (target ≤ code_len)
+valid_instr max_regs _ _ (Return src) = src < max_regs
+
+abbrev pub valid_code : ℕ → List bytecode-Instr → Type 0
+valid_code max_regs code =
+  (pc : ℕ) → (ins : bytecode-Instr) → get_elem? code pc ≡ Some ins → valid_instr max_regs (length code) pc ins
+
+abbrev pub valid_program : bytecode-Program → Type 0
+valid_program p = valid_code p.max_regs p.code
+
+abbrev pub valid_typed_kind : ℕ → typecheck-TypedKind → Type 0
+valid_typed_kind max_locals (Let slot _ _) = slot < max_locals
+valid_typed_kind max_locals (LoadLocal slot) = slot < max_locals
+valid_typed_kind _ _ = ⊤
+
+abbrev pub valid_typed_ast : typecheck-TypedAst → Type 0
+valid_typed_ast a =
+  (a.max_locals ≤ 16384)
+  × ((i : ℕ) → (n : typecheck-TypedNode) → get_elem? a.nodes i ≡ Some n → valid_typed_kind a.max_locals n.kind)

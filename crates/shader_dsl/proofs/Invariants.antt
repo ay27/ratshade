@@ -1,0 +1,112 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.shader_dsl.specs use valid_code, valid_typed_kind
+from Rattle.shader_dsl.crate.given use
+    bytecode-impl-Compiler-compile_into-given, eval_vm-eval_vm-given, lexer-tokenize-given,
+    parser-impl-Parser-a-parse_additive-given, parser-impl-Parser-a-parse_cmp-given,
+    parser-impl-Parser-a-parse_equality-given, parser-impl-Parser-a-parse_logic_and-given,
+    parser-impl-Parser-a-parse_logic_or-given, parser-impl-Parser-a-parse_mult-given,
+    parser-impl-Parser-a-parse_postfix-given, typecheck-impl-Checker-a-check_call-given,
+    typecheck-impl-Checker-a-check_node-given, typecheck-impl-Checker-a-lookup_local-given
+from native.List use get_elem?
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub eval_vm-eval_vm {𝓁} : eval_vm-eval_vm-given {𝓁, _}
+eval_vm-eval_vm = record {
+  loop-regs = λ now. length now.regs ≤ now.max_regs;
+  loop-regs-measure = λ now. now.max_regs - length now.regs;
+  loop-pc = λ now. (length now.regs ≡ now.max_regs) × (now.steps ≤ now.code_len);
+  loop-pc-measure = λ now. now.code_len - now.steps;
+}
+
+abbrev pub bytecode-impl-Compiler-compile_into {𝓁} : bytecode-impl-Compiler-compile_into-given {𝓁, _}
+bytecode-impl-Compiler-compile_into = record {
+  loop-node_id = λ now.
+    (length now.self-initial.old.code ≤ length now.self.old.code)
+    × (now.self.old.next_reg ≡ now.self-initial.old.next_reg)
+    × (now.self-initial.old.max_regs ≤ now.self.old.max_regs)
+    × (valid_code now.self.old.max_regs now.self.old.code);
+}
+
+abbrev pub lexer-tokenize {𝓁} : lexer-tokenize-given {𝓁, _}
+lexer-tokenize = record {
+  loop-i = λ now. now.i ≤ length now.src.now;
+  loop-i-then-src-eq47 = λ now. now.i ≤ length now.src.now;
+  loop-i-then-is_ident_start = λ now. (now.start ≤ now.i) × (now.i ≤ length now.src.now);
+  loop-i-then-is_digit = λ now. (now.start ≤ now.i) × (now.i ≤ length now.src.now);
+  loop-i-then-is_digit-2 = λ now. (now.start ≤ now.i) × (now.i ≤ length now.src.now);
+}
+
+abbrev pub parser-impl-Parser-a-parse_logic_or {𝓁} : parser-impl-Parser-a-parse_logic_or-given {𝓁, _}
+parser-impl-Parser-a-parse_logic_or = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub parser-impl-Parser-a-parse_logic_and {𝓁} : parser-impl-Parser-a-parse_logic_and-given {𝓁, _}
+parser-impl-Parser-a-parse_logic_and = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub parser-impl-Parser-a-parse_equality {𝓁} : parser-impl-Parser-a-parse_equality-given {𝓁, _}
+parser-impl-Parser-a-parse_equality = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub parser-impl-Parser-a-parse_cmp {𝓁} : parser-impl-Parser-a-parse_cmp-given {𝓁, _}
+parser-impl-Parser-a-parse_cmp = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub parser-impl-Parser-a-parse_additive {𝓁} : parser-impl-Parser-a-parse_additive-given {𝓁, _}
+parser-impl-Parser-a-parse_additive = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub parser-impl-Parser-a-parse_mult {𝓁} : parser-impl-Parser-a-parse_mult-given {𝓁, _}
+parser-impl-Parser-a-parse_mult = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub parser-impl-Parser-a-parse_postfix {𝓁} : parser-impl-Parser-a-parse_postfix-given {𝓁, _}
+parser-impl-Parser-a-parse_postfix = record {
+  loop-self = λ now. now.chain_depth < 128;
+}
+
+abbrev pub typecheck-impl-Checker-a-lookup_local {𝓁} : typecheck-impl-Checker-a-lookup_local-given {𝓁, _}
+typecheck-impl-Checker-a-lookup_local = record {
+  loop-i = λ now. now.i ≤ length now.self.now.scope;
+}
+
+abbrev pub typecheck-impl-Checker-a-check_call {𝓁} : typecheck-impl-Checker-a-check_call-given {𝓁, _}
+typecheck-impl-Checker-a-check_call = record {
+  loop-i = λ now.
+    (now.i ≤ now.args_len)
+    × (now.self.old.max_locals ≤ 16384)
+    × (now.self-initial.old.max_locals ≤ now.self.old.max_locals)
+    × (now.self.old.ast ≡ now.self-initial.old.ast)
+    × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals n.kind);
+}
+
+abbrev pub typecheck-impl-Checker-a-check_node {𝓁} : typecheck-impl-Checker-a-check_node-given {𝓁, _}
+typecheck-impl-Checker-a-check_node = record {
+  loop-node_id = λ now.
+    (now.self.old.max_locals ≤ 16384)
+    × (now.self-initial.old.max_locals ≤ now.self.old.max_locals)
+    × (now.self.old.ast ≡ now.self-initial.old.ast)
+    × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals n.kind)
+    × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → l.slot < now.self.old.max_locals);
+  loop-lets = λ now.
+    (now.self.old.max_locals ≤ 16384)
+    × (now.self-initial.old.max_locals ≤ now.self.old.max_locals)
+    × (now.self.old.ast ≡ now.self-initial.old.ast)
+    × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals n.kind)
+    × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → l.slot < now.self.old.max_locals);
+}

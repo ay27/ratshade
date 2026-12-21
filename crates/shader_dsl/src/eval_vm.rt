@@ -12,7 +12,10 @@ use crate::types::{
 };
 
 /// Execute a compiled `.rsl` bytecode program against `ctx`, returning finite RGB in `[0.0, 1.0]`.
-pub fn eval_vm(program: &Program, ctx: &FragCtx) -> Rgb {
+#[total]
+pub fn eval_vm(program: &Program, ctx: &FragCtx) -> Rgb
+    ensures finite { specs.is_finite_rgb result }
+{
     let max_regs = program.max_regs;
     let code_len = program.code.len();
     let mut regs: Vec<Value> = Vec::with_capacity(max_regs);

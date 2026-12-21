@@ -10,6 +10,8 @@ use crate::types::{
     Value, bytes_eq, lookup_input,
 };
 
+ghost { from native.List use get_elem? };
+
 /// Resolved typed AST node stored in `TypedAst::nodes`.
 #[derive(Clone, Copy, Drop)]
 pub enum TypedKind {
@@ -81,7 +83,11 @@ struct Checker<'a> {
 }
 
 impl<'a> Checker<'a> {
-    fn new(ast: &'a Ast) -> Checker<'a> {
+    fn new(ast: &'a Ast) -> Checker<'a>
+        ensures max_eq { result.max_locals ≡ 0 }
+        ensures nodes_empty { length result.nodes ≡ 0 }
+        ensures scope_empty { length result.scope ≡ 0 }
+    {
         Checker {
             ast,
             nodes: Vec::new(),
@@ -98,7 +104,14 @@ impl<'a> Checker<'a> {
         }
     }
 
-    fn push_typed(&mut self, ty: Ty, kind: TypedKind) -> Result<usize, CompileError> {
+    fn push_typed(&mut self, ty: Ty, kind: TypedKind) -> Result<usize, CompileError>
+        requires kind_ok { specs.valid_typed_kind self.old.max_locals kind }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        ensures max_same { self.new.max_locals ≡ self.old.max_locals }
+        ensures ast_same { self.new.ast ≡ self.old.ast }
+        ensures scope_same { self.new.scope ≡ self.old.scope }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+    {
         if self.nodes.len() >= MAX_NODES {
             return Err(CompileError::TypeError);
         }
@@ -107,7 +120,10 @@ impl<'a> Checker<'a> {
         Ok(id)
     }
 
-    fn lookup_local(&self, name: &[u8]) -> Option<(usize, Ty)> {
+    fn lookup_local(&self, name: &[u8]) -> Option<(usize, Ty)>
+        requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.now.scope i ≡ Some b → b.slot < self.now.max_locals }
+        ensures slot_ok { (s : ℕ) (ty : _) → result ≡ Some (s, ty) → s < self.now.max_locals }
+    {
         let mut i = self.scope.len();
         while i > 0 {
             i -= 1;
@@ -122,7 +138,18 @@ impl<'a> Checker<'a> {
         None
     }
 
-    fn push_local(&mut self, name_start: usize, name_end: usize, ty: Ty) -> usize {
+    fn push_local(&mut self, name_start: usize, name_end: usize, ty: Ty) -> Result<usize, CompileError>
+        requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
+        ensures locals_ok { (self.old.max_locals ≤ 16384) → (self.new.max_locals ≤ 16384) }
+        ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
+        ensures ast_same { self.new.ast ≡ self.old.ast }
+        ensures nodes_same { self.new.nodes ≡ self.old.nodes }
+        ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
+        ensures slot_ok { (s : ℕ) → result ≡ Ok s → s < self.new.max_locals }
+    {
+        if self.scope.len() >= MAX_NODES {
+            return Err(CompileError::TypeError);
+        }
         let slot = self.scope.len();
         self.scope.push(Binding {
             name_start,
@@ -133,10 +160,19 @@ impl<'a> Checker<'a> {
         if self.scope.len() > self.max_locals {
             self.max_locals = self.scope.len();
         }
-        slot
+        Ok(slot)
     }
 
-    fn check_node(&mut self, mut node_id: usize, depth: usize) -> Result<(usize, Ty), CompileError> {
+    fn check_node(&mut self, mut node_id: usize, depth: usize) -> Result<(usize, Ty), CompileError>
+        requires locals_ok { self.old.max_locals ≤ 16384 }
+        requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        ensures locals_ok { self.new.max_locals ≤ 16384 }
+        ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
+        ensures ast_same { self.new.ast ≡ self.old.ast }
+        ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+    {
         if depth >= MAX_DEPTH {
             return Err(CompileError::TypeError);
         }
@@ -164,7 +200,13 @@ impl<'a> Checker<'a> {
                             return Err(e);
                         }
                     };
-                    let slot = self.push_local(name_start, name_end, init_ty);
+                    let slot = match self.push_local(name_start, name_end, init_ty) {
+                        Ok(s) => s,
+                        Err(e) => {
+                            self.scope.truncate(saved_scope_len);
+                            return Err(e);
+                        }
+                    };
                     lets.push(LetLink {
                         slot,
                         init: typed_init,
@@ -203,7 +245,17 @@ impl<'a> Checker<'a> {
         &mut self,
         node: ExprNode,
         depth: usize,
-    ) -> Result<(usize, Ty), CompileError> {
+    ) -> Result<(usize, Ty), CompileError>
+        requires depth_ok { depth < 128 }
+        requires locals_ok { self.old.max_locals ≤ 16384 }
+        requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        ensures locals_ok { self.new.max_locals ≤ 16384 }
+        ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
+        ensures ast_same { self.new.ast ≡ self.old.ast }
+        ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+    {
         match node {
             ExprNode::LitFloat(x) => {
                 let id = self.push_typed(Ty::F32, TypedKind::LitConst(Value::Float(x)))?;
@@ -315,7 +367,17 @@ impl<'a> Checker<'a> {
         args_start: usize,
         args_len: usize,
         depth: usize,
-    ) -> Result<(usize, Ty), CompileError> {
+    ) -> Result<(usize, Ty), CompileError>
+        requires depth_ok { depth < 128 }
+        requires locals_ok { self.old.max_locals ≤ 16384 }
+        requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        ensures locals_ok { self.new.max_locals ≤ 16384 }
+        ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
+        ensures ast_same { self.new.ast ≡ self.old.ast }
+        ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+    {
         if args_start > self.ast.args.len() || args_len > self.ast.args.len() - args_start {
             return Err(CompileError::TypeError);
         }
@@ -489,7 +551,9 @@ fn check_binary_ty(op: BinaryOp, lhs: Ty, rhs: Ty) -> Result<Ty, CompileError> {
 }
 
 /// Typecheck a parsed `Ast`, verifying all rules and enforcing root output type `Ty::Vec3`.
-pub fn typecheck(ast: &Ast) -> Result<TypedAst, CompileError> {
+pub fn typecheck(ast: &Ast) -> Result<TypedAst, CompileError>
+    ensures valid { (t : _) → result ≡ Ok t → specs.valid_typed_ast t }
+{
     let mut checker = Checker::new(ast);
     let (root, root_ty) = match checker.check_node(ast.root, 0) {
         Ok(pair) => pair,

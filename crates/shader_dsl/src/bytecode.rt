@@ -44,7 +44,11 @@ struct Compiler {
 }
 
 impl Compiler {
-    fn new(max_locals: usize) -> Compiler {
+    fn new(max_locals: usize) -> Compiler
+        ensures next_eq { result.next_reg ≡ max_locals }
+        ensures max_eq { result.max_regs ≡ max_locals }
+        ensures code_empty { length result.code ≡ 0 }
+    {
         Compiler {
             code: Vec::new(),
             next_reg: max_locals,
@@ -52,7 +56,14 @@ impl Compiler {
         }
     }
 
-    fn alloc_reg(&mut self) -> usize {
+    fn alloc_reg(&mut self) -> usize
+        requires { self.old.next_reg < 0x1000_0000 }
+        ensures eq { result ≡ self.old.next_reg }
+        ensures next { self.new.next_reg ≡ self.old.next_reg + 1 }
+        ensures max_ge { self.new.next_reg ≤ self.new.max_regs }
+        ensures max_grows { self.old.max_regs ≤ self.new.max_regs }
+        ensures code_same { self.new.code ≡ self.old.code }
+    {
         let r = self.next_reg;
         self.next_reg += 1;
         if self.next_reg > self.max_regs {
@@ -61,19 +72,54 @@ impl Compiler {
         r
     }
 
-    fn free_reg(&mut self) {
+    fn free_reg(&mut self)
+        ensures code_same { self.new.code ≡ self.old.code }
+        ensures max_same { self.new.max_regs ≡ self.old.max_regs }
+        ensures next_dec { (self.old.next_reg > 0) → (self.new.next_reg ≡ self.old.next_reg - 1) }
+    {
         if self.next_reg > 0 {
             self.next_reg -= 1;
         }
     }
 
-    fn emit(&mut self, instr: Instr) -> usize {
+    fn emit(&mut self, instr: Instr) -> usize
+        requires code_ok { specs.valid_code self.old.max_regs self.old.code }
+        requires instr_ok { specs.valid_instr self.old.max_regs (length self.old.code + 1) (length self.old.code) instr }
+        ensures id { result ≡ length self.old.code }
+        ensures len { length self.new.code ≡ length self.old.code + 1 }
+        ensures next_same { self.new.next_reg ≡ self.old.next_reg }
+        ensures max_same { self.new.max_regs ≡ self.old.max_regs }
+        ensures code_ok { specs.valid_code self.new.max_regs self.new.code }
+    {
         let pc = self.code.len();
         self.code.push(instr);
         pc
     }
 
-    fn compile_into(&mut self, ast: &TypedAst, mut node_id: usize, dst: usize, depth: usize) {
+    fn patch_at(&mut self, pc: usize, instr: Instr)
+        requires pc_ok { pc < length self.old.code }
+        requires code_ok { specs.valid_code self.old.max_regs self.old.code }
+        requires instr_ok { specs.valid_instr self.old.max_regs (length self.old.code) pc instr }
+        ensures len_same { length self.new.code ≡ length self.old.code }
+        ensures next_same { self.new.next_reg ≡ self.old.next_reg }
+        ensures max_same { self.new.max_regs ≡ self.old.max_regs }
+        ensures code_ok { specs.valid_code self.new.max_regs self.new.code }
+    {
+        self.code[pc] = instr;
+    }
+
+    fn compile_into(&mut self, ast: &TypedAst, mut node_id: usize, dst: usize, depth: usize)
+        requires depth_ok { depth ≤ 128 }
+        requires dst_ok { dst < self.old.max_regs }
+        requires reg_ok { self.old.next_reg + 4 * (128 - depth) < 0x1000_0000 }
+        requires ast_ok { specs.valid_typed_ast ast.now }
+        requires locals_fit { ast.now.max_locals ≤ self.old.max_regs }
+        requires code_ok { specs.valid_code self.old.max_regs self.old.code }
+        ensures code_grows { length self.old.code ≤ length self.new.code }
+        ensures reg_same { self.new.next_reg ≡ self.old.next_reg }
+        ensures max_grows { self.old.max_regs ≤ self.new.max_regs }
+        ensures code_ok { specs.valid_code self.new.max_regs self.new.code }
+    {
         if depth >= MAX_DEPTH {
             self.emit(Instr::LoadConst(dst, Value::Float(0.0)));
             return;
@@ -111,15 +157,17 @@ impl Compiler {
                 } => {
                     let r_cond = self.alloc_reg();
                     self.compile_into(ast, cond, r_cond, depth + 1);
-                    let jmp_else = self.emit(Instr::JumpIfFalse(r_cond, 0));
+                    let ph_else = self.code.len() + 1;
+                    let jmp_else = self.emit(Instr::JumpIfFalse(r_cond, ph_else));
                     self.free_reg();
                     self.compile_into(ast, then_br, dst, depth + 1);
-                    let jmp_end = self.emit(Instr::Jump(0));
+                    let ph_end = self.code.len() + 1;
+                    let jmp_end = self.emit(Instr::Jump(ph_end));
                     let else_pc = self.code.len();
-                    self.code[jmp_else] = Instr::JumpIfFalse(r_cond, else_pc);
+                    self.patch_at(jmp_else, Instr::JumpIfFalse(r_cond, else_pc));
                     self.compile_into(ast, else_br, dst, depth + 1);
                     let end_pc = self.code.len();
-                    self.code[jmp_end] = Instr::Jump(end_pc);
+                    self.patch_at(jmp_end, Instr::Jump(end_pc));
                     return;
                 }
                 TypedKind::Unary { op, operand } => {
@@ -132,21 +180,24 @@ impl Compiler {
                 TypedKind::Binary { op, lhs, rhs } => match op {
                     BinaryOp::And => {
                         self.compile_into(ast, lhs, dst, depth + 1);
-                        let jmp_end = self.emit(Instr::JumpIfFalse(dst, 0));
+                        let ph_end = self.code.len() + 1;
+                        let jmp_end = self.emit(Instr::JumpIfFalse(dst, ph_end));
                         self.compile_into(ast, rhs, dst, depth + 1);
                         let end_pc = self.code.len();
-                        self.code[jmp_end] = Instr::JumpIfFalse(dst, end_pc);
+                        self.patch_at(jmp_end, Instr::JumpIfFalse(dst, end_pc));
                         return;
                     }
                     BinaryOp::Or => {
                         self.compile_into(ast, lhs, dst, depth + 1);
-                        let jmp_rhs = self.emit(Instr::JumpIfFalse(dst, 0));
-                        let jmp_end = self.emit(Instr::Jump(0));
+                        let ph_rhs = self.code.len() + 1;
+                        let jmp_rhs = self.emit(Instr::JumpIfFalse(dst, ph_rhs));
+                        let ph_end = self.code.len() + 1;
+                        let jmp_end = self.emit(Instr::Jump(ph_end));
                         let rhs_pc = self.code.len();
-                        self.code[jmp_rhs] = Instr::JumpIfFalse(dst, rhs_pc);
+                        self.patch_at(jmp_rhs, Instr::JumpIfFalse(dst, rhs_pc));
                         self.compile_into(ast, rhs, dst, depth + 1);
                         let end_pc = self.code.len();
-                        self.code[jmp_end] = Instr::Jump(end_pc);
+                        self.patch_at(jmp_end, Instr::Jump(end_pc));
                         return;
                     }
                     _ => {
@@ -219,7 +270,10 @@ impl Compiler {
 }
 
 /// Compile a statically typed shader AST to flat register bytecode.
-pub fn compile(ast: &TypedAst) -> Program {
+pub fn compile(ast: &TypedAst) -> Program
+    requires ast_ok { specs.valid_typed_ast ast.now }
+    ensures valid { specs.valid_program result }
+{
     let mut compiler = Compiler::new(ast.max_locals);
     let r_root = compiler.alloc_reg();
     compiler.compile_into(ast, ast.root, r_root, 0);
