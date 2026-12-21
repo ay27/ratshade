@@ -27,7 +27,7 @@ impl ViewMode {
 pub struct CliOptions {
     pub input: String,
     pub out_path: String,
-    pub shader: String,
+    pub shader: Option<String>,
     pub width: usize,
     pub height: usize,
     pub views: ViewMode,
@@ -47,7 +47,7 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "Usage: ratshade [OPTIONS] <input.obj|input.ply>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: clay)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: y)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
+    "Usage: ratshade [OPTIONS] <input.obj|input.ply|input.glb>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb, clay otherwise)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: y)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -170,7 +170,7 @@ fn split_long_option<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
 pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut input: Option<String> = None;
     let mut out_path = String::from(DEFAULT_OUT);
-    let mut shader = String::from(DEFAULT_SHADER);
+    let mut shader: Option<String> = None;
     let mut width: usize = DEFAULT_WIDTH;
     let mut height: usize = DEFAULT_HEIGHT;
     let mut views = ViewMode::Single;
@@ -230,7 +230,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 if val.is_empty() {
                     return Err(format!("value for {flag} must not be empty"));
                 }
-                shader = String::from(val);
+                shader = Some(String::from(val));
             }
             "--size" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -305,7 +305,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
 
     let input_path = match input {
         Some(p) => p,
-        None => return Err(String::from("missing input mesh path (.obj or .ply); try --help")),
+        None => return Err(String::from("missing input mesh path (.obj, .ply, or .glb); try --help")),
     };
 
     Ok(CliAction::Run(CliOptions {

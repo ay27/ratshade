@@ -1,7 +1,7 @@
 //! Unit tests for CLI argument parsing, shader presets, format detection, and stats JSON.
 
 use crate::args::{
-    CliAction, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_SHADER, DEFAULT_WIDTH, ViewMode, parse_args,
+    CliAction, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_WIDTH, ViewMode, parse_args,
 };
 use crate::presets::{PRESET_NAMES, lookup_preset};
 use crate::stats_json::format_stats_json;
@@ -26,7 +26,7 @@ fn parse_defaults_and_flags() {
         Ok(CliAction::Run(opts)) => {
             assert_eq!(opts.input.as_str(), "model.obj");
             assert_eq!(opts.out_path.as_str(), DEFAULT_OUT);
-            assert_eq!(opts.shader.as_str(), DEFAULT_SHADER);
+            assert!(opts.shader.is_none());
             assert_eq!(opts.width, DEFAULT_WIDTH);
             assert_eq!(opts.height, DEFAULT_HEIGHT);
             assert!(opts.views == ViewMode::Single);
@@ -69,7 +69,10 @@ fn parse_defaults_and_flags() {
         Ok(CliAction::Run(opts)) => {
             assert_eq!(opts.input.as_str(), "-weird.ply");
             assert_eq!(opts.out_path.as_str(), "-");
-            assert_eq!(opts.shader.as_str(), "wireframe");
+            match opts.shader {
+                Some(s) => assert_eq!(s.as_str(), "wireframe"),
+                None => panic!("expected explicit shader"),
+            }
             assert_eq!(opts.width, 1024);
             assert_eq!(opts.height, 768);
             assert!(opts.views == ViewMode::FourView);
@@ -159,8 +162,8 @@ fn parse_invalid_flags_and_values() {
 }
 
 #[test]
-fn presets_lookup_all_six() {
-    assert_eq!(PRESET_NAMES.len(), 6);
+fn presets_lookup_all_eight() {
+    assert_eq!(PRESET_NAMES.len(), 8);
     let mut i: usize = 0;
     while i < PRESET_NAMES.len() {
         let name = PRESET_NAMES[i];
@@ -187,6 +190,9 @@ fn format_detection_cases() {
     assert!(detect_format("mesh.dat", b"ply\r\n") == MeshFormat::Ply);
     assert!(detect_format("mesh.dat", b"plywood\n") == MeshFormat::Obj);
     assert!(detect_format("mesh.dat", b"v 0 0 0\n") == MeshFormat::Obj);
+    assert!(detect_format("asset.glb", b"") == MeshFormat::Glb);
+    assert!(detect_format("ASSET.GLB", b"v 0 0 0\n") == MeshFormat::Glb);
+    assert!(detect_format("asset.bin", b"glTF\x02\x00\x00\x00") == MeshFormat::Glb);
     // Multi-byte UTF-8 where len - 4 falls inside a code point must not panic.
     assert!(detect_format("ééa", b"v 0 0 0\n") == MeshFormat::Obj);
 }

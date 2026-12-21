@@ -21,6 +21,7 @@ use shader_dsl::CompileError;
 pub(crate) enum MeshFormat {
     Obj,
     Ply,
+    Glb,
 }
 
 fn has_ext_ignore_ascii_case(path: &str, ext: &str) -> bool {
@@ -47,12 +48,24 @@ fn has_ply_magic(bytes: &[u8]) -> bool {
     next == b'\n' || next == b'\r' || next == b' ' || next == b'\t'
 }
 
-/// Detects mesh format by case-insensitive `.obj`/`.ply` extension, falling back to `ply` magic.
+fn has_glb_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 4
+        && bytes[0] == b'g'
+        && bytes[1] == b'l'
+        && bytes[2] == b'T'
+        && bytes[3] == b'F'
+}
+
+/// Detects mesh format by case-insensitive `.glb`/`.ply`/`.obj` extension, falling back to magic bytes.
 pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
-    if has_ext_ignore_ascii_case(path, ".ply") {
+    if has_ext_ignore_ascii_case(path, ".glb") {
+        MeshFormat::Glb
+    } else if has_ext_ignore_ascii_case(path, ".ply") {
         MeshFormat::Ply
     } else if has_ext_ignore_ascii_case(path, ".obj") {
         MeshFormat::Obj
+    } else if has_glb_magic(bytes) {
+        MeshFormat::Glb
     } else if has_ply_magic(bytes) {
         MeshFormat::Ply
     } else {
@@ -84,13 +97,15 @@ fn encode_error_msg(err: EncodeError) -> &'static str {
     }
 }
 
-fn parse_mesh(path: &str, bytes: &[u8]) -> Result<Mesh, String> {
-    let result = match detect_format(path, bytes) {
+fn parse_mesh(path: &str, bytes: &[u8]) -> Result<(Mesh, MeshFormat), String> {
+    let fmt = detect_format(path, bytes);
+    let result = match fmt {
         MeshFormat::Obj => mesh_io::parse_obj(bytes),
         MeshFormat::Ply => mesh_io::parse_ply(bytes),
+        MeshFormat::Glb => mesh_io::parse_glb(bytes),
     };
     match result {
-        Ok(mesh) => Ok(mesh),
+        Ok(mesh) => Ok((mesh, fmt)),
         Err(err) => Err(format!("failed to parse mesh '{path}': {}", parse_error_msg(err))),
     }
 }
@@ -130,16 +145,24 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         Ok(b) => b,
         Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
     };
-    let mesh = parse_mesh(opts.input.as_str(), mesh_bytes.as_slice())?;
+    let (mesh, fmt) = parse_mesh(opts.input.as_str(), mesh_bytes.as_slice())?;
     let stats = mesh_io::compute_stats(&mesh);
 
+    let shader_name = match opts.shader {
+        Some(ref s) => s.as_str(),
+        None => match fmt {
+            MeshFormat::Glb => "pbr",
+            _ => args::DEFAULT_SHADER,
+        },
+    };
+
     let owned_shader: Vec<u8>;
-    let shader_src: &[u8] = match presets::lookup_preset(opts.shader.as_str()) {
+    let shader_src: &[u8] = match presets::lookup_preset(shader_name) {
         Some(preset) => preset,
         None => {
-            owned_shader = match std::fs::read(opts.shader.as_str()) {
+            owned_shader = match std::fs::read(shader_name) {
                 Ok(b) => b,
-                Err(e) => return Err(format!("failed to read shader '{}': {e}", opts.shader)),
+                Err(e) => return Err(format!("failed to read shader '{shader_name}': {e}")),
             };
             owned_shader.as_slice()
         }
@@ -149,8 +172,7 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         Ok(p) => p,
         Err(err) => {
             return Err(format!(
-                "failed to compile shader '{}': {}",
-                opts.shader,
+                "failed to compile shader '{shader_name}': {}",
                 compile_error_msg(err)
             ));
         }

@@ -48,6 +48,8 @@ def import_mesh(path: pathlib.Path) -> list[bpy.types.Object]:
             bpy.ops.wm.ply_import(filepath=str(path))
         else:
             bpy.ops.import_mesh.ply(filepath=str(path))
+    elif ext in (".glb", ".gltf"):
+        bpy.ops.import_scene.gltf(filepath=str(path))
     else:
         raise ValueError(f"unsupported mesh extension: {ext}")
     return [obj for obj in bpy.context.scene.objects if obj.type == "MESH"]
@@ -143,7 +145,7 @@ def setup_camera_and_lights(
     add_sun("Rim", Vector((0.20, -0.85, -0.45)).normalized(), 1.2, (0.85, 0.90, 1.0))
 
 
-def configure_render(args: argparse.Namespace) -> None:
+def configure_render(args: argparse.Namespace, is_gltf: bool = False) -> None:
     scene = bpy.context.scene
     scene.render.engine = args.engine
     scene.render.resolution_x = args.width
@@ -164,11 +166,11 @@ def configure_render(args: argparse.Namespace) -> None:
         scene.cycles.samples = args.samples
         scene.cycles.use_adaptive_sampling = False
         scene.cycles.use_denoising = False
-        scene.cycles.max_bounces = 1
+        scene.cycles.max_bounces = 2 if is_gltf else 1
         scene.cycles.diffuse_bounces = 1
-        scene.cycles.glossy_bounces = 0
+        scene.cycles.glossy_bounces = 2 if is_gltf else 0
         scene.cycles.transmission_bounces = 0
-        scene.cycles.transparent_max_bounces = 0
+        scene.cycles.transparent_max_bounces = 2 if is_gltf else 0
     else:
         scene.display.shading.light = "STUDIO"
         scene.display.shading.color_type = "MATERIAL"
@@ -182,9 +184,11 @@ def main() -> int:
     if not objects:
         raise RuntimeError(f"no mesh objects imported from {args.input_mesh}")
     bmin, bmax = world_bbox(objects)
-    apply_clay_material(objects)
+    is_gltf = args.input_mesh.suffix.lower() in (".glb", ".gltf")
+    if not is_gltf:
+        apply_clay_material(objects)
     setup_camera_and_lights(bmin, bmax, args.width / max(args.height, 1), args.yaw, args.pitch, args.fov)
-    configure_render(args)
+    configure_render(args, is_gltf=is_gltf)
     bpy.ops.render.render(write_still=True)
     return 0
 
