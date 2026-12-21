@@ -3,7 +3,7 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.mesh_io.specs use all_valid_tris
 from Rattle.mesh_io.crate.given use
-    glb-parse_glb-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
+    glb-parse_glb_with_threads-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
     ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
     ply-parse_binary_le-given, ply-parse_header-given, stats-compute_stats-given,
     types-compute_smooth_normals-given, types-eq_bytes-given, types-next_line-given,
@@ -203,8 +203,8 @@ stats-compute_stats = record {
   loop-ei-2 = λ now. (now.count ≤ now.ei) × (now.boundary_edges + 1 ≤ now.ei) × (now.non_manifold_edges + 1 ≤ now.ei);
 }
 
-abbrev pub glb-parse_glb {𝓁} : glb-parse_glb-given {𝓁, _}
-glb-parse_glb = record {
+abbrev pub glb-parse_glb_with_threads {𝓁} : glb-parse_glb_with_threads-given {𝓁, _}
+glb-parse_glb_with_threads = record {
   loop-pos = λ _. ⊤;
   loop-ri = λ _. ⊤;
   loop-ni = λ _. ⊤;

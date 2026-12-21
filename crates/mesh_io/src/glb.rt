@@ -6,6 +6,7 @@
 
 use core::num::MaybeNan;
 use img_dec::decode_image;
+use std::thread;
 
 use crate::json::{JsonDoc, JsonVal};
 use crate::types::{
@@ -461,10 +462,62 @@ fn clone_u8_vec(src: &[u8]) -> Vec<u8> {
     out
 }
 
+fn decode_image_range(
+    bin: &[u8],
+    jobs: &[Option<(usize, usize)>],
+    start: usize,
+    end: usize,
+    workers: usize,
+) -> Result<Vec<Option<img_dec::Image>>, ParseError>
+    requires range_ok { start ≤ end }
+{
+    let count = end.saturating_sub(start);
+    if workers <= 1 || count <= 1 {
+        let mut out: Vec<Option<img_dec::Image>> = Vec::with_capacity(count);
+        let mut i = start;
+        while i < end {
+            if i >= jobs.len() {
+                out.push(None);
+                i += 1;
+                continue;
+            }
+            match jobs[i] {
+                Some((off, len)) => {
+                    if off > bin.len() || bin.len() - off < len {
+                        return Err(ParseError::MalformedData);
+                    }
+                    let raw = &bin[off..(off + len)];
+                    let img = match decode_image(raw) {
+                        Ok(d) => d,
+                        Err(_) => return Err(ParseError::MalformedData),
+                    };
+                    out.push(Some(img));
+                }
+                None => out.push(None),
+            }
+            i += 1;
+        }
+        return Ok(out);
+    }
+
+    let mid = start + count / 2;
+    let left_workers = workers / 2;
+    let right_workers = workers - left_workers;
+    let (left_res, right_res) = thread::join(
+        move || decode_image_range(bin, jobs, start, mid, left_workers),
+        move || decode_image_range(bin, jobs, mid, end, right_workers),
+    );
+    let mut left = left_res?;
+    let mut right = right_res?;
+    left.append(&mut right);
+    Ok(left)
+}
+
 fn parse_textures(
     doc: &JsonDoc<'_>,
     bvs: &[BufferView],
     bin: &[u8],
+    threads: usize,
 ) -> Result<Vec<Texture>, ParseError> {
     let mut wrap_s_list: Vec<WrapMode> = Vec::new();
     let mut wrap_t_list: Vec<WrapMode> = Vec::new();
@@ -482,7 +535,7 @@ fn parse_textures(
         }
     }
 
-    let mut decoded_images: Vec<Option<img_dec::Image>> = Vec::new();
+    let mut jobs: Vec<Option<(usize, usize)>> = Vec::new();
     if let Some(img_arr) = doc.obj_get(doc.root, b"images") {
         let imn = doc.arr_len(img_arr);
         let mut ii: usize = 0;
@@ -500,20 +553,23 @@ fn parse_textures(
                 if bv.offset > bin.len() || bin.len() - bv.offset < bv.length {
                     return Err(ParseError::MalformedData);
                 }
-                let raw = &bin[bv.offset..(bv.offset + bv.length)];
-                let img = match decode_image(raw) {
-                    Ok(d) => d,
-                    Err(_) => return Err(ParseError::MalformedData),
-                };
-                decoded_images.push(Some(img));
+                jobs.push(Some((bv.offset, bv.length)));
             } else if doc.obj_get(img_id, b"uri").is_some() {
                 return Err(ParseError::UnsupportedFormat);
             } else {
-                decoded_images.push(None);
+                jobs.push(None);
             }
             ii += 1;
         }
     }
+
+    let mut decoded_images: Vec<Option<img_dec::Image>> = if jobs.len() == 0 {
+        Vec::new()
+    } else {
+        let req_workers = if threads < 1 { 1 } else { threads };
+        let workers = if req_workers < jobs.len() { req_workers } else { jobs.len() };
+        decode_image_range(bin, jobs.as_slice(), 0, jobs.len(), workers)?
+    };
 
     // Store raw decoded image index + sampler wraps, moving image bytes once when unshared.
     let mut img_ref_count: Vec<usize> = Vec::with_capacity(decoded_images.len());
@@ -991,8 +1047,8 @@ fn append_primitive(
     Ok(())
 }
 
-/// Parses a glTF 2.0 binary (`.glb`) file with embedded textures and PBR materials.
-pub fn parse_glb(bytes: &[u8]) -> Result<Mesh, ParseError>
+/// Parses a glTF 2.0 binary (`.glb`) file using up to `threads` workers for image decoding.
+pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, ParseError>
     ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
 {
     if bytes.len() < 12 {
@@ -1051,7 +1107,7 @@ pub fn parse_glb(bytes: &[u8]) -> Result<Mesh, ParseError>
 
     let bvs = parse_buffer_views(&doc, bin_slice.len())?;
     let accessors = parse_accessors(&doc)?;
-    let textures = parse_textures(&doc, bvs.as_slice(), bin_slice)?;
+    let textures = parse_textures(&doc, bvs.as_slice(), bin_slice, threads)?;
     let mut materials = parse_materials(&doc);
 
     let mut positions: Vec<Vec3> = Vec::new();
@@ -1205,4 +1261,11 @@ pub fn parse_glb(bytes: &[u8]) -> Result<Mesh, ParseError>
         materials,
         textures,
     })
+}
+
+/// Parses a glTF 2.0 binary (`.glb`) file with embedded textures and PBR materials.
+pub fn parse_glb(bytes: &[u8]) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    parse_glb_with_threads(bytes, 1)
 }

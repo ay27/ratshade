@@ -97,12 +97,12 @@ fn encode_error_msg(err: EncodeError) -> &'static str {
     }
 }
 
-fn parse_mesh(path: &str, bytes: &[u8]) -> Result<(Mesh, MeshFormat), String> {
+fn parse_mesh(path: &str, bytes: &[u8], threads: usize) -> Result<(Mesh, MeshFormat), String> {
     let fmt = detect_format(path, bytes);
     let result = match fmt {
         MeshFormat::Obj => mesh_io::parse_obj(bytes),
         MeshFormat::Ply => mesh_io::parse_ply(bytes),
-        MeshFormat::Glb => mesh_io::parse_glb(bytes),
+        MeshFormat::Glb => mesh_io::parse_glb_with_threads(bytes, threads),
     };
     match result {
         Ok(mesh) => Ok((mesh, fmt)),
@@ -145,7 +145,8 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         Ok(b) => b,
         Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
     };
-    let (mesh, fmt) = parse_mesh(opts.input.as_str(), mesh_bytes.as_slice())?;
+    let resolved_threads = args::resolve_threads(opts.threads);
+    let (mesh, fmt) = parse_mesh(opts.input.as_str(), mesh_bytes.as_slice(), resolved_threads)?;
     let stats = mesh_io::compute_stats(&mesh);
 
     let shader_name = match opts.shader {
@@ -182,7 +183,7 @@ fn run(raw_args: &[String]) -> Result<(), String> {
     config.layout = opts.views.to_layout();
     config.up_axis = opts.up_axis;
     config.ssaa = opts.ssaa;
-    config.threads = args::resolve_threads(opts.threads);
+    config.threads = resolved_threads;
     if let Some(yaw) = opts.yaw_deg {
         config.yaw_deg = yaw;
     }

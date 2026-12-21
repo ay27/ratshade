@@ -4,7 +4,7 @@ use mesh_io::{AlphaMode, Material, Mesh, MeshStats, Texture, Triangle, Vec2, Vec
 use shader_dsl::{Program, parse_and_compile};
 
 use crate::camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
-use crate::math::{f32_gt, f32_le, f32_sub};
+use crate::math::{f32_gt, f32_le, f32_lt, f32_sub, vec3_len, vec3_sub};
 use crate::tile::{Framebuffer, render, render_with_camera};
 
 const CLAY_RSL: &[u8] = b"\
@@ -197,6 +197,8 @@ fn auto_frame_camera_cube_and_empty() {
     assert!(f32_gt(cam.near, 0.0));
     assert!(f32_gt(cam.far, cam.near));
     assert!(f32_gt(cam.eye.z, cam.target.z));
+    // Projected AABB framing is strictly tighter than the old bounding-sphere distance (~3.02).
+    assert!(f32_lt(vec3_len(vec3_sub(cam.eye, cam.target)), 2.8));
 
     let empty_stats = MeshStats {
         vertex_count: 0,

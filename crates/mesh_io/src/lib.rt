@@ -18,7 +18,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
-pub use glb::parse_glb;
+pub use glb::{parse_glb, parse_glb_with_threads};
 pub use obj::parse_obj;
 pub use ply::parse_ply;
 pub use stats::compute_stats;

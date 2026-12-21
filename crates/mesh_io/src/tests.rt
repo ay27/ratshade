@@ -2,7 +2,7 @@
 
 use core::num::MaybeNan;
 use crate::types::{Mesh, ParseError, Triangle, Vec2, Vec3, is_finite_vec3};
-use crate::{compute_stats, parse_glb, parse_obj, parse_ply};
+use crate::{compute_stats, parse_glb, parse_glb_with_threads, parse_obj, parse_ply};
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
     (MaybeNan::<f32>::new(a) - MaybeNan::<f32>::new(b)).abs() <= MaybeNan::<f32>::new(eps)
@@ -548,4 +548,14 @@ fn glb_parses_single_triangle_and_rejects_malformed() {
     assert!(mesh.textures[0].pixels.len() == 4);
     assert!(mesh.textures[0].pixels[0] == 255 && mesh.textures[0].pixels[1] == 0 && mesh.textures[0].pixels[2] == 0);
     assert!(mesh.materials.len() == 1);
+
+    let mesh_mt = match parse_glb_with_threads(glb.as_slice(), 4) {
+        Ok(m) => m,
+        Err(_) => panic!("parallel glb parse failed"),
+    };
+    assert_mesh_invariants(&mesh_mt);
+    assert!(mesh_mt.positions.len() == 3 && mesh_mt.triangles.len() == 1);
+    assert!(approx_eq(mesh_mt.positions[0].x, 1.0, 1.0e-5));
+    assert!(mesh_mt.textures.len() == 1 && mesh_mt.textures[0].pixels.len() == 4);
+    assert!(mesh_mt.textures[0].pixels[0] == 255 && mesh_mt.textures[0].pixels[1] == 0 && mesh_mt.textures[0].pixels[2] == 0);
 }
