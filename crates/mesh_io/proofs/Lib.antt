@@ -4,6 +4,7 @@ mod proofs ⦃this_target : ThisTarget⦄ where
 from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front
 from Rattle.mesh_io.crate.needs use
+    glb-push_prim_tri_checked-returns-clause-valid_out-goal,
     obj-parse_obj-loop-k-preserved-goal,
     ply-emit_tri_checked-returns-clause-valid_out-goal
 from Rattle.mesh_io.specs use all_valid_tris, valid_triangle
@@ -50,10 +51,25 @@ pub ply-emit_tri_checked-returns-clause-valid_out {𝓁} : ply-emit_tri_checked-
 ply-emit_tri_checked-returns-clause-valid_out known i t hget =
   elim known.after-if-i0-vlen.branch [
     inl way ↦
-      let hget2 : get_elem? (known.args.triangles.old ++ [ record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = way.uv_at.result; uv1 = way.uv_at-then-i2-vlen.result; uv2 = way.uv_at-then-i2-vlen-2.result } ]) i ≡ Some t =
+      let hget2 : get_elem? (known.args.triangles.old ++ [ record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = way.uv_at.result; uv1 = way.uv_at-then-i2-vlen.result; uv2 = way.uv_at-then-i2-vlen-2.result; material_id = 0 } ]) i ≡ Some t =
         grind (way.push.ensures.value, hget) in
       valid_tris-push known.args.vlen known.args.triangles.old
-        (record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = way.uv_at.result; uv1 = way.uv_at-then-i2-vlen.result; uv2 = way.uv_at-then-i2-vlen-2.result })
+        (record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = way.uv_at.result; uv1 = way.uv_at-then-i2-vlen.result; uv2 = way.uv_at-then-i2-vlen-2.result; material_id = 0 })
+        known.requires.valid_in
+        (way.if-i0-vlen.is, way.if-i1-vlen.is, way.if-i2-vlen.is)
+        i t hget2
+    | inr way ↦
+      known.requires.valid_in i t (grind (way.end-triangles, hget))
+  ]
+
+pub glb-push_prim_tri_checked-returns-clause-valid_out {𝓁} : glb-push_prim_tri_checked-returns-clause-valid_out-goal {𝓁}
+glb-push_prim_tri_checked-returns-clause-valid_out known i t hget =
+  elim known.after-if-i0-vlen.branch [
+    inl way ↦
+      let hget2 : get_elem? (known.args.triangles.old ++ [ record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id } ]) i ≡ Some t =
+        grind (way.push.ensures.value, hget) in
+      valid_tris-push known.args.vlen known.args.triangles.old
+        (record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id })
         known.requires.valid_in
         (way.if-i0-vlen.is, way.if-i1-vlen.is, way.if-i2-vlen.is)
         i t hget2
@@ -65,10 +81,10 @@ pub obj-parse_obj-loop-k-preserved {𝓁} : obj-parse_obj-loop-k-preserved-goal 
 obj-parse_obj-loop-k-preserved known =
   ( omega
   , λ i t hget.
-      let hget2 : get_elem? (known.loop-k.triangles ++ [ record { i0 = known.element-value.value.pos; i1 = known.element-value-2.value.pos; i2 = known.element-value-3.value.pos; uv0 = known.element-value.value.uv; uv1 = known.element-value-2.value.uv; uv2 = known.element-value-3.value.uv } ]) i ≡ Some t =
+      let hget2 : get_elem? (known.loop-k.triangles ++ [ record { i0 = known.element-value.value.pos; i1 = known.element-value-2.value.pos; i2 = known.element-value-3.value.pos; uv0 = known.element-value.value.uv; uv1 = known.element-value-2.value.uv; uv2 = known.element-value-3.value.uv; material_id = 0 } ]) i ≡ Some t =
         grind (known.push-then-pos-len.ensures.value, hget) in
       valid_tris-push (length known.loop-bytes.positions) known.loop-k.triangles
-        (record { i0 = known.element-value.value.pos; i1 = known.element-value-2.value.pos; i2 = known.element-value-3.value.pos; uv0 = known.element-value.value.uv; uv1 = known.element-value-2.value.uv; uv2 = known.element-value-3.value.uv })
+        (record { i0 = known.element-value.value.pos; i1 = known.element-value-2.value.pos; i2 = known.element-value-3.value.pos; uv0 = known.element-value.value.uv; uv1 = known.element-value-2.value.uv; uv2 = known.element-value-3.value.uv; material_id = 0 })
         known.loop-k.invariant.1
         ( grind (known.if-pos-len.is, known.len-then-eq_bytes-4.ensures.value)
         , grind (known.if-pos-len-then-pos-len.is, known.len-then-pos-len.ensures.value)

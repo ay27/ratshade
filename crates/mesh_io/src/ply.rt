@@ -712,6 +712,7 @@ fn emit_tri_checked(
             uv0: uv_at(uvs, i0),
             uv1: uv_at(uvs, i1),
             uv2: uv_at(uvs, i2),
+            material_id: 0,
         });
         Ok(())
     } else {
@@ -880,7 +881,10 @@ fn parse_binary_le(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
     Ok(Mesh {
         positions,
         normals,
+        tangents: Vec::new(),
         triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
     })
 }
 
@@ -1075,7 +1079,10 @@ fn parse_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
     Ok(Mesh {
         positions,
         normals,
+        tangents: Vec::new(),
         triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
     })
 }
 

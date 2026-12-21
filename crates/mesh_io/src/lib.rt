@@ -1,12 +1,15 @@
-//! OBJ & PLY (ASCII + Binary LE) mesh loader and topology diagnostics.
+//! OBJ, PLY (ASCII + Binary LE), and glTF 2.0 GLB mesh loader and topology diagnostics.
 //!
-//! Planned Phase 2 proof obligations:
+//! Machine-checked guarantees (AnTT):
 //! 1. `parse_obj` and `parse_ply` are `#[total]` on arbitrary byte slices.
-//! 2. Every emitted triangle index satisfies `idx < positions.len()`.
+//! 2. `parse_obj`, `parse_ply`, and `parse_glb` guarantee `valid_mesh` (every emitted
+//!    triangle index satisfies `idx < positions.len()` and `normals.len() == positions.len()`).
 
 #![targets("x86_64-linux")]
 #![total(derives)]
 
+mod glb;
+mod json;
 mod obj;
 mod ply;
 mod stats;
@@ -15,7 +18,11 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use glb::parse_glb;
 pub use obj::parse_obj;
 pub use ply::parse_ply;
 pub use stats::compute_stats;
-pub use types::{Mesh, MeshStats, ParseError, Triangle, Vec2, Vec3};
+pub use types::{
+    AlphaMode, Material, Mesh, MeshStats, ParseError, Texture, Triangle, Vec2, Vec3, Vec4,
+    WrapMode,
+};

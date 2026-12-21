@@ -18,6 +18,56 @@ pub struct Vec2 {
 }
 
 #[derive(Clone, Copy, Drop)]
+pub struct Vec4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum AlphaMode {
+    Opaque,
+    Mask,
+    Blend,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum WrapMode {
+    Repeat,
+    ClampToEdge,
+    MirroredRepeat,
+}
+
+#[derive(Drop)]
+pub struct Texture {
+    pub width: usize,
+    pub height: usize,
+    /// Tightly packed RGBA8 pixel data (`width * height * 4`, row 0 = top).
+    pub pixels: Vec<u8>,
+    pub wrap_s: WrapMode,
+    pub wrap_t: WrapMode,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Material {
+    pub base_color_factor: Vec4,
+    pub base_color_tex: Option<usize>,
+    pub metallic_factor: f32,
+    pub roughness_factor: f32,
+    pub metallic_roughness_tex: Option<usize>,
+    pub normal_tex: Option<usize>,
+    pub normal_scale: f32,
+    pub occlusion_tex: Option<usize>,
+    pub occlusion_strength: f32,
+    pub emissive_factor: Vec3,
+    pub emissive_tex: Option<usize>,
+    pub alpha_mode: AlphaMode,
+    pub alpha_cutoff: f32,
+    pub double_sided: bool,
+}
+
+#[derive(Clone, Copy, Drop)]
 pub struct Triangle {
     pub i0: usize,
     pub i1: usize,
@@ -25,13 +75,17 @@ pub struct Triangle {
     pub uv0: Vec2,
     pub uv1: Vec2,
     pub uv2: Vec2,
+    pub material_id: usize,
 }
 
 #[derive(Drop)]
 pub struct Mesh {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
+    pub tangents: Vec<Vec4>,
     pub triangles: Vec<Triangle>,
+    pub materials: Vec<Material>,
+    pub textures: Vec<Texture>,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -73,6 +127,31 @@ pub(crate) fn vec3_zero() -> Vec3 {
 #[total]
 pub(crate) fn vec3_default_up() -> Vec3 {
     Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+#[total]
+pub(crate) fn vec4_zero() -> Vec4 {
+    Vec4 { x: 0.0, y: 0.0, z: 0.0, w: 1.0 }
+}
+
+#[total]
+pub(crate) fn default_material() -> Material {
+    Material {
+        base_color_factor: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        base_color_tex: None,
+        metallic_factor: 1.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+    }
 }
 
 #[total]

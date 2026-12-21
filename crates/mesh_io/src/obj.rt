@@ -345,6 +345,7 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
                         uv0: c0.uv,
                         uv1: c1.uv,
                         uv2: c2.uv,
+                        material_id: 0,
                     });
                 } else {
                     return Err(ParseError::MalformedData);
@@ -363,6 +364,9 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
     Ok(Mesh {
         positions,
         normals,
+        tangents: Vec::new(),
         triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
     })
 }
