@@ -421,27 +421,26 @@ fn adler32_bytes(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
-/// Decompresses an RFC 1950 zlib stream, rejecting outputs exceeding `max_out`.
-pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeError> {
-    if input.len() < 6 {
-        return Err(DecodeError::CorruptData);
+fn crc32_ieee(bytes: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        crc ^= bytes[i] as u32;
+        let mut b: usize = 0;
+        while b < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+            b += 1;
+        }
+        i += 1;
     }
-    let cmf = input[0] as u32;
-    let flg = input[1] as u32;
-    let cm = cmf & 0x0f;
-    let cinfo = cmf >> 4;
-    if cm != 8 || cinfo > 7 {
-        return Err(DecodeError::UnsupportedFormat);
-    }
-    if ((cmf << 8) | flg) % 31 != 0 {
-        return Err(DecodeError::CorruptData);
-    }
-    if (flg & 0x20) != 0 {
-        // Preset dictionary not supported in PNG zlib streams.
-        return Err(DecodeError::UnsupportedFormat);
-    }
+    !crc
+}
 
-    let mut br = BitReader::new(input, 2);
+fn inflate_deflate_stream(br: &mut BitReader<'_>, max_out: usize) -> Result<Vec<u8>, DecodeError> {
     let mut out: Vec<u8> = Vec::with_capacity(if max_out < 65536 { max_out } else { 65536 });
 
     loop {
@@ -465,10 +464,10 @@ pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, D
             }
         } else if btype == 1 {
             let (lit, dist) = build_fixed_tables()?;
-            decode_huffman_block(&mut br, &lit, &dist, &mut out, max_out)?;
+            decode_huffman_block(br, &lit, &dist, &mut out, max_out)?;
         } else if btype == 2 {
-            let (lit, dist) = build_dynamic_tables(&mut br)?;
-            decode_huffman_block(&mut br, &lit, &dist, &mut out, max_out)?;
+            let (lit, dist) = build_dynamic_tables(br)?;
+            decode_huffman_block(br, &lit, &dist, &mut out, max_out)?;
         } else {
             return Err(DecodeError::CorruptData);
         }
@@ -477,6 +476,31 @@ pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, D
             break;
         }
     }
+    Ok(out)
+}
+
+/// Decompresses an RFC 1950 zlib stream, rejecting outputs exceeding `max_out`.
+pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeError> {
+    if input.len() < 6 {
+        return Err(DecodeError::CorruptData);
+    }
+    let cmf = input[0] as u32;
+    let flg = input[1] as u32;
+    let cm = cmf & 0x0f;
+    let cinfo = cmf >> 4;
+    if cm != 8 || cinfo > 7 {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+    if ((cmf << 8) | flg) % 31 != 0 {
+        return Err(DecodeError::CorruptData);
+    }
+    if (flg & 0x20) != 0 {
+        // Preset dictionary not supported in PNG zlib streams.
+        return Err(DecodeError::UnsupportedFormat);
+    }
+
+    let mut br = BitReader::new(input, 2);
+    let out = inflate_deflate_stream(&mut br, max_out)?;
 
     br.align_byte();
     let c0 = br.read_aligned_byte()? as u32;
@@ -486,6 +510,78 @@ pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, D
     let expected = (c0 << 24) | (c1 << 16) | (c2 << 8) | c3;
     let actual = adler32_bytes(out.as_slice());
     if actual != expected {
+        return Err(DecodeError::CorruptData);
+    }
+    Ok(out)
+}
+
+/// Decompresses an RFC 1952 Gzip stream (single member), rejecting outputs exceeding `max_out`.
+pub fn decompress_gzip(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeError> {
+    if input.len() < 18 {
+        return Err(DecodeError::CorruptData);
+    }
+    if input[0] != 0x1f || input[1] != 0x8b {
+        return Err(DecodeError::InvalidFormat);
+    }
+    if input[2] != 8 {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+    let flg = input[3];
+    let mut pos: usize = 10;
+    if (flg & 0x04) != 0 {
+        if pos > input.len() || input.len() - pos < 2 {
+            return Err(DecodeError::CorruptData);
+        }
+        let xlen = (input[pos] as usize) | ((input[pos + 1] as usize) << 8);
+        pos = match pos.checked_add(2).and_then(|p| p.checked_add(xlen)) {
+            Some(p) if p <= input.len() => p,
+            _ => return Err(DecodeError::CorruptData),
+        };
+    }
+    if (flg & 0x08) != 0 {
+        while pos < input.len() && input[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= input.len() {
+            return Err(DecodeError::CorruptData);
+        }
+        pos += 1;
+    }
+    if (flg & 0x10) != 0 {
+        while pos < input.len() && input[pos] != 0 {
+            pos += 1;
+        }
+        if pos >= input.len() {
+            return Err(DecodeError::CorruptData);
+        }
+        pos += 1;
+    }
+    if (flg & 0x02) != 0 {
+        if pos > input.len() || input.len() - pos < 2 {
+            return Err(DecodeError::CorruptData);
+        }
+        pos += 2;
+    }
+
+    let mut br = BitReader::new(input, pos);
+    let out = inflate_deflate_stream(&mut br, max_out)?;
+
+    br.align_byte();
+    let r0 = br.read_aligned_byte()? as u32;
+    let r1 = br.read_aligned_byte()? as u32;
+    let r2 = br.read_aligned_byte()? as u32;
+    let r3 = br.read_aligned_byte()? as u32;
+    let exp_crc = r0 | (r1 << 8) | (r2 << 16) | (r3 << 24);
+    let s0 = br.read_aligned_byte()? as u32;
+    let s1 = br.read_aligned_byte()? as u32;
+    let s2 = br.read_aligned_byte()? as u32;
+    let s3 = br.read_aligned_byte()? as u32;
+    let exp_isize = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+
+    if crc32_ieee(out.as_slice()) != exp_crc {
+        return Err(DecodeError::CorruptData);
+    }
+    if ((out.len() as u64) & 0xffff_ffff) as u32 != exp_isize {
         return Err(DecodeError::CorruptData);
     }
     Ok(out)

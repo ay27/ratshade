@@ -1,0 +1,300 @@
+//! Finite State Entropy (FSE / tANS) table decoding and predefined RFC 8878 tables.
+
+use crate::bitstream::ForwardBits;
+use crate::types::{MAX_FSE_LOG, ZstdError, highest_bit_u32};
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct FseEntry {
+    pub symbol: u8,
+    pub num_bits: u8,
+    pub next_base: u16,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct FseTable {
+    pub acc_log: u32,
+    pub entries: Vec<FseEntry>,
+}
+
+impl FseTable {
+    pub(crate) fn empty() -> FseTable {
+        FseTable {
+            acc_log: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn rle(symbol: u8) -> FseTable {
+        let mut entries: Vec<FseEntry> = Vec::with_capacity(1);
+        entries.push(FseEntry {
+            symbol,
+            num_bits: 0,
+            next_base: 0,
+        });
+        FseTable {
+            acc_log: 0,
+            entries,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn entry(&self, state: usize) -> Result<FseEntry, ZstdError> {
+        if state < self.entries.len() {
+            Ok(self.entries[state])
+        } else {
+            Err(ZstdError::CorruptData)
+        }
+    }
+}
+
+pub(crate) const LL_DEFAULT: [i32; 36] = [
+    4, 3, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 2, 1, 1, 1,
+    2, 2, 2, 2, 2, 2, 2, 2, 2, 3, 2, 1, 1, 1, 1, 1,
+    -1, -1, -1, -1,
+];
+
+pub(crate) const ML_DEFAULT: [i32; 53] = [
+    1, 4, 3, 2, 2, 2, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, -1, -1,
+    -1, -1, -1, -1, -1,
+];
+
+pub(crate) const OF_DEFAULT: [i32; 29] = [
+    1, 1, 1, 1, 1, 1, 2, 2, 2, 1, 1, 1, 1, 1, 1, 1,
+    1, 1, 1, 1, 1, 1, 1, 1, -1, -1, -1, -1, -1,
+];
+
+/// Builds an FSE decoding table from normalized probabilities summing to `1 << acc_log`.
+pub(crate) fn build_fse_table(norm: &[i32], acc_log: u32) -> Result<FseTable, ZstdError> {
+    if acc_log == 0 || acc_log > MAX_FSE_LOG || norm.is_empty() || norm.len() > 256 {
+        return Err(ZstdError::CorruptData);
+    }
+    let table_size: usize = 1_usize << acc_log;
+    if table_size == 0 || table_size > 512 {
+        return Err(ZstdError::CorruptData);
+    }
+    let table_mask = table_size - 1;
+    let step = (table_size >> 1) + (table_size >> 3) + 3;
+
+    let mut sym_at: Vec<u8> = Vec::with_capacity(table_size);
+    sym_at.resize(table_size, 0);
+    let mut state_next: Vec<u32> = Vec::with_capacity(norm.len());
+    state_next.resize(norm.len(), 0);
+
+    let mut high_threshold = table_size;
+    let mut sum: usize = 0;
+    let mut s: usize = 0;
+    while s < norm.len() {
+        let p = norm[s];
+        if p == -1 {
+            if high_threshold == 0 {
+                return Err(ZstdError::CorruptData);
+            }
+            high_threshold -= 1;
+            if high_threshold < sym_at.len() {
+                sym_at[high_threshold] = s as u8;
+            }
+            if s >= state_next.len() {
+                return Err(ZstdError::CorruptData);
+            }
+            state_next[s] = 1;
+            sum = sum.checked_add(1).ok_or(ZstdError::CorruptData)?;
+        } else if p > 0 {
+            let pv = p as usize;
+            sum = sum.checked_add(pv).ok_or(ZstdError::CorruptData)?;
+            if s >= state_next.len() {
+                return Err(ZstdError::CorruptData);
+            }
+            state_next[s] = p as u32;
+        } else if p != 0 {
+            return Err(ZstdError::CorruptData);
+        }
+        s += 1;
+    }
+    if sum != table_size {
+        return Err(ZstdError::CorruptData);
+    }
+
+    let mut pos: usize = 0;
+    s = 0;
+    while s < norm.len() {
+        let p = norm[s];
+        if p > 0 {
+            if high_threshold == 0 {
+                return Err(ZstdError::CorruptData);
+            }
+            let mut k: i32 = 0;
+            while k < p {
+                if pos >= sym_at.len() {
+                    return Err(ZstdError::CorruptData);
+                }
+                sym_at[pos] = s as u8;
+                pos = pos.wrapping_add(step) & table_mask;
+                let mut guard: usize = 0;
+                while pos >= high_threshold {
+                    guard = guard.saturating_add(1);
+                    if guard > table_size {
+                        return Err(ZstdError::CorruptData);
+                    }
+                    pos = pos.wrapping_add(step) & table_mask;
+                }
+                k += 1;
+            }
+        }
+        s += 1;
+    }
+
+    let mut entries: Vec<FseEntry> = Vec::with_capacity(table_size);
+    let mut i: usize = 0;
+    while i < table_size {
+        if i >= sym_at.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let sym_u8 = sym_at[i];
+        let sym = sym_u8 as usize;
+        if sym >= state_next.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let next = state_next[sym];
+        let table_size_u32 = table_size as u32;
+        if next == 0 || next >= table_size_u32.saturating_mul(2) {
+            return Err(ZstdError::CorruptData);
+        }
+        state_next[sym] = next.saturating_add(1);
+        let hb = highest_bit_u32(next);
+        if hb > acc_log {
+            return Err(ZstdError::CorruptData);
+        }
+        let nb = acc_log - hb;
+        let shifted = next << (nb & 31);
+        if shifted < (table_size as u32) {
+            return Err(ZstdError::CorruptData);
+        }
+        let base = shifted - (table_size as u32);
+        if base > (u16::MAX as u32) {
+            return Err(ZstdError::CorruptData);
+        }
+        entries.push(FseEntry {
+            symbol: sym_u8,
+            num_bits: nb as u8,
+            next_base: base as u16,
+        });
+        i += 1;
+    }
+
+    Ok(FseTable { acc_log, entries })
+}
+
+/// Reads an FSE normalized distribution table header from `data`, returning
+/// `(table, bytes_consumed)`.
+pub(crate) fn read_fse_table(
+    data: &[u8],
+    max_symbols: usize,
+    max_log: u32,
+) -> Result<(FseTable, usize), ZstdError> {
+    if data.is_empty() || max_symbols == 0 || max_symbols > 256 || max_log > MAX_FSE_LOG {
+        return Err(ZstdError::CorruptData);
+    }
+    let mut fb = ForwardBits::new(data, 0);
+    let acc_log = fb.peek(4).saturating_add(5);
+    fb.consume(4)?;
+    if acc_log > max_log || acc_log == 0 {
+        return Err(ZstdError::CorruptData);
+    }
+
+    let table_size: i32 = 1_i32 << acc_log;
+    let mut remaining: i32 = table_size.checked_add(1).ok_or(ZstdError::CorruptData)?;
+    let mut threshold: i32 = table_size;
+    let mut nb_bits: u32 = acc_log + 1;
+
+    let mut norm: Vec<i32> = Vec::with_capacity(max_symbols);
+    norm.resize(max_symbols, 0);
+    let mut sym: usize = 0;
+    let mut previous0 = false;
+
+    while remaining > 1 && sym < max_symbols {
+        if previous0 {
+            let mut n0 = sym;
+            let mut run_guard: usize = 0;
+            loop {
+                run_guard = run_guard.saturating_add(1);
+                if run_guard > 256 {
+                    return Err(ZstdError::CorruptData);
+                }
+                let two = fb.peek(2) & 3;
+                fb.consume(2)?;
+                n0 = n0.checked_add(two as usize).ok_or(ZstdError::CorruptData)?;
+                if two != 3 {
+                    break;
+                }
+            }
+            if n0 > max_symbols {
+                return Err(ZstdError::CorruptData);
+            }
+            sym = n0;
+            if sym >= max_symbols {
+                break;
+            }
+        }
+
+        let max_v = threshold
+            .checked_mul(2)
+            .and_then(|v| v.checked_sub(1))
+            .and_then(|v| v.checked_sub(remaining))
+            .ok_or(ZstdError::CorruptData)?;
+        if nb_bits == 0 || nb_bits > 16 {
+            return Err(ZstdError::CorruptData);
+        }
+        let peeked = fb.peek(nb_bits);
+        let low_bits = nb_bits - 1;
+        let low_mask = (1_u32 << low_bits).wrapping_sub(1);
+        let low = peeked & low_mask;
+        if low > (i32::MAX as u32) || peeked > (i32::MAX as u32) {
+            return Err(ZstdError::CorruptData);
+        }
+        let count: i32;
+        if (low as i32) < max_v {
+            count = low as i32;
+            fb.consume(low_bits)?;
+        } else {
+            let mut c = peeked as i32;
+            if c >= threshold {
+                c = c.checked_sub(max_v).ok_or(ZstdError::CorruptData)?;
+            }
+            count = c;
+            fb.consume(nb_bits)?;
+        }
+
+        let prob = count.checked_sub(1).ok_or(ZstdError::CorruptData)?;
+        let dec = if prob < 0 {
+            0_i32.checked_sub(prob).ok_or(ZstdError::CorruptData)?
+        } else {
+            prob
+        };
+        remaining = remaining.checked_sub(dec).ok_or(ZstdError::CorruptData)?;
+        if remaining < 1 {
+            return Err(ZstdError::CorruptData);
+        }
+        if sym < norm.len() {
+            norm[sym] = prob;
+        }
+        sym += 1;
+
+        while remaining < threshold && nb_bits > 1 {
+            nb_bits -= 1;
+            threshold >>= 1;
+        }
+        previous0 = prob == 0;
+    }
+
+    if remaining != 1 {
+        return Err(ZstdError::CorruptData);
+    }
+    let consumed = fb.bytes_consumed();
+    if consumed == 0 || consumed > data.len() {
+        return Err(ZstdError::CorruptData);
+    }
+    let table = build_fse_table(norm.as_slice(), acc_log)?;
+    Ok((table, consumed))
+}

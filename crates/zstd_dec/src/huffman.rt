@@ -1,0 +1,313 @@
+//! RFC 8878 Huffman tree decoding (direct 4-bit weights and FSE-compressed weights)
+//! and 1-stream / 4-stream literals decompression.
+
+use crate::bitstream::ReverseBits;
+use crate::fse::read_fse_table;
+use crate::types::{MAX_HUFF_BITS, ZstdError, read_u16_le};
+
+#[derive(Clone, Copy, Drop)]
+struct HuffEntry {
+    symbol: u8,
+    num_bits: u8,
+}
+
+#[derive(Clone, Drop)]
+pub(crate) struct HuffTable {
+    pub max_bits: u32,
+    entries: Vec<HuffEntry>,
+}
+
+impl HuffTable {
+    pub(crate) fn empty() -> HuffTable {
+        HuffTable {
+            max_bits: 0,
+            entries: Vec::new(),
+        }
+    }
+
+    pub(crate) fn is_valid(&self) -> bool {
+        self.max_bits > 0 && self.max_bits <= MAX_HUFF_BITS && self.entries.len() == (1_usize << self.max_bits)
+    }
+
+    fn decode_one(&self, rb: &mut ReverseBits<'_>) -> Result<u8, ZstdError> {
+        let mb = self.max_bits;
+        if mb == 0 || mb > MAX_HUFF_BITS {
+            return Err(ZstdError::CorruptData);
+        }
+        let idx = rb.peek_bits_pad(mb) as usize;
+        if idx >= self.entries.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let e = self.entries[idx];
+        if e.num_bits == 0 || (e.num_bits as u32) > mb {
+            return Err(ZstdError::CorruptData);
+        }
+        rb.consume_pad(e.num_bits as u32);
+        Ok(e.symbol)
+    }
+}
+
+fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
+    if weights.is_empty() || weights.len() > 255 {
+        return Err(ZstdError::CorruptData);
+    }
+    let mut sum: u64 = 0;
+    let mut i: usize = 0;
+    while i < weights.len() {
+        let w = weights[i] as u32;
+        if w > MAX_HUFF_BITS {
+            return Err(ZstdError::CorruptData);
+        }
+        if w > 0 {
+            sum = sum.checked_add(1_u64 << (w - 1)).ok_or(ZstdError::CorruptData)?;
+        }
+        i += 1;
+    }
+    if sum == 0 {
+        return Err(ZstdError::CorruptData);
+    }
+
+    let mut max_bits: u32 = 1;
+    while max_bits <= MAX_HUFF_BITS && (1_u64 << max_bits) <= sum {
+        max_bits += 1;
+    }
+    if max_bits > MAX_HUFF_BITS {
+        return Err(ZstdError::CorruptData);
+    }
+    let total = 1_u64 << max_bits;
+    let rem = total - sum;
+    if rem == 0 || (rem & (rem - 1)) != 0 {
+        return Err(ZstdError::CorruptData);
+    }
+    let mut last_w: u32 = 1;
+    let mut rv = rem;
+    while rv > 1 {
+        rv >>= 1;
+        last_w = last_w.saturating_add(1);
+    }
+    if last_w > max_bits {
+        return Err(ZstdError::CorruptData);
+    }
+
+    let num_syms = weights.len() + 1;
+    let mut sym_bits: Vec<u32> = Vec::with_capacity(num_syms);
+    let mut rank_count = [0_usize; 12];
+    i = 0;
+    while i < weights.len() {
+        let w = weights[i] as u32;
+        if w == 0 {
+            sym_bits.push(0);
+        } else {
+            if w > max_bits {
+                return Err(ZstdError::CorruptData);
+            }
+            let nb = max_bits + 1 - w;
+            if nb == 0 || (nb as usize) >= rank_count.len() {
+                return Err(ZstdError::CorruptData);
+            }
+            sym_bits.push(nb);
+            rank_count[nb as usize] = rank_count[nb as usize].saturating_add(1);
+        }
+        i += 1;
+    }
+    let last_nb = max_bits + 1 - last_w;
+    if last_nb == 0 || (last_nb as usize) >= rank_count.len() {
+        return Err(ZstdError::CorruptData);
+    }
+    sym_bits.push(last_nb);
+    rank_count[last_nb as usize] = rank_count[last_nb as usize].saturating_add(1);
+
+    let table_size = 1_usize << max_bits;
+    let mut rank_start = [0_usize; 12];
+    let mut cur: usize = 0;
+    let mut nb_i: usize = max_bits as usize;
+    while nb_i >= 1 {
+        rank_start[nb_i] = cur;
+        let shift = max_bits - (nb_i as u32);
+        let add = rank_count[nb_i]
+            .checked_mul(1_usize << shift)
+            .ok_or(ZstdError::CorruptData)?;
+        cur = cur.checked_add(add).ok_or(ZstdError::CorruptData)?;
+        nb_i -= 1;
+    }
+    if cur != table_size {
+        return Err(ZstdError::CorruptData);
+    }
+
+    let mut entries: Vec<HuffEntry> = Vec::with_capacity(table_size);
+    entries.resize(
+        table_size,
+        HuffEntry {
+            symbol: 0,
+            num_bits: 0,
+        },
+    );
+
+    let mut sym: usize = 0;
+    while sym < num_syms {
+        if sym >= sym_bits.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let nb = sym_bits[sym] as usize;
+        if nb > 0 && nb <= (max_bits as usize) && nb < rank_start.len() {
+            let start = rank_start[nb];
+            let span = 1_usize << (max_bits - (nb as u32));
+            let end = start.checked_add(span).ok_or(ZstdError::CorruptData)?;
+            if end > entries.len() {
+                return Err(ZstdError::CorruptData);
+            }
+            let e = HuffEntry {
+                symbol: sym as u8,
+                num_bits: nb as u8,
+            };
+            let mut k = start;
+            while k < end {
+                if k >= entries.len() {
+                    return Err(ZstdError::CorruptData);
+                }
+                entries[k] = e;
+                k += 1;
+            }
+            rank_start[nb] = end;
+        }
+        sym += 1;
+    }
+
+    Ok(HuffTable { max_bits, entries })
+}
+
+/// Parses a Zstd Huffman tree description, returning `(table, bytes_consumed)`.
+pub(crate) fn read_huffman_table(data: &[u8]) -> Result<(HuffTable, usize), ZstdError> {
+    if data.is_empty() {
+        return Err(ZstdError::CorruptData);
+    }
+    let header = data[0] as usize;
+    let mut weights: Vec<u8> = Vec::new();
+    let total_consumed: usize;
+
+    if header >= 128 {
+        let num_weights = header - 127;
+        let num_bytes = (num_weights + 1) / 2;
+        total_consumed = 1_usize.checked_add(num_bytes).ok_or(ZstdError::CorruptData)?;
+        if total_consumed > data.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let mut i: usize = 0;
+        while i < num_weights {
+            let b = data[1 + i / 2];
+            let w = if (i & 1) == 0 { b >> 4 } else { b & 0x0f };
+            weights.push(w);
+            i += 1;
+        }
+    } else {
+        let comp_size = header;
+        if comp_size == 0 {
+            return Err(ZstdError::CorruptData);
+        }
+        total_consumed = 1_usize.checked_add(comp_size).ok_or(ZstdError::CorruptData)?;
+        if total_consumed > data.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let payload = &data[1..total_consumed];
+        let (fse, fse_hdr_len) = read_fse_table(payload, 256, 6)?;
+        if fse_hdr_len >= payload.len() {
+            return Err(ZstdError::CorruptData);
+        }
+        let stream = &payload[fse_hdr_len..];
+        let mut rb = ReverseBits::new(stream)?;
+        let mut s1 = rb.read_bits(fse.acc_log)? as usize;
+        let mut s2 = rb.read_bits(fse.acc_log)? as usize;
+        loop {
+            if weights.len() >= 255 {
+                return Err(ZstdError::CorruptData);
+            }
+            let e1 = fse.entry(s1)?;
+            weights.push(e1.symbol);
+            let nb1 = e1.num_bits as u32;
+            if rb.remaining_bits() < (nb1 as usize) {
+                let e2 = fse.entry(s2)?;
+                weights.push(e2.symbol);
+                break;
+            }
+            let b1 = rb.read_bits(nb1)?;
+            s1 = (e1.next_base as usize)
+                .checked_add(b1 as usize)
+                .ok_or(ZstdError::CorruptData)?;
+
+            if weights.len() >= 255 {
+                return Err(ZstdError::CorruptData);
+            }
+            let e2 = fse.entry(s2)?;
+            weights.push(e2.symbol);
+            let nb2 = e2.num_bits as u32;
+            if rb.remaining_bits() < (nb2 as usize) {
+                let e1_last = fse.entry(s1)?;
+                weights.push(e1_last.symbol);
+                break;
+            }
+            let b2 = rb.read_bits(nb2)?;
+            s2 = (e2.next_base as usize)
+                .checked_add(b2 as usize)
+                .ok_or(ZstdError::CorruptData)?;
+        }
+    }
+
+    let table = build_huff_from_weights(weights.as_slice())?;
+    Ok((table, total_consumed))
+}
+
+fn decode_huff_stream_into(
+    table: &HuffTable,
+    stream: &[u8],
+    count: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), ZstdError> {
+    let mut rb = ReverseBits::new(stream)?;
+    let mut i: usize = 0;
+    while i < count {
+        let sym = table.decode_one(&mut rb)?;
+        out.push(sym);
+        i += 1;
+    }
+    Ok(())
+}
+
+/// Decodes 1-stream or 4-stream Huffman-compressed literals into a fresh `Vec<u8>`.
+pub(crate) fn decode_huffman_literals(
+    table: &HuffTable,
+    data: &[u8],
+    regen_size: usize,
+    four_streams: bool,
+) -> Result<Vec<u8>, ZstdError> {
+    if !table.is_valid() {
+        return Err(ZstdError::CorruptData);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(regen_size);
+    if !four_streams {
+        decode_huff_stream_into(table, data, regen_size, &mut out)?;
+        return Ok(out);
+    }
+    if data.len() < 6 {
+        return Err(ZstdError::CorruptData);
+    }
+    let s1_len = read_u16_le(data, 0)? as usize;
+    let s2_len = read_u16_le(data, 2)? as usize;
+    let s3_len = read_u16_le(data, 4)? as usize;
+    let o1: usize = 6;
+    let o2 = o1.checked_add(s1_len).ok_or(ZstdError::CorruptData)?;
+    let o3 = o2.checked_add(s2_len).ok_or(ZstdError::CorruptData)?;
+    let o4 = o3.checked_add(s3_len).ok_or(ZstdError::CorruptData)?;
+    if o4 > data.len() {
+        return Err(ZstdError::CorruptData);
+    }
+    let each = regen_size.checked_add(3).ok_or(ZstdError::CorruptData)? / 4;
+    let last_len = regen_size
+        .checked_sub(each.saturating_mul(3))
+        .ok_or(ZstdError::CorruptData)?;
+
+    decode_huff_stream_into(table, &data[o1..o2], each, &mut out)?;
+    decode_huff_stream_into(table, &data[o2..o3], each, &mut out)?;
+    decode_huff_stream_into(table, &data[o3..o4], each, &mut out)?;
+    decode_huff_stream_into(table, &data[o4..], last_len, &mut out)?;
+    Ok(out)
+}

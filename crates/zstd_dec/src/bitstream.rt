@@ -1,0 +1,210 @@
+//! Forward LSB-first bitstream (FSE headers) and reverse MSB-first bitstream
+//! (Huffman literals, FSE-compressed weights, and sequences) per RFC 8878.
+
+use crate::types::ZstdError;
+
+#[inline]
+fn low_mask_u64(n: u32) -> u64 {
+    if n == 0 {
+        0
+    } else if n >= 64 {
+        u64::MAX
+    } else {
+        (1_u64 << n).wrapping_sub(1)
+    }
+}
+
+/// Forward LSB-first bit reader for FSE normalized distribution headers.
+#[derive(Drop)]
+pub(crate) struct ForwardBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits: u32,
+}
+
+impl<'a> ForwardBits<'a> {
+    pub(crate) fn new(data: &'a [u8], start: usize) -> ForwardBits<'a> {
+        ForwardBits {
+            data,
+            pos: start,
+            buf: 0,
+            bits: 0,
+        }
+    }
+
+    pub(crate) fn fill(&mut self) {
+        while self.bits <= 56 && self.pos < self.data.len() {
+            let b = self.data[self.pos] as u64;
+            let sh = self.bits & 63;
+            self.buf |= b << sh;
+            self.bits = self.bits.saturating_add(8);
+            self.pos += 1;
+        }
+    }
+
+    pub(crate) fn peek(&mut self, n: u32) -> u32 {
+        self.fill();
+        if n == 0 || n > 24 {
+            return 0;
+        }
+        let mask = low_mask_u64(n);
+        ((self.buf & mask) & 0xffff_ffff) as u32
+    }
+
+    pub(crate) fn consume(&mut self, n: u32) -> Result<(), ZstdError> {
+        self.fill();
+        if n > 32 {
+            return Err(ZstdError::CorruptData);
+        }
+        if n > self.bits {
+            if self.pos >= self.data.len() && n - self.bits <= 7 {
+                self.buf = 0;
+                self.bits = 0;
+                return Ok(());
+            }
+            return Err(ZstdError::CorruptData);
+        }
+        if n > 0 {
+            self.buf >>= n;
+            self.bits -= n;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn bytes_consumed(&self) -> usize {
+        let unused_bytes = (self.bits / 8) as usize;
+        self.pos.saturating_sub(unused_bytes)
+    }
+}
+
+/// Reverse bit reader starting after the highest set sentinel `1` bit in the final byte.
+///
+/// Tracks total remaining payload bits (`bits_left`) strictly, returning zero bits when
+/// over-read by a Huffman lookahead peek (per RFC 8878 Section 4.2.2).
+#[derive(Drop)]
+pub(crate) struct ReverseBits<'a> {
+    data: &'a [u8],
+    pos: usize,
+    buf: u64,
+    bits_in_buf: u32,
+}
+
+impl<'a> ReverseBits<'a> {
+    pub(crate) fn new(data: &'a [u8]) -> Result<ReverseBits<'a>, ZstdError> {
+        if data.is_empty() {
+            return Err(ZstdError::CorruptData);
+        }
+        let last = data[data.len() - 1];
+        if last == 0 {
+            return Err(ZstdError::CorruptData);
+        }
+        let mut sentinel_bit: u32 = 7;
+        while sentinel_bit > 0 && ((last >> sentinel_bit) & 1) == 0 {
+            sentinel_bit -= 1;
+        }
+        let init_bits = sentinel_bit;
+        let mask = if init_bits == 0 { 0_u64 } else { (1_u64 << init_bits) - 1 };
+        let mut r = ReverseBits {
+            data,
+            pos: data.len() - 1,
+            buf: (last as u64) & mask,
+            bits_in_buf: init_bits,
+        };
+        r.refill();
+        Ok(r)
+    }
+
+    pub(crate) fn refill(&mut self) {
+        while self.bits_in_buf <= 56 && self.pos > 0 && self.pos <= self.data.len() {
+            self.pos -= 1;
+            let b = self.data[self.pos] as u64;
+            self.buf = (self.buf << 8) | b;
+            self.bits_in_buf = self.bits_in_buf.saturating_add(8);
+        }
+    }
+
+    /// Reads `n` bits (0..=24) MSB-first from the remaining reverse stream.
+    /// Fails if more bits are requested than remain in the stream.
+    pub(crate) fn read_bits(&mut self, n: u32) -> Result<u32, ZstdError> {
+        if n == 0 {
+            return Ok(0);
+        }
+        if n > 24 {
+            return Err(ZstdError::CorruptData);
+        }
+        self.refill();
+        if self.bits_in_buf < n {
+            return Err(ZstdError::CorruptData);
+        }
+        let sh = self.bits_in_buf - n;
+        let mask = low_mask_u64(n);
+        let val = (((self.buf >> (sh & 63)) & mask) & 0xffff_ffff) as u32;
+        self.bits_in_buf = sh;
+        let keep_mask = if sh == 0 { 0_u64 } else { low_mask_u64(sh & 63) };
+        self.buf &= keep_mask;
+        Ok(val)
+    }
+
+    /// Reads `n` bits (0..=24) MSB-first, zero-padding past stream exhaustion (for FSE/Huffman tail).
+    pub(crate) fn read_bits_pad(&mut self, n: u32) -> u32 {
+        if n == 0 || n > 24 {
+            return 0;
+        }
+        self.refill();
+        if self.bits_in_buf >= n {
+            let sh = self.bits_in_buf - n;
+            let mask = low_mask_u64(n);
+            let val = (((self.buf >> (sh & 63)) & mask) & 0xffff_ffff) as u32;
+            self.bits_in_buf = sh;
+            let keep_mask = if sh == 0 { 0_u64 } else { low_mask_u64(sh & 63) };
+            self.buf &= keep_mask;
+            val
+        } else {
+            let pad = n - self.bits_in_buf;
+            let val = (((self.buf << (pad & 63)) & low_mask_u64(n)) & 0xffff_ffff) as u32;
+            self.buf = 0;
+            self.bits_in_buf = 0;
+            val
+        }
+    }
+
+    /// Peeks `n` bits (1..=16) MSB-first, zero-padding past stream exhaustion.
+    pub(crate) fn peek_bits_pad(&mut self, n: u32) -> u32 {
+        if n == 0 || n > 16 {
+            return 0;
+        }
+        self.refill();
+        let mask = low_mask_u64(n);
+        if self.bits_in_buf >= n {
+            let sh = self.bits_in_buf - n;
+            (((self.buf >> (sh & 63)) & mask) & 0xffff_ffff) as u32
+        } else {
+            let pad = n - self.bits_in_buf;
+            (((self.buf << (pad & 63)) & mask) & 0xffff_ffff) as u32
+        }
+    }
+
+    /// Consumes `n` bits previously peeked via `peek_bits_pad`.
+    pub(crate) fn consume_pad(&mut self, n: u32) {
+        if n >= self.bits_in_buf {
+            self.buf = 0;
+            self.bits_in_buf = 0;
+        } else {
+            let sh = self.bits_in_buf - n;
+            let keep_mask = if sh == 0 { 0_u64 } else { low_mask_u64(sh & 63) };
+            self.buf &= keep_mask;
+            self.bits_in_buf = sh;
+        }
+    }
+
+    /// Returns true if zero unread bits remain in the stream.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.pos == 0 && self.bits_in_buf == 0
+    }
+
+    /// Total unread bits remaining in the stream.
+    pub(crate) fn remaining_bits(&self) -> usize {
+        self.pos.saturating_mul(8).saturating_add(self.bits_in_buf as usize)
+    }
+}

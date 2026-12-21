@@ -1,0 +1,109 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.zstd_dec.crate.given use
+    bitstream-impl-ForwardBits-a-fill-given,
+    bitstream-impl-ReverseBits-a-new-given,
+    bitstream-impl-ReverseBits-a-refill-given,
+    decode-decode_compressed_block-given,
+    decode-decode_one_frame-given,
+    decode-decode_seek_range-given,
+    decode-decompress_zstd_with_threads-given,
+    decode-parse_seek_table-given,
+    fse-build_fse_table-given,
+    fse-read_fse_table-given,
+    huffman-build_huff_from_weights-given,
+    huffman-decode_huff_stream_into-given,
+    huffman-read_huffman_table-given,
+    types-highest_bit_u32-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub types-highest_bit_u32 {𝓁} : types-highest_bit_u32-given {𝓁, _}
+types-highest_bit_u32 = record {
+  loop-x = λ _. ⊤;
+}
+
+abbrev pub bitstream-impl-ForwardBits-a-fill {𝓁} : bitstream-impl-ForwardBits-a-fill-given {𝓁, _}
+bitstream-impl-ForwardBits-a-fill = record {
+  loop-self = λ _. ⊤;
+}
+
+abbrev pub bitstream-impl-ReverseBits-a-new {𝓁} : bitstream-impl-ReverseBits-a-new-given {𝓁, _}
+bitstream-impl-ReverseBits-a-new = record {
+  loop-sentinel_bit = λ now. now.sentinel_bit ≤ 7;
+}
+
+abbrev pub bitstream-impl-ReverseBits-a-refill {𝓁} : bitstream-impl-ReverseBits-a-refill-given {𝓁, _}
+bitstream-impl-ReverseBits-a-refill = record {
+  loop-self = λ _. ⊤;
+}
+
+abbrev pub fse-build_fse_table {𝓁} : fse-build_fse_table-given {𝓁, _}
+fse-build_fse_table = record {
+  loop-s = λ _. ⊤;
+  loop-s-2 = λ _. ⊤;
+  loop-k = λ _. ⊤;
+  loop-pos = λ _. ⊤;
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub fse-read_fse_table {𝓁} : fse-read_fse_table-given {𝓁, _}
+fse-read_fse_table = record {
+  loop-remaining = λ now. (1 ≤ now.nb_bits) × (now.nb_bits ≤ 16);
+  loop-run_guard = λ _. ⊤;
+  loop-remaining-then-sym-max_symbols = λ now. (1 ≤ now.nb_bits) × (now.nb_bits ≤ 16);
+}
+
+abbrev pub huffman-build_huff_from_weights {𝓁} : huffman-build_huff_from_weights-given {𝓁, _}
+huffman-build_huff_from_weights = record {
+  loop-i = λ _. ⊤;
+  loop-max_bits = λ now. (1 ≤ now.max_bits) × (now.max_bits ≤ 12);
+  loop-rv = λ _. ⊤;
+  loop-i-2 = λ _. ⊤;
+  loop-nb_i = λ now. (now.nb_i ≤ now.max_bits) × (now.max_bits ≤ 11);
+  loop-sym = λ _. ⊤;
+  loop-k = λ _. ⊤;
+}
+
+abbrev pub huffman-read_huffman_table {𝓁} : huffman-read_huffman_table-given {𝓁, _}
+huffman-read_huffman_table = record {
+  loop-i = λ _. ⊤;
+  loop-weights = λ _. ⊤;
+}
+
+abbrev pub huffman-decode_huff_stream_into {𝓁} : huffman-decode_huff_stream_into-given {𝓁, _}
+huffman-decode_huff_stream_into = record {
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub decode-decode_compressed_block {𝓁} : decode-decode_compressed_block-given {𝓁, _}
+decode-decode_compressed_block = record {
+  loop-si = λ now. (now.si ≤ now.num_seq) × (now.lit_pos ≤ length now.literals);
+  loop-mk = λ _. ⊤;
+}
+
+abbrev pub decode-decode_one_frame {𝓁} : decode-decode_one_frame-given {𝓁, _}
+decode-decode_one_frame = record {
+  loop-pos = λ _. ⊤;
+  loop-k = λ _. ⊤;
+}
+
+abbrev pub decode-parse_seek_table {𝓁} : decode-parse_seek_table-given {𝓁, _}
+decode-parse_seek_table = record {
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub decode-decode_seek_range {𝓁} : decode-decode_seek_range-given {𝓁, _}
+decode-decode_seek_range = record {
+  loop-i = λ _. ⊤;
+}
+
+abbrev pub decode-decompress_zstd_with_threads {𝓁} : decode-decompress_zstd_with_threads-given {𝓁, _}
+decode-decompress_zstd_with_threads = record {
+  loop-ci = λ _. ⊤;
+  loop-ci-then-len-gt1 = λ _. ⊤;
+}

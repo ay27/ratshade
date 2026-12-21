@@ -11,6 +11,7 @@ mod types;
 #[cfg(test)]
 mod tests;
 
+pub use inflate::decompress_gzip;
 pub use jpeg::decode_jpeg;
 pub use png::decode_png;
 pub use types::{DecodeError, Image, MAX_IMAGE_DIM};

@@ -1,0 +1,16 @@
+//! Pure Rattle RFC 8878 Zstandard decompressor with multi-frame and seekable parallel decode.
+
+#![targets("x86_64-linux")]
+#![total(derives)]
+
+mod bitstream;
+mod decode;
+mod fse;
+mod huffman;
+mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use decode::{decompress_zstd, decompress_zstd_with_threads};
+pub use types::ZstdError;

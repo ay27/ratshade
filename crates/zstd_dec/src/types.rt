@@ -1,0 +1,61 @@
+//! Error types and protocol constants for RFC 8878 Zstandard decoding.
+
+pub(crate) const ZSTD_MAGIC: u32 = 0xfd2f_b528;
+pub(crate) const SKIPPABLE_MAGIC_MIN: u32 = 0x184d_2a50;
+pub(crate) const SKIPPABLE_MAGIC_MAX: u32 = 0x184d_2a5f;
+pub(crate) const SEEK_TABLE_MAGIC: u32 = 0x184d_2a5e;
+pub(crate) const SEEK_FOOTER_MAGIC: u32 = 0x8f92_eab1;
+pub(crate) const MAX_BLOCK_SIZE: usize = 128 * 1024;
+pub(crate) const MAX_WINDOW_SIZE: usize = 256 * 1024 * 1024;
+pub(crate) const MAX_FSE_LOG: u32 = 9;
+pub(crate) const MAX_HUFF_BITS: u32 = 11;
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum ZstdError {
+    InvalidMagic,
+    UnsupportedDictionary,
+    UnsupportedFeature,
+    CorruptData,
+    OutputTooLarge,
+}
+
+#[inline]
+pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16, ZstdError> {
+    if off > data.len() || data.len() - off < 2 {
+        return Err(ZstdError::CorruptData);
+    }
+    Ok((data[off] as u16) | ((data[off + 1] as u16) << 8))
+}
+
+#[inline]
+pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ZstdError> {
+    if off > data.len() || data.len() - off < 4 {
+        return Err(ZstdError::CorruptData);
+    }
+    Ok((data[off] as u32)
+        | ((data[off + 1] as u32) << 8)
+        | ((data[off + 2] as u32) << 16)
+        | ((data[off + 3] as u32) << 24))
+}
+
+#[inline]
+pub(crate) fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ZstdError> {
+    let lo = read_u32_le(data, off)? as u64;
+    let off4 = off.checked_add(4).ok_or(ZstdError::CorruptData)?;
+    let hi = read_u32_le(data, off4)? as u64;
+    Ok(lo | (hi << 32))
+}
+
+#[inline]
+pub(crate) fn highest_bit_u32(v: u32) -> u32 {
+    if v == 0 {
+        return 0;
+    }
+    let mut x = v;
+    let mut r: u32 = 0;
+    while x > 1 {
+        x >>= 1;
+        r = r.saturating_add(1);
+    }
+    r
+}
