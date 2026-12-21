@@ -32,6 +32,7 @@ enum PlyScalar {
 }
 
 impl PlyScalar {
+    #[total]
     fn from_bytes(tok: &[u8]) -> Option<PlyScalar> {
         if eq_bytes(tok, b"char") || eq_bytes(tok, b"int8") {
             Some(PlyScalar::Char)
@@ -54,14 +55,17 @@ impl PlyScalar {
         }
     }
 
+    #[total]
     fn is_integer(self) -> bool {
         !matches!(self, PlyScalar::Float | PlyScalar::Double)
     }
 
+    #[total]
     fn is_float(self) -> bool {
         matches!(self, PlyScalar::Float | PlyScalar::Double)
     }
 
+    #[total]
     fn byte_size(self) -> usize {
         match self {
             PlyScalar::Char | PlyScalar::UChar => 1,
@@ -117,6 +121,7 @@ struct PlyHeader {
     has_vertex_normal: bool,
 }
 
+#[total]
 fn classify_vertex_prop(name: &[u8], is_list: bool, item_ty: PlyScalar) -> PropRole {
     if is_list || !item_ty.is_float() {
         return PropRole::Skip;
@@ -142,6 +147,7 @@ fn classify_vertex_prop(name: &[u8], is_list: bool, item_ty: PlyScalar) -> PropR
     }
 }
 
+#[total]
 fn classify_face_prop(name: &[u8], is_list: bool, item_ty: PlyScalar) -> PropRole {
     if is_list && item_ty.is_integer() && (eq_bytes(name, b"vertex_indices") || eq_bytes(name, b"vertex_index")) {
         PropRole::FaceIndices
@@ -150,7 +156,10 @@ fn classify_face_prop(name: &[u8], is_list: bool, item_ty: PlyScalar) -> PropRol
     }
 }
 
-fn parse_header(bytes: &[u8]) -> Result<PlyHeader, ParseError> {
+#[total]
+fn parse_header(bytes: &[u8]) -> Result<PlyHeader, ParseError>
+    ensures offset_ok { (h : _) → result ≡ Ok h → h.payload_offset ≤ length bytes.now }
+{
     let mut cursor: usize = 0;
     let first = match next_line(bytes, &mut cursor) {
         Some(line) => trim_ascii_ws(line),
@@ -394,7 +403,12 @@ fn parse_header(bytes: &[u8]) -> Result<PlyHeader, ParseError> {
     })
 }
 
-fn take_bytes<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], ParseError> {
+#[total]
+fn take_bytes<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], ParseError>
+    requires pos_ok { pos.old ≤ length data.now }
+    ensures pos_ok_out { pos.new ≤ length data.now }
+    ensures ok_len { (s : _) → result ≡ Ok s → length s.now ≡ n }
+{
     let end = match pos.checked_add(n) {
         Some(e) => e,
         None => return Err(ParseError::MalformedData),
@@ -407,7 +421,11 @@ fn take_bytes<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8],
     Ok(slice)
 }
 
-fn read_bin_f32_finite(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<f32, ParseError> {
+#[total]
+fn read_bin_f32_finite(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<f32, ParseError>
+    requires pos_ok { pos.old ≤ length data.now }
+    ensures pos_ok_out { pos.new ≤ length data.now }
+{
     match ty {
         PlyScalar::Float => {
             let b = take_bytes(data, pos, 4)?;
@@ -430,7 +448,11 @@ fn read_bin_f32_finite(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<f3
     }
 }
 
-fn read_bin_uint_as_usize(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<usize, ParseError> {
+#[total]
+fn read_bin_uint_as_usize(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<usize, ParseError>
+    requires pos_ok { pos.old ≤ length data.now }
+    ensures pos_ok_out { pos.new ≤ length data.now }
+{
     let val_u64: u64 = match ty {
         PlyScalar::Char => {
             let b = take_bytes(data, pos, 1)?;
@@ -476,7 +498,11 @@ fn read_bin_uint_as_usize(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result
     Ok(val_u64 as usize)
 }
 
-fn skip_bin_prop(data: &[u8], pos: &mut usize, prop: &PlyProp) -> Result<(), ParseError> {
+#[total]
+fn skip_bin_prop(data: &[u8], pos: &mut usize, prop: &PlyProp) -> Result<(), ParseError>
+    requires pos_ok { pos.old ≤ length data.now }
+    ensures pos_ok_out { pos.new ≤ length data.now }
+{
     if prop.is_list {
         let count = read_bin_uint_as_usize(data, pos, prop.count_ty)?;
         let total = match count.checked_mul(prop.item_ty.byte_size()) {
@@ -490,6 +516,7 @@ fn skip_bin_prop(data: &[u8], pos: &mut usize, prop: &PlyProp) -> Result<(), Par
     Ok(())
 }
 
+#[total]
 fn parse_ascii_uint_as_usize(tok: &[u8], ty: PlyScalar) -> Result<usize, ParseError> {
     let val_u64: u64 = match ty {
         PlyScalar::Char => {
@@ -560,6 +587,7 @@ fn parse_ascii_uint_as_usize(tok: &[u8], ty: PlyScalar) -> Result<usize, ParseEr
     Ok(val_u64 as usize)
 }
 
+#[total]
 fn parse_ascii_scalar_f32(tok: &[u8], ty: PlyScalar) -> Result<f32, ParseError> {
     match ty {
         PlyScalar::Float => match parse_ascii_f32(tok) {
@@ -574,6 +602,7 @@ fn parse_ascii_scalar_f32(tok: &[u8], ty: PlyScalar) -> Result<f32, ParseError> 
     }
 }
 
+#[total]
 fn skip_ascii_scalar(tok: &[u8], ty: PlyScalar) -> Result<(), ParseError> {
     match ty {
         PlyScalar::Char => {
@@ -644,7 +673,11 @@ fn skip_ascii_scalar(tok: &[u8], ty: PlyScalar) -> Result<(), ParseError> {
     Ok(())
 }
 
-fn next_nonempty_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], ParseError> {
+#[total]
+fn next_nonempty_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], ParseError>
+    requires cursor_ok { cursor.old ≤ length bytes.now }
+    ensures cursor_ok_out { cursor.new ≤ length bytes.now }
+{
     while let Some(raw_line) = next_line(bytes, cursor) {
         let line = trim_ascii_ws(raw_line);
         if line.len() > 0 {
@@ -654,10 +687,12 @@ fn next_nonempty_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8
     Err(ParseError::MalformedData)
 }
 
+#[total]
 fn uv_at(uvs: &[Vec2], idx: usize) -> Vec2 {
     if idx < uvs.len() { uvs[idx] } else { vec2_zero() }
 }
 
+#[total]
 fn emit_tri_checked(
     triangles: &mut Vec<Triangle>,
     uvs: &[Vec2],
@@ -665,7 +700,10 @@ fn emit_tri_checked(
     i0: usize,
     i1: usize,
     i2: usize,
-) -> Result<(), ParseError> {
+) -> Result<(), ParseError>
+    requires valid_in { specs.all_valid_tris vlen triangles.old }
+    ensures valid_out { specs.all_valid_tris vlen triangles.new }
+{
     if i0 < vlen && i1 < vlen && i2 < vlen {
         triangles.push(Triangle {
             i0,
@@ -681,6 +719,7 @@ fn emit_tri_checked(
     }
 }
 
+#[total]
 fn fixed_row_stride(props: &[PlyProp]) -> Option<usize> {
     let mut total: usize = 0;
     let mut i: usize = 0;
@@ -697,7 +736,11 @@ fn fixed_row_stride(props: &[PlyProp]) -> Option<usize> {
     Some(total)
 }
 
-fn parse_binary_le(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError> {
+#[total]
+fn parse_binary_le(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
+    requires offset_ok { header.now.payload_offset ≤ length bytes.now }
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
     let mut pos = header.payload_offset;
     let mut positions: Vec<Vec3> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
@@ -841,7 +884,11 @@ fn parse_binary_le(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
     })
 }
 
-fn parse_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError> {
+#[total]
+fn parse_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
+    requires offset_ok { header.now.payload_offset ≤ length bytes.now }
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
     let mut cursor = header.payload_offset;
     let mut positions: Vec<Vec3> = Vec::new();
     let mut uvs: Vec<Vec2> = Vec::new();
@@ -1032,7 +1079,10 @@ fn parse_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError> {
     })
 }
 
-pub fn parse_ply(bytes: &[u8]) -> Result<Mesh, ParseError> {
+#[total]
+pub fn parse_ply(bytes: &[u8]) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
     if bytes.len() == 0 {
         return Err(ParseError::EmptyInput);
     }

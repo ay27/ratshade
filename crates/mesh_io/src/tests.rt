@@ -1,10 +1,11 @@
 //! Unit tests for OBJ/PLY parsing, topology diagnostics, and safety invariants.
 
+use core::num::MaybeNan;
 use crate::types::{Mesh, ParseError, Triangle, Vec2, Vec3, is_finite_vec3};
 use crate::{compute_stats, parse_obj, parse_ply};
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
-    (a - b).abs() <= eps
+    (MaybeNan::<f32>::new(a) - MaybeNan::<f32>::new(b)).abs() <= MaybeNan::<f32>::new(eps)
 }
 
 fn assert_mesh_invariants(mesh: &Mesh) {
@@ -152,6 +153,8 @@ fn obj_fallback_smooth_normals() {
         Err(_) => panic!(),
     };
     assert_mesh_invariants(&mesh);
+    assert!(mesh.triangles.len() >= 1);
+    assert!(mesh.normals.len() >= 1);
     assert!(approx_eq(mesh.triangles[0].uv0.u, 0.5, 1.0e-6));
     assert!(approx_eq(mesh.triangles[0].uv0.v, 0.0, 1.0e-6));
     assert!(approx_eq(mesh.triangles[0].uv1.u, 0.25, 1.0e-6));
@@ -254,6 +257,7 @@ end_header\n\
     assert!(stats.degenerate_triangles == 0);
     assert!(stats.boundary_edges == 0);
     assert!(stats.non_manifold_edges == 0);
+    assert!(mesh.triangles.len() >= 1);
     assert!(approx_eq(mesh.triangles[0].uv1.u, 1.0, 1.0e-6));
     assert!(approx_eq(mesh.triangles[0].uv1.v, 1.0, 1.0e-6));
 

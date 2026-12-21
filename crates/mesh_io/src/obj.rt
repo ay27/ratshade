@@ -25,7 +25,10 @@ struct VnRef {
     vn: usize,
 }
 
-fn resolve_obj_index(tok: &[u8], current_len: usize) -> Result<usize, ParseError> {
+#[total]
+fn resolve_obj_index(tok: &[u8], current_len: usize) -> Result<usize, ParseError>
+    ensures in_bounds { (idx : _) → result ≡ Ok idx → idx < current_len }
+{
     let raw = match parse_ascii_i64(tok) {
         Some(v) => v,
         None => return Err(ParseError::MalformedData),
@@ -50,7 +53,10 @@ fn resolve_obj_index(tok: &[u8], current_len: usize) -> Result<usize, ParseError
     }
 }
 
-fn parse_vertex_pos(line: &[u8], pos: &mut usize) -> Result<Vec3, ParseError> {
+#[total]
+fn parse_vertex_pos(line: &[u8], pos: &mut usize) -> Result<Vec3, ParseError>
+    requires pos_le { pos.old ≤ length line.now }
+{
     let tx = match next_token(line, pos) {
         Some(t) => t,
         None => return Err(ParseError::MalformedData),
@@ -84,7 +90,10 @@ fn parse_vertex_pos(line: &[u8], pos: &mut usize) -> Result<Vec3, ParseError> {
     Ok(Vec3 { x, y, z })
 }
 
-fn parse_texcoord(line: &[u8], pos: &mut usize) -> Result<Vec2, ParseError> {
+#[total]
+fn parse_texcoord(line: &[u8], pos: &mut usize) -> Result<Vec2, ParseError>
+    requires pos_le { pos.old ≤ length line.now }
+{
     let tu = match next_token(line, pos) {
         Some(t) => t,
         None => return Err(ParseError::MalformedData),
@@ -114,7 +123,10 @@ fn parse_texcoord(line: &[u8], pos: &mut usize) -> Result<Vec2, ParseError> {
     Ok(Vec2 { u, v })
 }
 
-fn parse_vertex_normal(line: &[u8], pos: &mut usize) -> Result<Vec3, ParseError> {
+#[total]
+fn parse_vertex_normal(line: &[u8], pos: &mut usize) -> Result<Vec3, ParseError>
+    requires pos_le { pos.old ≤ length line.now }
+{
     let tx = match next_token(line, pos) {
         Some(t) => t,
         None => return Err(ParseError::MalformedData),
@@ -142,6 +154,7 @@ fn parse_vertex_normal(line: &[u8], pos: &mut usize) -> Result<Vec3, ParseError>
     Ok(Vec3 { x, y, z })
 }
 
+#[total]
 fn split_slashes<'a>(tok: &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>, Option<&'a [u8]>), ParseError> {
     let len = tok.len();
     if len == 0 {
@@ -182,6 +195,7 @@ fn split_slashes<'a>(tok: &'a [u8]) -> Result<(&'a [u8], Option<&'a [u8]>, Optio
     }
 }
 
+#[total]
 fn parse_face_corner(
     tok: &[u8],
     pos_len: usize,
@@ -204,12 +218,15 @@ fn parse_face_corner(
     Ok(FaceCorner { pos: v_idx, uv, vn })
 }
 
+#[total]
 fn build_normals(
     positions: &[Vec3],
     triangles: &[Triangle],
     raw_normals: &[Vec3],
     vn_refs: &[VnRef],
-) -> Vec<Vec3> {
+) -> Vec<Vec3>
+    ensures same_len { length result ≡ length positions.now }
+{
     let vlen = positions.len();
     if vn_refs.len() == 0 {
         return compute_smooth_normals(positions, triangles);
@@ -254,7 +271,10 @@ fn build_normals(
     out
 }
 
-pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError> {
+#[total]
+pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
     if bytes.len() == 0 {
         return Err(ParseError::EmptyInput);
     }

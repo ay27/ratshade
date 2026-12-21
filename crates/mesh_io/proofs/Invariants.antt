@@ -1,0 +1,204 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.mesh_io.specs use all_valid_tris
+from Rattle.mesh_io.crate.given use
+    obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
+    ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
+    ply-parse_binary_le-given, ply-parse_header-given, stats-compute_stats-given,
+    types-compute_smooth_normals-given, types-eq_bytes-given, types-next_line-given,
+    types-next_token-given, types-trim_ascii_ws-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub opt_lt : ℕ → Option ℕ → Type 0
+opt_lt _ None = ⊤
+opt_lt bound (Some x) = x < bound
+
+abbrev pub opt_pair_ok : ℕ → Option ℕ → Option ℕ → Type 0
+opt_pair_ok _ _ None = ⊤
+opt_pair_ok _ None (Some _) = 0 < 0
+opt_pair_ok bound (Some s1) (Some s2) = (s1 < s2) × (s2 < bound)
+
+abbrev pub types-trim_ascii_ws {𝓁} : types-trim_ascii_ws-given {𝓁, _}
+types-trim_ascii_ws = record {
+  loop-start = λ now. now.start ≤ length now.bytes.now;
+  loop-start-measure = λ now. length now.bytes - now.start;
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.bytes.now);
+  loop-end-measure = λ now. now.end - now.start;
+}
+
+abbrev pub types-next_line {𝓁} : types-next_line-given {𝓁, _}
+types-next_line = record {
+  loop-cur = λ now. (now.start ≤ now.cur) × (now.cur ≤ length now.bytes.now);
+  loop-cur-measure = λ now. length now.bytes - now.cur;
+}
+
+abbrev pub types-next_token {𝓁} : types-next_token-given {𝓁, _}
+types-next_token = record {
+  loop-cur = λ now. (now.pos.old ≤ now.cur) × (now.cur ≤ length now.line.now);
+  loop-cur-measure = λ now. length now.line - now.cur;
+  loop-cur-2 = λ now. (now.pos.old ≤ now.start) × (now.start < now.cur) × (now.cur ≤ length now.line.now);
+  loop-cur-2-measure = λ now. length now.line - now.cur;
+}
+
+abbrev pub types-eq_bytes {𝓁} : types-eq_bytes-given {𝓁, _}
+types-eq_bytes = record {
+  loop-i = λ now. now.i ≤ length now.a.now;
+  loop-i-measure = λ now. length now.a - now.i;
+}
+
+abbrev pub types-compute_smooth_normals {𝓁} : types-compute_smooth_normals-given {𝓁, _}
+types-compute_smooth_normals = record {
+  loop-i = λ now. (now.i ≤ now.vlen) × (length now.accum ≡ now.i);
+  loop-i-measure = λ now. now.vlen - now.i;
+  loop-t = λ now. (now.t ≤ length now.triangles.now) × (length now.accum ≡ now.vlen);
+  loop-t-measure = λ now. length now.triangles - now.t;
+  loop-j = λ now. (now.j ≤ now.vlen) × (length now.normals ≡ now.j);
+  loop-j-measure = λ now. now.vlen - now.j;
+}
+
+abbrev pub obj-split_slashes {𝓁} : obj-split_slashes-given {𝓁, _}
+obj-split_slashes = record {
+  loop-i = λ now. (now.i ≤ now.len) × opt_lt now.i now.first_slash × opt_pair_ok now.i now.first_slash now.second_slash;
+  loop-i-measure = λ now. now.len - now.i;
+}
+
+abbrev pub obj-build_normals {𝓁} : obj-build_normals-given {𝓁, _}
+obj-build_normals = record {
+  loop-i = λ now. (now.i ≤ now.vlen) × (length now.accum ≡ now.i) × (length now.seen ≡ now.i);
+  loop-i-measure = λ now. now.vlen - now.i;
+  loop-r = λ now. (now.r ≤ length now.vn_refs.now) × (length now.accum ≡ now.vlen) × (length now.seen ≡ now.vlen);
+  loop-r-measure = λ now. length now.vn_refs - now.r;
+  loop-j = λ now. (now.j ≤ now.vlen) × (length now.out ≡ now.j);
+  loop-j-measure = λ now. now.vlen - now.j;
+}
+
+abbrev pub obj-parse_obj {𝓁} : obj-parse_obj-given {𝓁, _}
+obj-parse_obj = record {
+  loop-bytes = λ now. (now.cursor ≤ length now.bytes.now) × all_valid_tris (length now.positions) now.triangles;
+  loop-bytes-measure = λ now. length now.bytes - now.cursor;
+  loop-line = λ now. now.lpos ≤ length now.line.now;
+  loop-line-measure = λ now. length now.line - now.lpos;
+  loop-c = λ now. now.c ≤ length now.corners;
+  loop-c-measure = λ now. length now.corners - now.c;
+  loop-k = λ now. (now.k ≤ length now.corners) × all_valid_tris (length now.positions) now.triangles;
+  loop-k-measure = λ now. length now.corners - now.k;
+}
+
+abbrev pub ply-fixed_row_stride {𝓁} : ply-fixed_row_stride-given {𝓁, _}
+ply-fixed_row_stride = record {
+  loop-i = λ now. now.i ≤ length now.props.now;
+  loop-i-measure = λ now. length now.props - now.i;
+}
+
+abbrev pub ply-next_nonempty_line {𝓁} : ply-next_nonempty_line-given {𝓁, _}
+ply-next_nonempty_line = record {
+  loop-bytes = λ now. now.cursor.old ≤ length now.bytes.now;
+  loop-bytes-measure = λ now. length now.bytes - now.cursor;
+}
+
+abbrev pub ply-parse_header {𝓁} : ply-parse_header-given {𝓁, _}
+ply-parse_header = record {
+  loop-bytes = λ now. now.cursor ≤ length now.bytes.now;
+  loop-bytes-measure = λ now. length now.bytes - now.cursor;
+  loop-ei = λ now. now.ei ≤ length now.elements;
+  loop-ei-measure = λ now. length now.elements - now.ei;
+  loop-pi = λ now. now.pi ≤ length now.elem.now.props;
+  loop-pi-measure = λ now. length now.elem.props - now.pi;
+  loop-pi-then-count-gt0 = λ now. now.pi ≤ length now.elem.now.props;
+  loop-pi-then-count-gt0-measure = λ now. length now.elem.props - now.pi;
+}
+
+abbrev pub ply-parse_binary_le {𝓁} : ply-parse_binary_le-given {𝓁, _}
+ply-parse_binary_le = record {
+  loop-ei = λ now.
+    (now.ei ≤ length now.header.now.elements)
+    × (now.pos ≤ length now.bytes.now)
+    × all_valid_tris (length now.positions) now.triangles;
+  loop-ei-measure = λ now. length now.header.elements - now.ei;
+  loop-vi = λ now.
+    (now.vi ≤ now.elem.now.count)
+    × (now.pos ≤ length now.bytes.now)
+    × (length now.positions-initial ≤ length now.positions);
+  loop-vi-measure = λ now. now.elem.count - now.vi;
+  loop-pi = λ now. (now.pi ≤ length now.elem.now.props) × (now.pos ≤ length now.bytes.now);
+  loop-pi-measure = λ now. length now.elem.props - now.pi;
+  loop-fi = λ now.
+    (now.fi ≤ now.elem.now.count)
+    × (now.pos ≤ length now.bytes.now)
+    × (now.vlen ≡ length now.positions)
+    × all_valid_tris now.vlen now.triangles;
+  loop-fi-measure = λ now. now.elem.count - now.fi;
+  loop-pi-in-Face = λ now.
+    (now.pi ≤ length now.elem.now.props)
+    × (now.pos ≤ length now.bytes.now)
+    × (now.vlen ≡ length now.positions)
+    × all_valid_tris now.vlen now.triangles;
+  loop-pi-in-Face-measure = λ now. length now.elem.props - now.pi;
+  loop-k = λ now.
+    (now.k ≤ now.count)
+    × (now.pos ≤ length now.bytes.now)
+    × (now.vlen ≡ length now.positions)
+    × all_valid_tris now.vlen now.triangles;
+  loop-k-measure = λ now. now.count - now.k;
+  loop-oi = λ now. (now.oi ≤ now.elem.now.count) × (now.pos ≤ length now.bytes.now);
+  loop-oi-measure = λ now. now.elem.count - now.oi;
+  loop-pi-else-fixed_row_stride = λ now. (now.pi ≤ length now.elem.now.props) × (now.pos ≤ length now.bytes.now);
+  loop-pi-else-fixed_row_stride-measure = λ now. length now.elem.props - now.pi;
+}
+
+abbrev pub ply-parse_ascii {𝓁} : ply-parse_ascii-given {𝓁, _}
+ply-parse_ascii = record {
+  loop-ei = λ now.
+    (now.ei ≤ length now.header.now.elements)
+    × (now.cursor ≤ length now.bytes.now)
+    × all_valid_tris (length now.positions) now.triangles;
+  loop-ei-measure = λ now. length now.header.elements - now.ei;
+  loop-vi = λ now.
+    (now.vi ≤ now.elem.now.count)
+    × (now.cursor ≤ length now.bytes.now)
+    × (length now.positions-initial ≤ length now.positions);
+  loop-vi-measure = λ now. now.elem.count - now.vi;
+  loop-pi = λ now. (now.pi ≤ length now.elem.now.props) × (now.lpos ≤ length now.line.now);
+  loop-pi-measure = λ now. length now.elem.props - now.pi;
+  loop-k = λ now. (now.k ≤ now.count) × (now.lpos ≤ length now.line.now);
+  loop-k-measure = λ now. now.count - now.k;
+  loop-fi = λ now.
+    (now.fi ≤ now.elem.now.count)
+    × (now.cursor ≤ length now.bytes.now)
+    × (now.vlen ≡ length now.positions)
+    × all_valid_tris now.vlen now.triangles;
+  loop-fi-measure = λ now. now.elem.count - now.fi;
+  loop-pi-in-Face = λ now.
+    (now.pi ≤ length now.elem.now.props)
+    × (now.lpos ≤ length now.line.now)
+    × (now.vlen ≡ length now.positions)
+    × all_valid_tris now.vlen now.triangles;
+  loop-pi-in-Face-measure = λ now. length now.elem.props - now.pi;
+  loop-k-then-eq = λ now.
+    (now.k ≤ now.count)
+    × (now.lpos ≤ length now.line.now)
+    × (now.vlen ≡ length now.positions)
+    × all_valid_tris now.vlen now.triangles;
+  loop-k-then-eq-measure = λ now. now.count - now.k;
+  loop-k-else-eq = λ now. (now.k ≤ now.count) × (now.lpos ≤ length now.line.now);
+  loop-k-else-eq-measure = λ now. now.count - now.k;
+  loop-oi = λ now. (now.oi ≤ now.elem.now.count) × (now.cursor ≤ length now.bytes.now);
+  loop-oi-measure = λ now. now.elem.count - now.oi;
+  loop-pi-in-Other = λ now. (now.pi ≤ length now.elem.now.props) × (now.lpos ≤ length now.line.now);
+  loop-pi-in-Other-measure = λ now. length now.elem.props - now.pi;
+  loop-k-then-is_list = λ now. (now.k ≤ now.count) × (now.lpos ≤ length now.line.now);
+  loop-k-then-is_list-measure = λ now. now.count - now.k;
+}
+
+abbrev pub stats-compute_stats {𝓁} : stats-compute_stats-given {𝓁, _}
+stats-compute_stats = record {
+  loop-vi = λ now. now.vi ≤ now.vlen;
+  loop-ti = λ now. (now.ti ≤ now.tlen) × (now.degenerate_triangles ≤ now.ti);
+  loop-ei = λ now. (now.boundary_edges ≤ now.ei) × (now.non_manifold_edges ≤ now.ei);
+  loop-ei-2 = λ now. (now.count ≤ now.ei) × (now.boundary_edges + 1 ≤ now.ei) × (now.non_manifold_edges + 1 ≤ now.ei);
+}
