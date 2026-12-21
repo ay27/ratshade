@@ -1,0 +1,394 @@
+//! Safe finite-float scalar, 3D vector, and 4x4 matrix math for the rasterizer.
+//!
+//! Arithmetic and comparisons go through `core::num::MaybeNan<f32>` so helper
+//! functions carry no implicit NaN preconditions for Phase 2 verification.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use mesh_io::Vec3;
+
+pub(crate) const DEG_TO_RAD: f32 = 0.017453292519943295;
+pub(crate) const SQRT_3: f32 = 1.7320508075688772;
+
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Vec4 {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+    pub w: f32,
+}
+
+/// Row-major 4x4 matrix (`m[row * 4 + col]`).
+#[derive(Clone, Copy, Drop)]
+pub(crate) struct Mat4 {
+    pub m: [f32; 16],
+}
+
+#[inline]
+pub(crate) fn mn_to_f32(m: MaybeNan<f32>) -> f32 {
+    if m.is_nan() {
+        f32::NAN
+    } else {
+        f32::from_bits(m.to_bits())
+    }
+}
+
+#[inline]
+pub(crate) fn is_finite_f32(x: f32) -> bool {
+    x.is_finite()
+}
+
+#[inline]
+pub(crate) fn f32_add(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a) + MaybeNan::new(b))
+}
+
+#[inline]
+pub(crate) fn f32_sub(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a) - MaybeNan::new(b))
+}
+
+#[inline]
+pub(crate) fn f32_mul(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a) * MaybeNan::new(b))
+}
+
+#[inline]
+pub(crate) fn f32_neg(a: f32) -> f32 {
+    mn_to_f32(-MaybeNan::new(a))
+}
+
+#[inline]
+pub(crate) fn f32_abs(a: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a).abs())
+}
+
+#[inline]
+pub(crate) fn f32_min(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a).min(MaybeNan::new(b)))
+}
+
+#[inline]
+pub(crate) fn f32_max(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a).max(MaybeNan::new(b)))
+}
+
+#[inline]
+pub(crate) fn f32_lt(a: f32, b: f32) -> bool {
+    MaybeNan::new(a) < MaybeNan::new(b)
+}
+
+#[inline]
+pub(crate) fn f32_le(a: f32, b: f32) -> bool {
+    MaybeNan::new(a) <= MaybeNan::new(b)
+}
+
+#[inline]
+pub(crate) fn f32_gt(a: f32, b: f32) -> bool {
+    MaybeNan::new(a) > MaybeNan::new(b)
+}
+
+#[inline]
+pub(crate) fn f32_ge(a: f32, b: f32) -> bool {
+    MaybeNan::new(a) >= MaybeNan::new(b)
+}
+
+#[inline]
+pub(crate) fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if !lo.is_finite() || !hi.is_finite() {
+        0.0
+    } else if f32_gt(lo, hi) {
+        hi
+    } else if !x.is_finite() {
+        lo
+    } else {
+        f32_min(f32_max(x, lo), hi)
+    }
+}
+
+#[inline]
+pub(crate) fn safe_div(a: f32, b: f32) -> f32 {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        0.0
+    } else {
+        let out = mn_to_f32(MaybeNan::new(a) / MaybeNan::new(b));
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn safe_sqrt(x: f32) -> f32 {
+    if !x.is_finite() || f32_lt(x, 0.0) {
+        0.0
+    } else {
+        let out = mn_to_f32(MaybeNan::new(x).sqrt());
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn safe_floor(x: f32) -> f32 {
+    if !x.is_finite() {
+        0.0
+    } else {
+        let out = mn_to_f32(MaybeNan::new(x).floor());
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn safe_ceil(x: f32) -> f32 {
+    if !x.is_finite() {
+        0.0
+    } else {
+        let out = mn_to_f32(MaybeNan::new(x).ceil());
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn safe_sin(rad: f32) -> f32 {
+    if !rad.is_finite() {
+        0.0
+    } else {
+        let out = rad.sin();
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn safe_cos(rad: f32) -> f32 {
+    if !rad.is_finite() {
+        0.0
+    } else {
+        let out = rad.cos();
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn safe_tan(rad: f32) -> f32 {
+    if !rad.is_finite() {
+        0.0
+    } else {
+        let out = rad.tan();
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+pub(crate) fn deg_to_rad(deg: f32) -> f32 {
+    if !deg.is_finite() {
+        0.0
+    } else {
+        f32_mul(deg, DEG_TO_RAD)
+    }
+}
+
+#[inline]
+pub(crate) fn usize_to_f32(v: usize) -> f32 {
+    let m: MaybeNan<f32> = FloatCast::cast(v);
+    let out = mn_to_f32(m);
+    if out.is_finite() { out } else { 0.0 }
+}
+
+#[inline]
+pub(crate) fn f32_to_usize_sat(v: f32) -> usize {
+    if !v.is_finite() || f32_le(v, 0.0) {
+        0
+    } else {
+        FloatCast::cast(v)
+    }
+}
+
+/// Converts a linear float channel in `[0.0, 1.0]` to `u8` in `[0..=255]`.
+#[inline]
+pub(crate) fn f32_to_u8_color(c: f32) -> u8 {
+    if !c.is_finite() || f32_le(c, 0.0) {
+        return 0;
+    }
+    if f32_ge(c, 1.0) {
+        return 255;
+    }
+    let scaled = f32_clamp(f32_add(f32_mul(c, 255.0), 0.5), 0.0, 255.0);
+    let out: u8 = FloatCast::cast(scaled);
+    out
+}
+
+#[inline]
+pub(crate) fn vec3(x: f32, y: f32, z: f32) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+#[inline]
+pub(crate) fn vec3_zero() -> Vec3 {
+    Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+}
+
+#[inline]
+pub(crate) fn vec3_is_finite(v: Vec3) -> bool {
+    is_finite_f32(v.x) && is_finite_f32(v.y) && is_finite_f32(v.z)
+}
+
+#[inline]
+pub(crate) fn vec3_add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: f32_add(a.x, b.x),
+        y: f32_add(a.y, b.y),
+        z: f32_add(a.z, b.z),
+    }
+}
+
+#[inline]
+pub(crate) fn vec3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: f32_sub(a.x, b.x),
+        y: f32_sub(a.y, b.y),
+        z: f32_sub(a.z, b.z),
+    }
+}
+
+#[inline]
+pub(crate) fn vec3_scale(v: Vec3, s: f32) -> Vec3 {
+    Vec3 {
+        x: f32_mul(v.x, s),
+        y: f32_mul(v.y, s),
+        z: f32_mul(v.z, s),
+    }
+}
+
+#[inline]
+pub(crate) fn vec3_dot(a: Vec3, b: Vec3) -> f32 {
+    f32_add(f32_add(f32_mul(a.x, b.x), f32_mul(a.y, b.y)), f32_mul(a.z, b.z))
+}
+
+#[inline]
+pub(crate) fn vec3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: f32_sub(f32_mul(a.y, b.z), f32_mul(a.z, b.y)),
+        y: f32_sub(f32_mul(a.z, b.x), f32_mul(a.x, b.z)),
+        z: f32_sub(f32_mul(a.x, b.y), f32_mul(a.y, b.x)),
+    }
+}
+
+#[inline]
+pub(crate) fn vec3_len_sq(v: Vec3) -> f32 {
+    vec3_dot(v, v)
+}
+
+#[inline]
+pub(crate) fn vec3_len(v: Vec3) -> f32 {
+    safe_sqrt(vec3_len_sq(v))
+}
+
+/// Normalizes `v`, scaling by its largest component to avoid overflow/underflow.
+/// Returns `fallback` when `v` is non-finite or degenerate.
+pub(crate) fn vec3_normalize_or(v: Vec3, fallback: Vec3) -> Vec3 {
+    if !vec3_is_finite(v) {
+        return fallback;
+    }
+    let max_abs = f32_max(f32_max(f32_abs(v.x), f32_abs(v.y)), f32_abs(v.z));
+    if !max_abs.is_finite() || f32_le(max_abs, 1.0e-12) {
+        return fallback;
+    }
+    let sx = safe_div(v.x, max_abs);
+    let sy = safe_div(v.y, max_abs);
+    let sz = safe_div(v.z, max_abs);
+    let len = safe_sqrt(f32_add(f32_add(f32_mul(sx, sx), f32_mul(sy, sy)), f32_mul(sz, sz)));
+    if !len.is_finite() || f32_le(len, 1.0e-12) {
+        return fallback;
+    }
+    let out = Vec3 {
+        x: safe_div(sx, len),
+        y: safe_div(sy, len),
+        z: safe_div(sz, len),
+    };
+    if vec3_is_finite(out) { out } else { fallback }
+}
+
+/// Right-handed look-at view matrix (camera looks down `-Z`, `+X` right, `+Y` up).
+pub(crate) fn mat4_look_at(eye: Vec3, target: Vec3, up: Vec3) -> Mat4 {
+    let f = vec3_normalize_or(vec3_sub(target, eye), vec3(0.0, 0.0, -1.0));
+    let mut up_n = vec3_normalize_or(up, vec3(0.0, 1.0, 0.0));
+    if f32_gt(f32_abs(vec3_dot(f, up_n)), 0.999) {
+        up_n = if f32_gt(f32_abs(f.z), 0.9) {
+            vec3(1.0, 0.0, 0.0)
+        } else {
+            vec3(0.0, 0.0, -1.0)
+        };
+    }
+    let s = vec3_normalize_or(vec3_cross(f, up_n), vec3(1.0, 0.0, 0.0));
+    let u = vec3_cross(s, f);
+
+    Mat4 {
+        m: [
+            s.x, s.y, s.z, f32_neg(vec3_dot(s, eye)),
+            u.x, u.y, u.z, f32_neg(vec3_dot(u, eye)),
+            f32_neg(f.x), f32_neg(f.y), f32_neg(f.z), vec3_dot(f, eye),
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+/// Right-handed perspective projection mapping view `[-near, -far]` to NDC `[0, 1]`.
+pub(crate) fn mat4_perspective(fov_y_deg: f32, aspect: f32, near: f32, far: f32) -> Mat4 {
+    let safe_fov = f32_clamp(if fov_y_deg.is_finite() { fov_y_deg } else { 45.0 }, 5.0, 170.0);
+    let safe_aspect = f32_clamp(if aspect.is_finite() { aspect } else { 1.0 }, 0.01, 100.0);
+    let safe_near = f32_max(if near.is_finite() { near } else { 0.01 }, 1.0e-4);
+    let safe_far = f32_max(if far.is_finite() { far } else { 100.0 }, f32_add(safe_near, 1.0e-3));
+
+    let half_rad = f32_mul(deg_to_rad(safe_fov), 0.5);
+    let tan_half = f32_max(safe_tan(half_rad), 1.0e-4);
+    let focal = safe_div(1.0, tan_half);
+    let denom = f32_sub(safe_near, safe_far);
+
+    Mat4 {
+        m: [
+            safe_div(focal, safe_aspect), 0.0, 0.0, 0.0,
+            0.0, focal, 0.0, 0.0,
+            0.0, 0.0, safe_div(safe_far, denom), safe_div(f32_mul(safe_far, safe_near), denom),
+            0.0, 0.0, -1.0, 0.0,
+        ],
+    }
+}
+
+pub(crate) fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0_f32; 16];
+    let mut r: usize = 0;
+    while r < 4 {
+        let mut c: usize = 0;
+        while c < 4 {
+            let mut sum: f32 = 0.0;
+            let mut k: usize = 0;
+            while k < 4 {
+                sum = f32_add(sum, f32_mul(a.m[r * 4 + k], b.m[k * 4 + c]));
+                k += 1;
+            }
+            out[r * 4 + c] = sum;
+            c += 1;
+        }
+        r += 1;
+    }
+    Mat4 { m: out }
+}
+
+pub(crate) fn mat4_mul_vec4(m: &Mat4, v: Vec4) -> Vec4 {
+    Vec4 {
+        x: f32_add(
+            f32_add(f32_mul(m.m[0], v.x), f32_mul(m.m[1], v.y)),
+            f32_add(f32_mul(m.m[2], v.z), f32_mul(m.m[3], v.w)),
+        ),
+        y: f32_add(
+            f32_add(f32_mul(m.m[4], v.x), f32_mul(m.m[5], v.y)),
+            f32_add(f32_mul(m.m[6], v.z), f32_mul(m.m[7], v.w)),
+        ),
+        z: f32_add(
+            f32_add(f32_mul(m.m[8], v.x), f32_mul(m.m[9], v.y)),
+            f32_add(f32_mul(m.m[10], v.z), f32_mul(m.m[11], v.w)),
+        ),
+        w: f32_add(
+            f32_add(f32_mul(m.m[12], v.x), f32_mul(m.m[13], v.y)),
+            f32_add(f32_mul(m.m[14], v.z), f32_mul(m.m[15], v.w)),
+        ),
+    }
+}

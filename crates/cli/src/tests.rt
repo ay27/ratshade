@@ -1,0 +1,201 @@
+//! Unit tests for CLI argument parsing, shader presets, format detection, and stats JSON.
+
+use crate::args::{
+    CliAction, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_SHADER, DEFAULT_WIDTH, ViewMode, parse_args,
+};
+use crate::presets::{PRESET_NAMES, lookup_preset};
+use crate::stats_json::format_stats_json;
+use crate::{MeshFormat, detect_format};
+use mesh_io::{MeshStats, Vec3};
+
+fn to_args(items: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < items.len() {
+        out.push(String::from(items[i]));
+        i += 1;
+    }
+    out
+}
+
+#[test]
+fn parse_defaults_and_flags() {
+    let a1 = to_args(&["model.obj"]);
+    match parse_args(a1.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert_eq!(opts.input.as_str(), "model.obj");
+            assert_eq!(opts.out_path.as_str(), DEFAULT_OUT);
+            assert_eq!(opts.shader.as_str(), DEFAULT_SHADER);
+            assert_eq!(opts.width, DEFAULT_WIDTH);
+            assert_eq!(opts.height, DEFAULT_HEIGHT);
+            assert!(opts.views == ViewMode::Single);
+            assert_eq!(opts.ssaa, 1);
+            assert_eq!(opts.threads, 0);
+            assert!(opts.yaw_deg.is_none());
+            assert!(opts.pitch_deg.is_none());
+            assert!(opts.fov_y_deg.is_none());
+            assert!(opts.stats_json_path.is_none());
+        }
+        _ => panic!("expected Run with defaults"),
+    }
+
+    let a2 = to_args(&[
+        "-o",
+        "-",
+        "-s",
+        "wireframe",
+        "--size",
+        "1024X768",
+        "--views",
+        "4",
+        "--ssaa",
+        "2",
+        "--threads",
+        "4",
+        "--yaw",
+        "-35.5",
+        "--pitch",
+        "20",
+        "--fov",
+        "50",
+        "--stats-json",
+        "stats.json",
+        "--",
+        "-weird.ply",
+    ]);
+    match parse_args(a2.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert_eq!(opts.input.as_str(), "-weird.ply");
+            assert_eq!(opts.out_path.as_str(), "-");
+            assert_eq!(opts.shader.as_str(), "wireframe");
+            assert_eq!(opts.width, 1024);
+            assert_eq!(opts.height, 768);
+            assert!(opts.views == ViewMode::FourView);
+            assert_eq!(opts.ssaa, 2);
+            assert_eq!(opts.threads, 4);
+            assert_eq!(opts.yaw_deg, Some(-35.5));
+            assert_eq!(opts.pitch_deg, Some(20.0));
+            assert_eq!(opts.fov_y_deg, Some(50.0));
+            match opts.stats_json_path {
+                Some(p) => assert_eq!(p.as_str(), "stats.json"),
+                None => panic!("expected stats_json_path"),
+            }
+        }
+        _ => panic!("expected Run with overrides"),
+    }
+
+    let a3 = to_args(&["--size=640x480", "--out=a.png", "--views=4", "--ssaa=2", "c.ply"]);
+    match parse_args(a3.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert_eq!(opts.input.as_str(), "c.ply");
+            assert_eq!(opts.out_path.as_str(), "a.png");
+            assert_eq!(opts.width, 640);
+            assert_eq!(opts.height, 480);
+            assert!(opts.views == ViewMode::FourView);
+            assert_eq!(opts.ssaa, 2);
+        }
+        _ => panic!("expected Run with inline flags"),
+    }
+}
+
+#[test]
+fn parse_help_and_list_presets() {
+    let h1 = to_args(&["-h"]);
+    assert!(match parse_args(h1.as_slice()) {
+        Ok(CliAction::Help) => true,
+        _ => false,
+    });
+    let h2 = to_args(&["--help"]);
+    assert!(match parse_args(h2.as_slice()) {
+        Ok(CliAction::Help) => true,
+        _ => false,
+    });
+    let lp = to_args(&["--list-presets"]);
+    assert!(match parse_args(lp.as_slice()) {
+        Ok(CliAction::ListPresets) => true,
+        _ => false,
+    });
+}
+
+#[test]
+fn parse_invalid_flags_and_values() {
+    let cases: [&[&str]; 14] = [
+        &[],
+        &["--unknown", "a.obj"],
+        &["a.obj", "b.obj"],
+        &["--size", "0x100", "a.obj"],
+        &["--size", "8193x100", "a.obj"],
+        &["--size", "100x+100", "a.obj"],
+        &["--size", "100", "a.obj"],
+        &["--views", "2", "a.obj"],
+        &["--ssaa", "4", "a.obj"],
+        &["--threads", "-1", "a.obj"],
+        &["--fov", "180", "a.obj"],
+        &["--fov", "nan", "a.obj"],
+        &["-o"],
+        &["--stats-json", "", "a.obj"],
+    ];
+    let mut i: usize = 0;
+    while i < cases.len() {
+        let a = to_args(cases[i]);
+        assert!(parse_args(a.as_slice()).is_err());
+        i += 1;
+    }
+}
+
+#[test]
+fn presets_lookup_all_six() {
+    assert_eq!(PRESET_NAMES.len(), 6);
+    let mut i: usize = 0;
+    while i < PRESET_NAMES.len() {
+        let name = PRESET_NAMES[i];
+        match lookup_preset(name) {
+            Some(bytes) => {
+                assert!(!bytes.is_empty());
+                assert_eq!(bytes[bytes.len() - 1], b'\n');
+            }
+            None => panic!("missing built-in preset"),
+        }
+        i += 1;
+    }
+    assert!(lookup_preset("nonexistent").is_none());
+    assert!(lookup_preset("CLAY").is_none());
+}
+
+#[test]
+fn format_detection_cases() {
+    assert!(detect_format("cube.obj", b"ply\nformat ascii 1.0\n") == MeshFormat::Obj);
+    assert!(detect_format("CUBE.OBJ", b"v 0 0 0\n") == MeshFormat::Obj);
+    assert!(detect_format("scan.ply", b"v 0 0 0\n") == MeshFormat::Ply);
+    assert!(detect_format("SCAN.PLY", b"") == MeshFormat::Ply);
+    assert!(detect_format("mesh.dat", b"ply\nformat ascii 1.0\n") == MeshFormat::Ply);
+    assert!(detect_format("mesh.dat", b"ply\r\n") == MeshFormat::Ply);
+    assert!(detect_format("mesh.dat", b"plywood\n") == MeshFormat::Obj);
+    assert!(detect_format("mesh.dat", b"v 0 0 0\n") == MeshFormat::Obj);
+    // Multi-byte UTF-8 where len - 4 falls inside a code point must not panic.
+    assert!(detect_format("ééa", b"v 0 0 0\n") == MeshFormat::Obj);
+}
+
+#[test]
+fn stats_json_structure_and_normalization() {
+    let stats = MeshStats {
+        vertex_count: 8,
+        triangle_count: 12,
+        degenerate_triangles: 1,
+        boundary_edges: 2,
+        non_manifold_edges: 3,
+        bbox_min: Vec3 {
+            x: -1.5,
+            y: -0.0,
+            z: f32::NAN,
+        },
+        bbox_max: Vec3 {
+            x: 2.25,
+            y: 0.0,
+            z: f32::INFINITY,
+        },
+    };
+    let json = format_stats_json(&stats);
+    let expected = "{\n  \"vertex_count\": 8,\n  \"triangle_count\": 12,\n  \"degenerate_triangles\": 1,\n  \"boundary_edges\": 2,\n  \"non_manifold_edges\": 3,\n  \"bbox_min\": [-1.5, 0.0, 0.0],\n  \"bbox_max\": [2.25, 0.0, 0.0]\n}\n";
+    assert_eq!(json.as_str(), expected);
+}

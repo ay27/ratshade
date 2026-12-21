@@ -1,0 +1,897 @@
+//! Triangle pre-projection, 32x32 tile binning, supersampled rasterization,
+//! fork-join multithreading, and single / four-view compositing.
+
+use mesh_io::{Mesh, MeshStats, Vec2, Vec3};
+use shader_dsl::{FragCtx, Program, eval_vm};
+use std::thread;
+
+use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera};
+use crate::math::{
+    SQRT_3, Vec4, f32_add, f32_clamp, f32_ge, f32_gt, f32_le, f32_lt, f32_max, f32_min, f32_mul,
+    f32_sub, f32_to_u8_color, f32_to_usize_sat, mat4_look_at, mat4_mul, mat4_mul_vec4,
+    mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_cross,
+    vec3_is_finite, vec3_len, vec3_len_sq, vec3_normalize_or, vec3_sub,
+};
+
+const EDGE_EPS: f32 = -1.0e-6;
+const NEAR_CLIP_W_MIN: f32 = 1.0e-5;
+const DIVIDER_R: u8 = 12;
+const DIVIDER_G: u8 = 14;
+const DIVIDER_B: u8 = 18;
+
+#[derive(Drop)]
+pub struct Framebuffer {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct PreparedTri {
+    p0: Vec3,
+    p1: Vec3,
+    p2: Vec3,
+    n0: Vec3,
+    n1: Vec3,
+    n2: Vec3,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    face_normal: Vec3,
+    sx0: f32,
+    sy0: f32,
+    sx1: f32,
+    sy1: f32,
+    sx2: f32,
+    sy2: f32,
+    inv_w0: f32,
+    inv_w1: f32,
+    inv_w2: f32,
+    w0: f32,
+    w1: f32,
+    w2: f32,
+    area: f32,
+    front_facing: bool,
+    face_id: usize,
+    tri_quality: f32,
+    bb_min_x: usize,
+    bb_min_y: usize,
+    bb_max_x: usize,
+    bb_max_y: usize,
+}
+
+#[derive(Drop)]
+struct PreparedScene {
+    width: usize,
+    height: usize,
+    ssaa: usize,
+    tile_size: usize,
+    tiles_x: usize,
+    tiles_y: usize,
+    camera_eye: Vec3,
+    near: f32,
+    far: f32,
+    tris: Vec<PreparedTri>,
+    tile_bins: Vec<Vec<usize>>,
+}
+
+#[derive(Drop)]
+struct TileOutput {
+    x0: usize,
+    y0: usize,
+    tw: usize,
+    th: usize,
+    pixels: Vec<u8>,
+}
+
+#[inline]
+fn edge_fn(ax: f32, ay: f32, bx: f32, by: f32, px: f32, py: f32) -> f32 {
+    f32_sub(
+        f32_mul(f32_sub(bx, ax), f32_sub(py, ay)),
+        f32_mul(f32_sub(by, ay), f32_sub(px, ax)),
+    )
+}
+
+#[inline]
+fn compute_tri_quality(p0: Vec3, p1: Vec3, p2: Vec3, area2_3d: f32) -> f32 {
+    let e0 = vec3_sub(p1, p0);
+    let e1 = vec3_sub(p2, p1);
+    let e2 = vec3_sub(p0, p2);
+    let denom = f32_add(f32_add(vec3_len_sq(e0), vec3_len_sq(e1)), vec3_len_sq(e2));
+    if !denom.is_finite() || f32_le(denom, 1.0e-12) {
+        return 0.0;
+    }
+    // 4 * sqrt(3) * area / (l0^2 + l1^2 + l2^2) == 2 * sqrt(3) * area2 / denom
+    let q = safe_div(f32_mul(f32_mul(2.0, SQRT_3), area2_3d), denom);
+    f32_clamp(q, 0.0, 1.0)
+}
+
+#[inline]
+fn interp_vec3(a: Vec3, b: Vec3, c: Vec3, w0: f32, w1: f32, w2: f32) -> Vec3 {
+    Vec3 {
+        x: f32_add(f32_add(f32_mul(a.x, w0), f32_mul(b.x, w1)), f32_mul(c.x, w2)),
+        y: f32_add(f32_add(f32_mul(a.y, w0), f32_mul(b.y, w1)), f32_mul(c.y, w2)),
+        z: f32_add(f32_add(f32_mul(a.z, w0), f32_mul(b.z, w1)), f32_mul(c.z, w2)),
+    }
+}
+
+#[inline]
+fn interp_vec2(a: Vec2, b: Vec2, c: Vec2, w0: f32, w1: f32, w2: f32) -> Vec2 {
+    Vec2 {
+        u: f32_add(f32_add(f32_mul(a.u, w0), f32_mul(b.u, w1)), f32_mul(c.u, w2)),
+        v: f32_add(f32_add(f32_mul(a.v, w0), f32_mul(b.v, w1)), f32_mul(c.v, w2)),
+    }
+}
+
+#[inline]
+fn vertex_normal(mesh: &Mesh, idx: usize, fallback: Vec3) -> Vec3 {
+    if idx < mesh.normals.len() {
+        let n = mesh.normals[idx];
+        if vec3_is_finite(n) {
+            return vec3_normalize_or(n, fallback);
+        }
+    }
+    fallback
+}
+
+#[inline]
+fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height).and_then(|px| px.checked_mul(3))
+}
+
+fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8) -> Framebuffer {
+    let pixel_count = match width.checked_mul(height) {
+        Some(n) => n,
+        None => {
+            return Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let byte_len = match pixel_count.checked_mul(3) {
+        Some(n) => n,
+        None => {
+            return Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
+    let mut i: usize = 0;
+    while i < pixel_count {
+        pixels.push(r);
+        pixels.push(g);
+        pixels.push(b);
+        i += 1;
+    }
+    Framebuffer {
+        width,
+        height,
+        pixels,
+    }
+}
+
+fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> PreparedScene {
+    let width = config.width;
+    let height = config.height;
+    let ssaa: usize = if config.ssaa >= 2 { 2 } else { 1 };
+    let tile_size: usize = if config.tile_size < 8 { 8 } else { config.tile_size };
+    let tiles_x = if width == 0 { 0 } else { (width - 1) / tile_size + 1 };
+    let tiles_y = if height == 0 { 0 } else { (height - 1) / tile_size + 1 };
+    let tile_count = tiles_x.saturating_mul(tiles_y);
+
+    let mut tile_bins: Vec<Vec<usize>> = Vec::with_capacity(tile_count);
+    let mut bi: usize = 0;
+    while bi < tile_count {
+        tile_bins.push(Vec::new());
+        bi += 1;
+    }
+
+    let safe_near = f32_max(if camera.near.is_finite() { camera.near } else { 0.01 }, 1.0e-4);
+    let safe_far = f32_max(
+        if camera.far.is_finite() { camera.far } else { 100.0 },
+        f32_add(safe_near, 1.0e-3),
+    );
+    let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
+    let view = mat4_look_at(camera.eye, camera.target, camera.up);
+    let proj = mat4_perspective(camera.fov_y_deg, aspect, safe_near, safe_far);
+    let vp = mat4_mul(&proj, &view);
+
+    let ss_w = width.saturating_mul(ssaa);
+    let ss_h = height.saturating_mul(ssaa);
+    let ss_w_f = usize_to_f32(ss_w);
+    let ss_h_f = usize_to_f32(ss_h);
+    let tile_ss = tile_size.saturating_mul(ssaa);
+
+    let vlen = mesh.positions.len();
+    let tlen = mesh.triangles.len();
+    let mut tris: Vec<PreparedTri> = Vec::with_capacity(tlen);
+
+    if ss_w == 0 || ss_h == 0 || tile_ss == 0 || tiles_x == 0 || tiles_y == 0 {
+        return PreparedScene {
+            width,
+            height,
+            ssaa,
+            tile_size,
+            tiles_x,
+            tiles_y,
+            camera_eye: camera.eye,
+            near: safe_near,
+            far: safe_far,
+            tris,
+            tile_bins,
+        };
+    }
+
+    let max_ss_x = ss_w - 1;
+    let max_ss_y = ss_h - 1;
+
+    let mut ti: usize = 0;
+    while ti < tlen {
+        let tri = mesh.triangles[ti];
+        if tri.i0 >= vlen || tri.i1 >= vlen || tri.i2 >= vlen {
+            ti += 1;
+            continue;
+        }
+        let p0 = mesh.positions[tri.i0];
+        let p1 = mesh.positions[tri.i1];
+        let p2 = mesh.positions[tri.i2];
+        if !vec3_is_finite(p0) || !vec3_is_finite(p1) || !vec3_is_finite(p2) {
+            ti += 1;
+            continue;
+        }
+
+        let cross = vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0));
+        let area2_3d = vec3_len(cross);
+        if !area2_3d.is_finite() || f32_le(area2_3d, 1.0e-12) {
+            ti += 1;
+            continue;
+        }
+        let face_normal = vec3_normalize_or(cross, vec3(0.0, 1.0, 0.0));
+        let tri_quality = compute_tri_quality(p0, p1, p2, area2_3d);
+
+        let c0 = mat4_mul_vec4(&vp, Vec4 { x: p0.x, y: p0.y, z: p0.z, w: 1.0 });
+        let c1 = mat4_mul_vec4(&vp, Vec4 { x: p1.x, y: p1.y, z: p1.z, w: 1.0 });
+        let c2 = mat4_mul_vec4(&vp, Vec4 { x: p2.x, y: p2.y, z: p2.z, w: 1.0 });
+
+        if !c0.w.is_finite()
+            || !c1.w.is_finite()
+            || !c2.w.is_finite()
+            || f32_le(c0.w, NEAR_CLIP_W_MIN)
+            || f32_le(c1.w, NEAR_CLIP_W_MIN)
+            || f32_le(c2.w, NEAR_CLIP_W_MIN)
+        {
+            ti += 1;
+            continue;
+        }
+
+        let inv_w0 = safe_div(1.0, c0.w);
+        let inv_w1 = safe_div(1.0, c1.w);
+        let inv_w2 = safe_div(1.0, c2.w);
+
+        let ndc_x0 = f32_mul(c0.x, inv_w0);
+        let ndc_y0 = f32_mul(c0.y, inv_w0);
+        let ndc_z0 = f32_mul(c0.z, inv_w0);
+        let ndc_x1 = f32_mul(c1.x, inv_w1);
+        let ndc_y1 = f32_mul(c1.y, inv_w1);
+        let ndc_z1 = f32_mul(c1.z, inv_w1);
+        let ndc_x2 = f32_mul(c2.x, inv_w2);
+        let ndc_y2 = f32_mul(c2.y, inv_w2);
+        let ndc_z2 = f32_mul(c2.z, inv_w2);
+
+        if !ndc_x0.is_finite()
+            || !ndc_y0.is_finite()
+            || !ndc_z0.is_finite()
+            || !ndc_x1.is_finite()
+            || !ndc_y1.is_finite()
+            || !ndc_z1.is_finite()
+            || !ndc_x2.is_finite()
+            || !ndc_y2.is_finite()
+            || !ndc_z2.is_finite()
+        {
+            ti += 1;
+            continue;
+        }
+
+        if (f32_lt(ndc_z0, 0.0) && f32_lt(ndc_z1, 0.0) && f32_lt(ndc_z2, 0.0))
+            || (f32_gt(ndc_z0, 1.0) && f32_gt(ndc_z1, 1.0) && f32_gt(ndc_z2, 1.0))
+        {
+            ti += 1;
+            continue;
+        }
+
+        // Flip Y so world +Y maps upward on the framebuffer (row 0 at top).
+        let sx0 = f32_mul(f32_add(f32_mul(ndc_x0, 0.5), 0.5), ss_w_f);
+        let sy0 = f32_mul(f32_sub(1.0, f32_add(f32_mul(ndc_y0, 0.5), 0.5)), ss_h_f);
+        let sx1 = f32_mul(f32_add(f32_mul(ndc_x1, 0.5), 0.5), ss_w_f);
+        let sy1 = f32_mul(f32_sub(1.0, f32_add(f32_mul(ndc_y1, 0.5), 0.5)), ss_h_f);
+        let sx2 = f32_mul(f32_add(f32_mul(ndc_x2, 0.5), 0.5), ss_w_f);
+        let sy2 = f32_mul(f32_sub(1.0, f32_add(f32_mul(ndc_y2, 0.5), 0.5)), ss_h_f);
+
+        let area = edge_fn(sx0, sy0, sx1, sy1, sx2, sy2);
+        if !area.is_finite() || area == 0.0 {
+            ti += 1;
+            continue;
+        }
+        // With Y flipped downward, CCW front-facing triangles have negative signed area.
+        let front_facing = f32_lt(area, 0.0);
+
+        let min_sx = f32_min(f32_min(sx0, sx1), sx2);
+        let max_sx = f32_max(f32_max(sx0, sx1), sx2);
+        let min_sy = f32_min(f32_min(sy0, sy1), sy2);
+        let max_sy = f32_max(f32_max(sy0, sy1), sy2);
+
+        if f32_lt(max_sx, 0.0)
+            || f32_lt(max_sy, 0.0)
+            || f32_ge(min_sx, ss_w_f)
+            || f32_ge(min_sy, ss_h_f)
+        {
+            ti += 1;
+            continue;
+        }
+
+        let bb_min_x = f32_to_usize_sat(safe_floor(f32_max(f32_sub(min_sx, 1.0), 0.0)));
+        let bb_min_y = f32_to_usize_sat(safe_floor(f32_max(f32_sub(min_sy, 1.0), 0.0)));
+        let raw_max_x = f32_to_usize_sat(safe_ceil(f32_max(f32_add(max_sx, 1.0), 0.0)));
+        let raw_max_y = f32_to_usize_sat(safe_ceil(f32_max(f32_add(max_sy, 1.0), 0.0)));
+        let bb_max_x = if raw_max_x < max_ss_x { raw_max_x } else { max_ss_x };
+        let bb_max_y = if raw_max_y < max_ss_y { raw_max_y } else { max_ss_y };
+
+        if bb_min_x > bb_max_x || bb_min_y > bb_max_y {
+            ti += 1;
+            continue;
+        }
+
+        let n0 = vertex_normal(mesh, tri.i0, face_normal);
+        let n1 = vertex_normal(mesh, tri.i1, face_normal);
+        let n2 = vertex_normal(mesh, tri.i2, face_normal);
+
+        let prepared_idx = tris.len();
+        tris.push(PreparedTri {
+            p0,
+            p1,
+            p2,
+            n0,
+            n1,
+            n2,
+            uv0: tri.uv0,
+            uv1: tri.uv1,
+            uv2: tri.uv2,
+            face_normal,
+            sx0,
+            sy0,
+            sx1,
+            sy1,
+            sx2,
+            sy2,
+            inv_w0,
+            inv_w1,
+            inv_w2,
+            w0: c0.w,
+            w1: c1.w,
+            w2: c2.w,
+            area,
+            front_facing,
+            face_id: ti,
+            tri_quality,
+            bb_min_x,
+            bb_min_y,
+            bb_max_x,
+            bb_max_y,
+        });
+
+        let max_tx = tiles_x - 1;
+        let max_ty = tiles_y - 1;
+        let tx0 = {
+            let v = bb_min_x / tile_ss;
+            if v < max_tx { v } else { max_tx }
+        };
+        let tx1 = {
+            let v = bb_max_x / tile_ss;
+            if v < max_tx { v } else { max_tx }
+        };
+        let ty0 = {
+            let v = bb_min_y / tile_ss;
+            if v < max_ty { v } else { max_ty }
+        };
+        let ty1 = {
+            let v = bb_max_y / tile_ss;
+            if v < max_ty { v } else { max_ty }
+        };
+
+        let mut ty = ty0;
+        while ty <= ty1 {
+            let row_base = ty * tiles_x;
+            let mut tx = tx0;
+            while tx <= tx1 {
+                let bin_idx = row_base + tx;
+                if bin_idx < tile_bins.len() {
+                    tile_bins[bin_idx].push(prepared_idx);
+                }
+                tx += 1;
+            }
+            ty += 1;
+        }
+
+        ti += 1;
+    }
+
+    PreparedScene {
+        width,
+        height,
+        ssaa,
+        tile_size,
+        tiles_x,
+        tiles_y,
+        camera_eye: camera.eye,
+        near: safe_near,
+        far: safe_far,
+        tris,
+        tile_bins,
+    }
+}
+
+fn rasterize_tile(
+    scene: &PreparedScene,
+    program: &Program,
+    config: &RenderConfig,
+    tile_idx: usize,
+) -> TileOutput {
+    if scene.tiles_x == 0 || tile_idx >= scene.tile_bins.len() {
+        return TileOutput {
+            x0: 0,
+            y0: 0,
+            tw: 0,
+            th: 0,
+            pixels: Vec::new(),
+        };
+    }
+
+    let tx = tile_idx % scene.tiles_x;
+    let ty = tile_idx / scene.tiles_x;
+    let x0 = tx * scene.tile_size;
+    let y0 = ty * scene.tile_size;
+    if x0 >= scene.width || y0 >= scene.height {
+        return TileOutput {
+            x0: 0,
+            y0: 0,
+            tw: 0,
+            th: 0,
+            pixels: Vec::new(),
+        };
+    }
+    let rem_w = scene.width - x0;
+    let rem_h = scene.height - y0;
+    let tw = if scene.tile_size < rem_w { scene.tile_size } else { rem_w };
+    let th = if scene.tile_size < rem_h { scene.tile_size } else { rem_h };
+
+    let ssaa = scene.ssaa;
+    let ss_tw = tw.saturating_mul(ssaa);
+    let ss_th = th.saturating_mul(ssaa);
+    let ss_count = ss_tw.saturating_mul(ss_th);
+    let ss_bytes = ss_count.saturating_mul(3);
+
+    let mut color: Vec<u8> = Vec::with_capacity(ss_bytes);
+    let mut ci: usize = 0;
+    while ci < ss_count {
+        color.push(config.bg_r);
+        color.push(config.bg_g);
+        color.push(config.bg_b);
+        ci += 1;
+    }
+
+    let mut zbuf: Vec<f32> = Vec::with_capacity(ss_count);
+    zbuf.resize(ss_count, 2.0);
+
+    let ss_x0 = x0.saturating_mul(ssaa);
+    let ss_y0 = y0.saturating_mul(ssaa);
+    let ss_x1 = ss_x0.saturating_add(ss_tw);
+    let ss_y1 = ss_y0.saturating_add(ss_th);
+    let depth_span = f32_max(f32_sub(scene.far, scene.near), 1.0e-4);
+
+    let bin = &scene.tile_bins[tile_idx];
+    let mut bi: usize = 0;
+    while bi < bin.len() {
+        let tri_idx = bin[bi];
+        bi += 1;
+        if tri_idx >= scene.tris.len() {
+            continue;
+        }
+        let tri = scene.tris[tri_idx];
+
+        let rx0 = if tri.bb_min_x > ss_x0 { tri.bb_min_x } else { ss_x0 };
+        let ry0 = if tri.bb_min_y > ss_y0 { tri.bb_min_y } else { ss_y0 };
+        let max_rx_excl = tri.bb_max_x.saturating_add(1);
+        let max_ry_excl = tri.bb_max_y.saturating_add(1);
+        let rx1 = if max_rx_excl < ss_x1 { max_rx_excl } else { ss_x1 };
+        let ry1 = if max_ry_excl < ss_y1 { max_ry_excl } else { ss_y1 };
+
+        let mut py = ry0;
+        while py < ry1 {
+            let ly = py - ss_y0;
+            let sample_y = f32_add(usize_to_f32(py), 0.5);
+            let mut px = rx0;
+            while px < rx1 {
+                let lx = px - ss_x0;
+                let sample_x = f32_add(usize_to_f32(px), 0.5);
+
+                let e0 = edge_fn(tri.sx1, tri.sy1, tri.sx2, tri.sy2, sample_x, sample_y);
+                let e1 = edge_fn(tri.sx2, tri.sy2, tri.sx0, tri.sy0, sample_x, sample_y);
+                let e2 = edge_fn(tri.sx0, tri.sy0, tri.sx1, tri.sy1, sample_x, sample_y);
+
+                let b0 = safe_div(e0, tri.area);
+                let b1 = safe_div(e1, tri.area);
+                let b2 = safe_div(e2, tri.area);
+
+                if f32_ge(b0, EDGE_EPS) && f32_ge(b1, EDGE_EPS) && f32_ge(b2, EDGE_EPS) {
+                    let cb0 = f32_clamp(b0, 0.0, 1.0);
+                    let cb1 = f32_clamp(b1, 0.0, 1.0);
+                    let cb2 = f32_clamp(b2, 0.0, 1.0);
+
+                    let denom = f32_add(
+                        f32_add(f32_mul(cb0, tri.inv_w0), f32_mul(cb1, tri.inv_w1)),
+                        f32_mul(cb2, tri.inv_w2),
+                    );
+                    let (pc0, pc1, pc2, frag_w) = if denom.is_finite() && f32_gt(denom, 1.0e-12) {
+                        (
+                            safe_div(f32_mul(cb0, tri.inv_w0), denom),
+                            safe_div(f32_mul(cb1, tri.inv_w1), denom),
+                            safe_div(f32_mul(cb2, tri.inv_w2), denom),
+                            safe_div(1.0, denom),
+                        )
+                    } else {
+                        let w_aff = f32_add(
+                            f32_add(f32_mul(cb0, tri.w0), f32_mul(cb1, tri.w1)),
+                            f32_mul(cb2, tri.w2),
+                        );
+                        (cb0, cb1, cb2, w_aff)
+                    };
+
+                    let depth = safe_div(f32_sub(frag_w, scene.near), depth_span);
+                    let local_idx = ly * ss_tw + lx;
+                    if depth.is_finite()
+                        && f32_ge(depth, 0.0)
+                        && f32_le(depth, 1.0)
+                        && local_idx < zbuf.len()
+                        && f32_lt(depth, zbuf[local_idx])
+                    {
+                        zbuf[local_idx] = depth;
+                        let pos = interp_vec3(tri.p0, tri.p1, tri.p2, pc0, pc1, pc2);
+                        let raw_n = interp_vec3(tri.n0, tri.n1, tri.n2, pc0, pc1, pc2);
+                        let normal = vec3_normalize_or(raw_n, tri.face_normal);
+                        let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
+                        let view_dir = vec3_normalize_or(
+                            vec3_sub(scene.camera_eye, pos),
+                            vec3(0.0, 0.0, 1.0),
+                        );
+
+                        let ctx = FragCtx {
+                            pos_x: pos.x,
+                            pos_y: pos.y,
+                            pos_z: pos.z,
+                            normal_x: normal.x,
+                            normal_y: normal.y,
+                            normal_z: normal.z,
+                            face_normal_x: tri.face_normal.x,
+                            face_normal_y: tri.face_normal.y,
+                            face_normal_z: tri.face_normal.z,
+                            view_dir_x: view_dir.x,
+                            view_dir_y: view_dir.y,
+                            view_dir_z: view_dir.z,
+                            uv_x: uv.u,
+                            uv_y: uv.v,
+                            bary_x: pc0,
+                            bary_y: pc1,
+                            bary_z: pc2,
+                            depth,
+                            front_facing: tri.front_facing,
+                            face_id: usize_to_f32(tri.face_id),
+                            tri_quality: tri.tri_quality,
+                        };
+                        let rgb = eval_vm(program, &ctx);
+                        let base = local_idx * 3;
+                        if base + 2 < color.len() {
+                            color[base] = f32_to_u8_color(rgb.r);
+                            color[base + 1] = f32_to_u8_color(rgb.g);
+                            color[base + 2] = f32_to_u8_color(rgb.b);
+                        }
+                    }
+                }
+
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+
+    if ssaa == 1 {
+        return TileOutput {
+            x0,
+            y0,
+            tw,
+            th,
+            pixels: color,
+        };
+    }
+
+    let out_bytes = tw.saturating_mul(th).saturating_mul(3);
+    let mut downsampled: Vec<u8> = Vec::with_capacity(out_bytes);
+    let mut oy: usize = 0;
+    while oy < th {
+        let sy_a = oy * 2;
+        let sy_b = sy_a + 1;
+        let mut ox: usize = 0;
+        while ox < tw {
+            let sx_a = ox * 2;
+            let sx_b = sx_a + 1;
+            let i0 = (sy_a * ss_tw + sx_a) * 3;
+            let i1 = (sy_a * ss_tw + sx_b) * 3;
+            let i2 = (sy_b * ss_tw + sx_a) * 3;
+            let i3 = (sy_b * ss_tw + sx_b) * 3;
+            if i3 + 2 < color.len() {
+                let r_sum = (color[i0] as u32)
+                    + (color[i1] as u32)
+                    + (color[i2] as u32)
+                    + (color[i3] as u32)
+                    + 2;
+                let g_sum = (color[i0 + 1] as u32)
+                    + (color[i1 + 1] as u32)
+                    + (color[i2 + 1] as u32)
+                    + (color[i3 + 1] as u32)
+                    + 2;
+                let b_sum = (color[i0 + 2] as u32)
+                    + (color[i1 + 2] as u32)
+                    + (color[i2 + 2] as u32)
+                    + (color[i3 + 2] as u32)
+                    + 2;
+                downsampled.push((r_sum / 4) as u8);
+                downsampled.push((g_sum / 4) as u8);
+                downsampled.push((b_sum / 4) as u8);
+            } else {
+                downsampled.push(config.bg_r);
+                downsampled.push(config.bg_g);
+                downsampled.push(config.bg_b);
+            }
+            ox += 1;
+        }
+        oy += 1;
+    }
+
+    TileOutput {
+        x0,
+        y0,
+        tw,
+        th,
+        pixels: downsampled,
+    }
+}
+
+fn render_tile_range(
+    scene: &PreparedScene,
+    program: &Program,
+    config: &RenderConfig,
+    start_tile: usize,
+    end_tile: usize,
+    workers: usize,
+) -> Vec<TileOutput> {
+    let count = end_tile.saturating_sub(start_tile);
+    if workers <= 1 || count <= 1 {
+        let mut out: Vec<TileOutput> = Vec::with_capacity(count);
+        let mut tid = start_tile;
+        while tid < end_tile {
+            out.push(rasterize_tile(scene, program, config, tid));
+            tid += 1;
+        }
+        return out;
+    }
+
+    let mid_tile = start_tile + count / 2;
+    let left_workers = workers / 2;
+    let right_workers = workers - left_workers;
+    let (mut left_out, mut right_out) = thread::join(
+        move || render_tile_range(scene, program, config, start_tile, mid_tile, left_workers),
+        move || render_tile_range(scene, program, config, mid_tile, end_tile, right_workers),
+    );
+    left_out.append(&mut right_out);
+    left_out
+}
+
+fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput) {
+    let mut ly: usize = 0;
+    while ly < tile.th {
+        let gy = tile.y0.saturating_add(ly);
+        if gy < fb.height {
+            let mut lx: usize = 0;
+            while lx < tile.tw {
+                let gx = tile.x0.saturating_add(lx);
+                if gx < fb.width {
+                    let src = (ly * tile.tw + lx) * 3;
+                    let dst = (gy * fb.width + gx) * 3;
+                    if src + 2 < tile.pixels.len() && dst + 2 < fb.pixels.len() {
+                        fb.pixels[dst] = tile.pixels[src];
+                        fb.pixels[dst + 1] = tile.pixels[src + 1];
+                        fb.pixels[dst + 2] = tile.pixels[src + 2];
+                    }
+                }
+                lx += 1;
+            }
+        }
+        ly += 1;
+    }
+}
+
+fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: usize) {
+    let mut sy: usize = 0;
+    while sy < src.height {
+        let gy = dst_y0.saturating_add(sy);
+        if gy < fb.height {
+            let mut sx: usize = 0;
+            while sx < src.width {
+                let gx = dst_x0.saturating_add(sx);
+                if gx < fb.width {
+                    let si = (sy * src.width + sx) * 3;
+                    let di = (gy * fb.width + gx) * 3;
+                    if si + 2 < src.pixels.len() && di + 2 < fb.pixels.len() {
+                        fb.pixels[di] = src.pixels[si];
+                        fb.pixels[di + 1] = src.pixels[si + 1];
+                        fb.pixels[di + 2] = src.pixels[si + 2];
+                    }
+                }
+                sx += 1;
+            }
+        }
+        sy += 1;
+    }
+}
+
+pub fn render_with_camera(
+    mesh: &Mesh,
+    program: &Program,
+    camera: &Camera,
+    config: &RenderConfig,
+) -> Framebuffer {
+    if config.width == 0 || config.height == 0 {
+        return Framebuffer {
+            width: config.width,
+            height: config.height,
+            pixels: Vec::new(),
+        };
+    }
+    if checked_rgb_len(config.width, config.height).is_none() {
+        return Framebuffer {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
+
+    let scene = prepare_scene(mesh, camera, config);
+    let total_tiles = scene.tile_bins.len();
+    let workers = if config.threads > 1 && total_tiles > 1 {
+        if config.threads < total_tiles {
+            config.threads
+        } else {
+            total_tiles
+        }
+    } else {
+        1
+    };
+
+    let tiles = render_tile_range(&scene, program, config, 0, total_tiles, workers);
+    let mut fb = fill_framebuffer(config.width, config.height, config.bg_r, config.bg_g, config.bg_b);
+    let mut i: usize = 0;
+    while i < tiles.len() {
+        blit_tile(&mut fb, &tiles[i]);
+        i += 1;
+    }
+    fb
+}
+
+fn render_quadrant(
+    mesh: &Mesh,
+    stats: &MeshStats,
+    program: &Program,
+    base: &RenderConfig,
+    width: usize,
+    height: usize,
+    yaw_deg: f32,
+    pitch_deg: f32,
+) -> Framebuffer {
+    let sub_cfg = RenderConfig {
+        width,
+        height,
+        tile_size: base.tile_size,
+        ssaa: base.ssaa,
+        threads: base.threads,
+        yaw_deg,
+        pitch_deg,
+        fov_y_deg: base.fov_y_deg,
+        layout: ViewLayout::Single,
+        bg_r: base.bg_r,
+        bg_g: base.bg_g,
+        bg_b: base.bg_b,
+    };
+    let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
+    let cam = auto_frame_camera(stats, aspect, yaw_deg, pitch_deg, base.fov_y_deg);
+    render_with_camera(mesh, program, &cam, &sub_cfg)
+}
+
+pub fn render(
+    mesh: &Mesh,
+    stats: &MeshStats,
+    program: &Program,
+    config: &RenderConfig,
+) -> Framebuffer {
+    if config.width == 0 || config.height == 0 {
+        return Framebuffer {
+            width: config.width,
+            height: config.height,
+            pixels: Vec::new(),
+        };
+    }
+    if checked_rgb_len(config.width, config.height).is_none() {
+        return Framebuffer {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
+
+    match config.layout {
+        ViewLayout::Single => {
+            let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
+            let cam = auto_frame_camera(
+                stats,
+                aspect,
+                config.yaw_deg,
+                config.pitch_deg,
+                config.fov_y_deg,
+            );
+            render_with_camera(mesh, program, &cam, config)
+        }
+        ViewLayout::FourView => {
+            if config.width < 3 || config.height < 3 {
+                let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
+                let cam = auto_frame_camera(
+                    stats,
+                    aspect,
+                    config.yaw_deg,
+                    config.pitch_deg,
+                    config.fov_y_deg,
+                );
+                return render_with_camera(mesh, program, &cam, config);
+            }
+
+            let mid_x = config.width / 2;
+            let mid_y = config.height / 2;
+            let left_w = mid_x;
+            let right_w = config.width - mid_x - 1;
+            let top_h = mid_y;
+            let bottom_h = config.height - mid_y - 1;
+
+            let mut fb = fill_framebuffer(
+                config.width,
+                config.height,
+                DIVIDER_R,
+                DIVIDER_G,
+                DIVIDER_B,
+            );
+
+            // Top-left: Front, Top-right: Iso, Bottom-left: Back, Bottom-right: Top.
+            let front = render_quadrant(mesh, stats, program, config, left_w, top_h, 0.0, 0.0);
+            let iso = render_quadrant(mesh, stats, program, config, right_w, top_h, 35.0, 25.0);
+            let back = render_quadrant(mesh, stats, program, config, left_w, bottom_h, 180.0, 0.0);
+            let top = render_quadrant(mesh, stats, program, config, right_w, bottom_h, 0.0, 85.0);
+
+            blit_region(&mut fb, &front, 0, 0);
+            blit_region(&mut fb, &iso, mid_x + 1, 0);
+            blit_region(&mut fb, &back, 0, mid_y + 1);
+            blit_region(&mut fb, &top, mid_x + 1, mid_y + 1);
+            fb
+        }
+    }
+}

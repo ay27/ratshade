@@ -1,0 +1,322 @@
+//! Unit tests for the pure Rattle RGB8 PNG encoder.
+
+use crate::checksum::{Adler32, Crc32};
+use crate::{EncodeError, encode_rgb_png};
+
+const PNG_SIG: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+
+fn assert_bytes_eq(actual: &[u8], expected: &[u8]) {
+    assert!(actual.len() == expected.len());
+    let mut i: usize = 0;
+    while i < actual.len() {
+        assert!(actual[i] == expected[i]);
+        i += 1;
+    }
+}
+
+fn read_u32_be(bytes: &[u8], offset: usize) -> u32 {
+    u32::from_be_bytes([
+        bytes[offset],
+        bytes[offset + 1],
+        bytes[offset + 2],
+        bytes[offset + 3],
+    ])
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> u16 {
+    u16::from_le_bytes([bytes[offset], bytes[offset + 1]])
+}
+
+fn crc32_of(bytes: &[u8]) -> u32 {
+    let mut crc = Crc32::new();
+    crc.update(bytes);
+    crc.finish()
+}
+
+fn adler32_of(bytes: &[u8]) -> u32 {
+    let mut adler = Adler32::new();
+    adler.update(bytes);
+    adler.finish()
+}
+
+fn assert_png_framing_and_extract_zlib(
+    png: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+) -> (Vec<u8>, u32) {
+    assert!(png.len() >= 8 + 25 + 12 + 12);
+    assert_bytes_eq(&png[0..8], &PNG_SIG);
+
+    // IHDR chunk: length=13, type="IHDR", 13-byte payload, 4-byte CRC.
+    assert!(read_u32_be(png, 8) == 13);
+    assert_bytes_eq(&png[12..16], b"IHDR");
+    assert!(read_u32_be(png, 16) == expected_width);
+    assert!(read_u32_be(png, 20) == expected_height);
+    assert!(png[24] == 8); // bit depth
+    assert!(png[25] == 2); // RGB color type
+    assert!(png[26] == 0); // compression method
+    assert!(png[27] == 0); // filter method
+    assert!(png[28] == 0); // interlace method
+    assert!(read_u32_be(png, 29) == crc32_of(&png[12..29]));
+
+    // IDAT chunk starts at offset 33.
+    let idat_len = read_u32_be(png, 33) as usize;
+    assert_bytes_eq(&png[37..41], b"IDAT");
+    let idat_data_start: usize = 41;
+    let idat_data_end = idat_data_start + idat_len;
+    assert!(idat_data_end + 4 + 12 == png.len());
+    let idat_crc = read_u32_be(png, idat_data_end);
+    assert!(idat_crc == crc32_of(&png[37..idat_data_end]));
+
+    // IEND chunk follows IDAT CRC.
+    let iend_start = idat_data_end + 4;
+    assert!(read_u32_be(png, iend_start) == 0);
+    assert_bytes_eq(&png[iend_start + 4..iend_start + 8], b"IEND");
+    assert!(read_u32_be(png, iend_start + 8) == 0xAE42_6082);
+
+    let mut zlib = Vec::with_capacity(idat_len);
+    zlib.extend_from_slice(&png[idat_data_start..idat_data_end]);
+    (zlib, idat_crc)
+}
+
+fn decode_stored_zlib(zlib: &[u8]) -> (Vec<u8>, Vec<u16>, u32) {
+    assert!(zlib.len() >= 6);
+    assert!(zlib[0] == 0x78 && zlib[1] == 0x01);
+    assert!(((zlib[0] as u16) * 256 + (zlib[1] as u16)) % 31 == 0);
+
+    let payload_limit = zlib.len() - 4;
+    let mut pos: usize = 2;
+    let mut raw = Vec::new();
+    let mut block_lens = Vec::new();
+    let mut saw_final = false;
+
+    while pos < payload_limit {
+        let hdr = zlib[pos];
+        assert!(hdr == 0x00 || hdr == 0x01);
+        assert!(pos + 5 <= payload_limit);
+        let len = read_u16_le(zlib, pos + 1);
+        let nlen = read_u16_le(zlib, pos + 3);
+        assert!(nlen == !len);
+        let len_usize = len as usize;
+        pos += 5;
+        assert!(pos + len_usize <= payload_limit);
+        raw.extend_from_slice(&zlib[pos..pos + len_usize]);
+        block_lens.push(len);
+        pos += len_usize;
+        if hdr == 0x01 {
+            saw_final = true;
+            break;
+        }
+    }
+
+    assert!(saw_final);
+    assert!(pos == payload_limit);
+    let stored_adler = read_u32_be(zlib, payload_limit);
+    assert!(stored_adler == adler32_of(&raw));
+    (raw, block_lens, stored_adler)
+}
+
+fn assert_filtered_scanlines(width: usize, height: usize, raw: &[u8], rgb: &[u8]) {
+    let row_bytes = width * 3;
+    let stride = row_bytes + 1;
+    assert!(raw.len() == height * stride);
+    assert!(rgb.len() == height * row_bytes);
+
+    let mut y: usize = 0;
+    while y < height {
+        let raw_row = y * stride;
+        let rgb_row = y * row_bytes;
+        assert!(raw[raw_row] == 0);
+        assert_bytes_eq(&raw[raw_row + 1..raw_row + stride], &rgb[rgb_row..rgb_row + row_bytes]);
+        y += 1;
+    }
+}
+
+#[test]
+fn crc32_and_adler32_vectors() {
+    assert!(crc32_of(b"123456789") == 0xCBF4_3926);
+    assert!(crc32_of(b"IEND") == 0xAE42_6082);
+    assert!(adler32_of(b"") == 1);
+    assert!(adler32_of(b"Wikipedia") == 0x11E6_0398);
+
+    // Cross ADLER_NMAX (5552) to verify deferred modulo matches byte-by-byte updates.
+    let mut big = Vec::with_capacity(6000);
+    let mut inc = Adler32::new();
+    let mut i: usize = 0;
+    while i < 6000 {
+        big.push(0xFF);
+        inc.update_byte(0xFF);
+        i += 1;
+    }
+    let batched = adler32_of(&big);
+    assert!(batched == 0xA497_59EA);
+    assert!(inc.finish() == 0xA497_59EA);
+}
+
+#[test]
+fn encode_1x1_red_exact_bytes() {
+    let rgb: [u8; 3] = [255, 0, 0];
+    let png = match encode_rgb_png(1, 1, &rgb) {
+        Ok(bytes) => bytes,
+        Err(_) => panic!(),
+    };
+    let expected: [u8; 72] = [
+        // PNG signature
+        137, 80, 78, 71, 13, 10, 26, 10,
+        // IHDR (len=13, 1x1, 8-bit RGB, CRC=0x907753DE)
+        0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1, 8, 2, 0, 0, 0, 144, 119, 83, 222,
+        // IDAT (len=15, zlib=[0x78,0x01], stored BFINAL=1 LEN=4 NLEN=0xFFFB,
+        //       scanline=[0,255,0,0], Adler32=0x03010100, CRC=0x8D1DE582)
+        0, 0, 0, 15, 73, 68, 65, 84, 120, 1, 1, 4, 0, 251, 255, 0, 255, 0, 0, 3, 1, 1, 0, 141, 29,
+        229, 130,
+        // IEND (len=0, CRC=0xAE426082)
+        0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+    ];
+    assert_bytes_eq(&png, &expected);
+
+    let (zlib, idat_crc) = assert_png_framing_and_extract_zlib(&png, 1, 1);
+    assert!(idat_crc == 0x8D1D_E582);
+    let (raw, blocks, adler) = decode_stored_zlib(&zlib);
+    assert!(blocks.len() == 1);
+    assert!(blocks[0] == 4);
+    assert!(adler == 0x0301_0100);
+    assert_filtered_scanlines(1, 1, &raw, &rgb);
+}
+
+#[test]
+fn encode_4x3_gradient_round_trip() {
+    let w: u32 = 4;
+    let h: u32 = 3;
+    let mut rgb = Vec::with_capacity(36);
+    let mut y: u32 = 0;
+    while y < h {
+        let mut x: u32 = 0;
+        while x < w {
+            rgb.push(((x * 80) & 0xFF) as u8);
+            rgb.push(((y * 100) & 0xFF) as u8);
+            rgb.push((((x + y) * 40) & 0xFF) as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    let png = match encode_rgb_png(w, h, &rgb) {
+        Ok(bytes) => bytes,
+        Err(_) => panic!(),
+    };
+    assert!(png.len() == 107);
+    let (zlib, idat_crc) = assert_png_framing_and_extract_zlib(&png, w, h);
+    assert!(zlib.len() == 50);
+    assert!(idat_crc == 0x40C0_4817);
+    let (raw, blocks, adler) = decode_stored_zlib(&zlib);
+    assert!(blocks.len() == 1);
+    assert!(blocks[0] == 39);
+    assert!(adler == 0xD79F_0F01);
+    assert_filtered_scanlines(w as usize, h as usize, &raw, &rgb);
+}
+
+#[test]
+fn encode_multi_block_stored_deflate() {
+    // 200x120 RGB8 => 120 * (1 + 600) = 72,120 raw filtered bytes (> 65,535),
+    // splitting mid-scanline into two stored DEFLATE blocks (65,535 + 6,585).
+    let w: u32 = 200;
+    let h: u32 = 120;
+    let mut rgb = Vec::with_capacity(72000);
+    let mut y: u32 = 0;
+    while y < h {
+        let mut x: u32 = 0;
+        while x < w {
+            rgb.push(((x * 3 + y * 5) & 0xFF) as u8);
+            rgb.push((((x * 7) ^ (y * 11)) & 0xFF) as u8);
+            rgb.push(((x + y * 13) & 0xFF) as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    let png = match encode_rgb_png(w, h, &rgb) {
+        Ok(bytes) => bytes,
+        Err(_) => panic!(),
+    };
+    assert!(png.len() == 72193);
+    let (zlib, idat_crc) = assert_png_framing_and_extract_zlib(&png, w, h);
+    assert!(zlib.len() == 72136);
+    assert!(idat_crc == 0x37BF_559A);
+    let (raw, blocks, adler) = decode_stored_zlib(&zlib);
+    assert!(blocks.len() == 2);
+    assert!(blocks[0] == 65535);
+    assert!(blocks[1] == 6585);
+    assert!(adler == 0x02C7_9C16);
+    assert_filtered_scanlines(w as usize, h as usize, &raw, &rgb);
+}
+
+#[test]
+fn encode_exact_single_block_boundary() {
+    // 28x771 RGB8 => 771 * (1 + 84) = 65,535 raw filtered bytes (exact max stored block).
+    let w: u32 = 28;
+    let h: u32 = 771;
+    let mut rgb = Vec::with_capacity(64764);
+    let mut y: u32 = 0;
+    while y < h {
+        let mut x: u32 = 0;
+        while x < w {
+            rgb.push(((x * 9 + y) & 0xFF) as u8);
+            rgb.push(((y * 3) & 0xFF) as u8);
+            rgb.push(((x * 17 + y * 2) & 0xFF) as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    let png = match encode_rgb_png(w, h, &rgb) {
+        Ok(bytes) => bytes,
+        Err(_) => panic!(),
+    };
+    assert!(png.len() == 65603);
+    let (zlib, idat_crc) = assert_png_framing_and_extract_zlib(&png, w, h);
+    assert!(zlib.len() == 65546);
+    assert!(idat_crc == 0xC604_08A6);
+    let (raw, blocks, adler) = decode_stored_zlib(&zlib);
+    assert!(blocks.len() == 1);
+    assert!(blocks[0] == 65535);
+    assert!(adler == 0x455E_D878);
+    assert_filtered_scanlines(w as usize, h as usize, &raw, &rgb);
+}
+
+#[test]
+fn encode_invalid_dimensions_and_buffer_mismatch() {
+    let empty: [u8; 0] = [];
+    let two_bytes: [u8; 2] = [1, 2];
+    let four_bytes: [u8; 4] = [1, 2, 3, 4];
+    let eleven_bytes: [u8; 11] = [0; 11];
+
+    assert!(matches!(encode_rgb_png(0, 1, &empty), Err(EncodeError::InvalidDimensions)));
+    assert!(matches!(encode_rgb_png(1, 0, &empty), Err(EncodeError::InvalidDimensions)));
+    assert!(matches!(encode_rgb_png(0, 0, &empty), Err(EncodeError::InvalidDimensions)));
+    assert!(matches!(
+        encode_rgb_png(0x8000_0000, 1, &empty),
+        Err(EncodeError::InvalidDimensions)
+    ));
+    assert!(matches!(
+        encode_rgb_png(1, 0x8000_0000, &empty),
+        Err(EncodeError::InvalidDimensions)
+    ));
+    assert!(matches!(
+        encode_rgb_png(u32::MAX, u32::MAX, &empty),
+        Err(EncodeError::InvalidDimensions)
+    ));
+
+    assert!(matches!(encode_rgb_png(1, 1, &empty), Err(EncodeError::BufferSizeMismatch)));
+    assert!(matches!(
+        encode_rgb_png(1, 1, &two_bytes),
+        Err(EncodeError::BufferSizeMismatch)
+    ));
+    assert!(matches!(
+        encode_rgb_png(1, 1, &four_bytes),
+        Err(EncodeError::BufferSizeMismatch)
+    ));
+    assert!(matches!(
+        encode_rgb_png(2, 2, &eleven_bytes),
+        Err(EncodeError::BufferSizeMismatch)
+    ));
+}

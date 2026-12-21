@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_binary")
+load("@rattle//bazel:rules.bzl", "rattle_binary", "rattle_test")
 
 rattle_binary(
     name = "ratshade",
@@ -23,4 +23,11 @@ rattle_binary(
         "//crates/shader_dsl",
         "@rattle//library/std",
     ],
+)
+
+rattle_test(
+    name = "cli_test",
+    size = "small",
+    crate = ":ratshade",
+    proved = False,
 )

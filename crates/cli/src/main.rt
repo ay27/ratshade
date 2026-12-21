@@ -1,7 +1,224 @@
-//! CLI entry point for ratshade (Phase 0 scaffold).
+//! CLI entry point for `ratshade`.
 
 #![dialect(Rust)]
 
+mod args;
+mod presets;
+mod stats_json;
+
+#[cfg(test)]
+mod tests;
+
+use std::io::Write;
+
+use args::CliAction;
+use mesh_io::{Mesh, ParseError};
+use png_out::EncodeError;
+use rasterizer::RenderConfig;
+use shader_dsl::CompileError;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MeshFormat {
+    Obj,
+    Ply,
+}
+
+fn has_ext_ignore_ascii_case(path: &str, ext: &str) -> bool {
+    let pb = path.as_bytes();
+    let eb = ext.as_bytes();
+    if pb.len() < eb.len() {
+        return false;
+    }
+    let tail = &pb[pb.len() - eb.len()..];
+    tail.eq_ignore_ascii_case(eb)
+}
+
+fn has_ply_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 3 {
+        return false;
+    }
+    if bytes[0] != b'p' || bytes[1] != b'l' || bytes[2] != b'y' {
+        return false;
+    }
+    if bytes.len() == 3 {
+        return true;
+    }
+    let next = bytes[3];
+    next == b'\n' || next == b'\r' || next == b' ' || next == b'\t'
+}
+
+/// Detects mesh format by case-insensitive `.obj`/`.ply` extension, falling back to `ply` magic.
+pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
+    if has_ext_ignore_ascii_case(path, ".ply") {
+        MeshFormat::Ply
+    } else if has_ext_ignore_ascii_case(path, ".obj") {
+        MeshFormat::Obj
+    } else if has_ply_magic(bytes) {
+        MeshFormat::Ply
+    } else {
+        MeshFormat::Obj
+    }
+}
+
+fn parse_error_msg(err: ParseError) -> &'static str {
+    match err {
+        ParseError::EmptyInput => "empty mesh input",
+        ParseError::UnsupportedFormat => "unsupported mesh format",
+        ParseError::InvalidHeader => "invalid mesh header",
+        ParseError::MalformedData => "malformed mesh data",
+    }
+}
+
+fn compile_error_msg(err: CompileError) -> &'static str {
+    match err {
+        CompileError::LexError => "shader lexical error",
+        CompileError::ParseError => "shader parse error",
+        CompileError::TypeError => "shader type error",
+    }
+}
+
+fn encode_error_msg(err: EncodeError) -> &'static str {
+    match err {
+        EncodeError::InvalidDimensions => "invalid PNG dimensions",
+        EncodeError::BufferSizeMismatch => "PNG RGB buffer size mismatch",
+    }
+}
+
+fn parse_mesh(path: &str, bytes: &[u8]) -> Result<Mesh, String> {
+    let result = match detect_format(path, bytes) {
+        MeshFormat::Obj => mesh_io::parse_obj(bytes),
+        MeshFormat::Ply => mesh_io::parse_ply(bytes),
+    };
+    match result {
+        Ok(mesh) => Ok(mesh),
+        Err(err) => Err(format!("failed to parse mesh '{path}': {}", parse_error_msg(err))),
+    }
+}
+
+fn collect_args() -> Result<Vec<String>, String> {
+    let mut iter = std::env::args();
+    let _ = iter.next_bytes();
+    let mut out: Vec<String> = Vec::new();
+    while let Some(raw) = iter.next_bytes() {
+        match std::str::from_utf8(raw) {
+            Ok(s) => out.push(String::from(s)),
+            Err(_) => return Err(String::from("command-line argument is not valid UTF-8")),
+        }
+    }
+    Ok(out)
+}
+
+fn run(raw_args: &[String]) -> Result<(), String> {
+    let action = args::parse_args(raw_args)?;
+    let opts = match action {
+        CliAction::Help => {
+            print!("{}", args::help_text());
+            return Ok(());
+        }
+        CliAction::ListPresets => {
+            let mut i: usize = 0;
+            while i < presets::PRESET_NAMES.len() {
+                println!("{}", presets::PRESET_NAMES[i]);
+                i += 1;
+            }
+            return Ok(());
+        }
+        CliAction::Run(o) => o,
+    };
+
+    let mesh_bytes = match std::fs::read(opts.input.as_str()) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
+    };
+    let mesh = parse_mesh(opts.input.as_str(), mesh_bytes.as_slice())?;
+    let stats = mesh_io::compute_stats(&mesh);
+
+    let owned_shader: Vec<u8>;
+    let shader_src: &[u8] = match presets::lookup_preset(opts.shader.as_str()) {
+        Some(preset) => preset,
+        None => {
+            owned_shader = match std::fs::read(opts.shader.as_str()) {
+                Ok(b) => b,
+                Err(e) => return Err(format!("failed to read shader '{}': {e}", opts.shader)),
+            };
+            owned_shader.as_slice()
+        }
+    };
+
+    let program = match shader_dsl::parse_and_compile(shader_src) {
+        Ok(p) => p,
+        Err(err) => {
+            return Err(format!(
+                "failed to compile shader '{}': {}",
+                opts.shader,
+                compile_error_msg(err)
+            ));
+        }
+    };
+
+    let mut config = RenderConfig::default_single(opts.width, opts.height);
+    config.layout = opts.views.to_layout();
+    config.ssaa = opts.ssaa;
+    config.threads = args::resolve_threads(opts.threads);
+    if let Some(yaw) = opts.yaw_deg {
+        config.yaw_deg = yaw;
+    }
+    if let Some(pitch) = opts.pitch_deg {
+        config.pitch_deg = pitch;
+    }
+    if let Some(fov) = opts.fov_y_deg {
+        config.fov_y_deg = fov;
+    }
+
+    let fb = rasterizer::render(&mesh, &stats, &program, &config);
+    if fb.width == 0
+        || fb.height == 0
+        || fb.width > (u32::MAX as usize)
+        || fb.height > (u32::MAX as usize)
+    {
+        return Err(format!(
+            "renderer returned invalid dimensions: {}x{}",
+            fb.width, fb.height
+        ));
+    }
+
+    let png = match png_out::encode_rgb_png(fb.width as u32, fb.height as u32, fb.pixels.as_slice()) {
+        Ok(b) => b,
+        Err(err) => return Err(format!("failed to encode PNG: {}", encode_error_msg(err))),
+    };
+
+    if opts.out_path.as_str() == "-" {
+        let mut stdout = std::io::stdout();
+        if let Err(e) = stdout.write_all(png.as_slice()) {
+            return Err(format!("failed to write PNG to stdout: {e}"));
+        }
+        if let Err(e) = stdout.flush() {
+            return Err(format!("failed to flush stdout: {e}"));
+        }
+    } else if let Err(e) = std::fs::write(opts.out_path.as_str(), png.as_slice()) {
+        return Err(format!("failed to write PNG '{}': {e}", opts.out_path));
+    }
+
+    if let Some(ref stats_path) = opts.stats_json_path {
+        let json = stats_json::format_stats_json(&stats);
+        if let Err(e) = std::fs::write(stats_path.as_str(), json.as_bytes()) {
+            return Err(format!("failed to write stats JSON '{}': {e}", stats_path));
+        }
+    }
+
+    Ok(())
+}
+
 fn main() {
-    println!("ratshade v0.1.0 (Phase 0 scaffold)");
+    let raw_args = match collect_args() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("ratshade: error: {msg}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(msg) = run(raw_args.as_slice()) {
+        eprintln!("ratshade: error: {msg}");
+        std::process::exit(1);
+    }
 }

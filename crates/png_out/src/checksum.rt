@@ -1,0 +1,97 @@
+//! IEEE 802.3 CRC-32 (PNG chunks) and Adler-32 (zlib trailer) checksums.
+
+const ADLER_MOD: u32 = 65521;
+// Largest count of 0xFF bytes that can be added to max reduced (s1, s2)
+// without overflowing u32: 65520 * 5553 + 255 * 5552 * 5553 / 2 = 4_294_690_200.
+const ADLER_NMAX: usize = 5552;
+
+// 16-entry half-byte (nibble) lookup table for reflected polynomial 0xEDB8_8320.
+const CRC32_NIBBLE_TABLE: [u32; 16] = [
+    0x0000_0000,
+    0x1DB7_1064,
+    0x3B6E_20C8,
+    0x26D9_30AC,
+    0x76DC_4190,
+    0x6B6B_51F4,
+    0x4DB2_6158,
+    0x5005_713C,
+    0xEDB8_8320,
+    0xF00F_9344,
+    0xD6D6_A3E8,
+    0xCB61_B38C,
+    0x9B64_C2B0,
+    0x86D3_D2D4,
+    0xA00A_E278,
+    0xBDBD_F21C,
+];
+
+#[derive(Clone, Copy, Drop)]
+pub struct Crc32 {
+    state: u32,
+}
+
+impl Crc32 {
+    pub fn new() -> Crc32 {
+        Crc32 { state: 0xFFFF_FFFF }
+    }
+
+    pub fn update_byte(&mut self, byte: u8) {
+        let low_idx = ((self.state ^ (byte as u32)) & 0x0F) as usize;
+        self.state = (self.state >> 4) ^ CRC32_NIBBLE_TABLE[low_idx];
+        let high_idx = ((self.state ^ ((byte >> 4) as u32)) & 0x0F) as usize;
+        self.state = (self.state >> 4) ^ CRC32_NIBBLE_TABLE[high_idx];
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        let mut i: usize = 0;
+        while i < data.len() {
+            self.update_byte(data[i]);
+            i += 1;
+        }
+    }
+
+    pub fn finish(self) -> u32 {
+        !self.state
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Adler32 {
+    s1: u32,
+    s2: u32,
+}
+
+impl Adler32 {
+    pub fn new() -> Adler32 {
+        Adler32 { s1: 1, s2: 0 }
+    }
+
+    pub fn update_byte(&mut self, byte: u8) {
+        self.s1 = self.s1.wrapping_add(byte as u32) % ADLER_MOD;
+        self.s2 = self.s2.wrapping_add(self.s1) % ADLER_MOD;
+    }
+
+    pub fn update(&mut self, data: &[u8]) {
+        let mut s1 = self.s1;
+        let mut s2 = self.s2;
+        let mut pos: usize = 0;
+        while pos < data.len() {
+            let remaining = data.len() - pos;
+            let chunk = if remaining < ADLER_NMAX { remaining } else { ADLER_NMAX };
+            let end = pos + chunk;
+            while pos < end {
+                s1 = s1.wrapping_add(data[pos] as u32);
+                s2 = s2.wrapping_add(s1);
+                pos += 1;
+            }
+            s1 = s1 % ADLER_MOD;
+            s2 = s2 % ADLER_MOD;
+        }
+        self.s1 = s1;
+        self.s2 = s2;
+    }
+
+    pub fn finish(self) -> u32 {
+        (self.s2 << 16) | self.s1
+    }
+}

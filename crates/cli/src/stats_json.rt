@@ -1,0 +1,30 @@
+//! Deterministic zero-dependency JSON formatter for `mesh_io::MeshStats`.
+
+use mesh_io::MeshStats;
+
+fn format_json_f32(v: f32) -> String {
+    if !v.is_finite() || v == 0.0 {
+        String::from("0.0")
+    } else {
+        format!("{v}")
+    }
+}
+
+/// Formats mesh topology statistics and bounding box as deterministic JSON.
+/// Non-finite floats and `-0.0` are normalized to `0.0` so output is always valid JSON.
+pub fn format_stats_json(stats: &MeshStats) -> String {
+    let min_x = format_json_f32(stats.bbox_min.x);
+    let min_y = format_json_f32(stats.bbox_min.y);
+    let min_z = format_json_f32(stats.bbox_min.z);
+    let max_x = format_json_f32(stats.bbox_max.x);
+    let max_y = format_json_f32(stats.bbox_max.y);
+    let max_z = format_json_f32(stats.bbox_max.z);
+    format!(
+        "{{\n  \"vertex_count\": {},\n  \"triangle_count\": {},\n  \"degenerate_triangles\": {},\n  \"boundary_edges\": {},\n  \"non_manifold_edges\": {},\n  \"bbox_min\": [{min_x}, {min_y}, {min_z}],\n  \"bbox_max\": [{max_x}, {max_y}, {max_z}]\n}}\n",
+        stats.vertex_count,
+        stats.triangle_count,
+        stats.degenerate_triangles,
+        stats.boundary_edges,
+        stats.non_manifold_edges,
+    )
+}

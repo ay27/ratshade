@@ -1,4 +1,4 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "rasterizer",
@@ -8,4 +8,11 @@ rattle_library(
         "//crates/shader_dsl",
         "@rattle//library/std",
     ],
+)
+
+rattle_test(
+    name = "rasterizer_test",
+    size = "small",
+    crate = ":rasterizer",
+    proved = False,
 )

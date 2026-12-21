@@ -1,0 +1,305 @@
+//! Command-line argument parsing and validation for `ratshade`.
+
+use rasterizer::ViewLayout;
+
+pub const DEFAULT_OUT: &str = "out.png";
+pub const DEFAULT_SHADER: &str = "clay";
+pub const DEFAULT_WIDTH: usize = 800;
+pub const DEFAULT_HEIGHT: usize = 600;
+pub const MAX_DIMENSION: usize = 8192;
+pub const MAX_AUTO_THREADS: usize = 64;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ViewMode {
+    Single,
+    FourView,
+}
+
+impl ViewMode {
+    pub fn to_layout(self) -> ViewLayout {
+        match self {
+            ViewMode::Single => ViewLayout::Single,
+            ViewMode::FourView => ViewLayout::FourView,
+        }
+    }
+}
+
+pub struct CliOptions {
+    pub input: String,
+    pub out_path: String,
+    pub shader: String,
+    pub width: usize,
+    pub height: usize,
+    pub views: ViewMode,
+    pub ssaa: usize,
+    pub threads: usize,
+    pub yaw_deg: Option<f32>,
+    pub pitch_deg: Option<f32>,
+    pub fov_y_deg: Option<f32>,
+    pub stats_json_path: Option<String>,
+}
+
+pub enum CliAction {
+    Run(CliOptions),
+    Help,
+    ListPresets,
+}
+
+pub fn help_text() -> &'static str {
+    "Usage: ratshade [OPTIONS] <input.obj|input.ply>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: clay)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_strict_usize(s: &str, flag: &str) -> Result<usize, String> {
+    if !is_ascii_digits(s) {
+        return Err(format!("invalid integer for {flag}: '{s}'"));
+    }
+    match s.parse::<usize>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!("integer out of range for {flag}: '{s}'")),
+    }
+}
+
+fn parse_finite_f32(s: &str, flag: &str) -> Result<f32, String> {
+    let val = match s.parse::<f32>() {
+        Ok(v) => v,
+        Err(_) => return Err(format!("invalid float for {flag}: '{s}'")),
+    };
+    if !val.is_finite() {
+        return Err(format!("non-finite float for {flag}: '{s}'"));
+    }
+    Ok(val)
+}
+
+pub fn parse_size(s: &str) -> Result<(usize, usize), String> {
+    let pair = match s.split_once('x') {
+        Some(p) => p,
+        None => match s.split_once('X') {
+            Some(p) => p,
+            None => return Err(format!("invalid --size '{s}': expected WxH (e.g. 1024x1024)")),
+        },
+    };
+    let w = parse_strict_usize(pair.0, "--size")?;
+    let h = parse_strict_usize(pair.1, "--size")?;
+    if w == 0 || h == 0 || w > MAX_DIMENSION || h > MAX_DIMENSION {
+        return Err(format!(
+            "invalid --size '{s}': width and height must be in 1..={MAX_DIMENSION}"
+        ));
+    }
+    Ok((w, h))
+}
+
+/// Resolves `--threads` where `0` means auto-detect capped at `MAX_AUTO_THREADS`.
+pub fn resolve_threads(requested: usize) -> usize {
+    if requested >= 1 {
+        return requested;
+    }
+    match std::thread::available_parallelism() {
+        Ok(n) => {
+            let count = n.get();
+            if count < 1 {
+                1
+            } else if count > MAX_AUTO_THREADS {
+                MAX_AUTO_THREADS
+            } else {
+                count
+            }
+        }
+        Err(_) => 1,
+    }
+}
+
+fn take_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    inline: Option<&'a str>,
+    flag: &str,
+) -> Result<&'a str, String> {
+    if let Some(v) = inline {
+        return Ok(v);
+    }
+    if *idx + 1 >= args.len() {
+        return Err(format!("missing value for {flag}"));
+    }
+    *idx += 1;
+    Ok(args[*idx].as_str())
+}
+
+fn split_long_option<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
+    if arg.starts_with("--") && arg != "--" {
+        match arg.split_once('=') {
+            Some((k, v)) => (k, Some(v)),
+            None => (arg, None),
+        }
+    } else {
+        (arg, None)
+    }
+}
+
+/// Parses command-line arguments (excluding argv[0]).
+pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
+    let mut input: Option<String> = None;
+    let mut out_path = String::from(DEFAULT_OUT);
+    let mut shader = String::from(DEFAULT_SHADER);
+    let mut width: usize = DEFAULT_WIDTH;
+    let mut height: usize = DEFAULT_HEIGHT;
+    let mut views = ViewMode::Single;
+    let mut ssaa: usize = 1;
+    let mut threads: usize = 0;
+    let mut yaw_deg: Option<f32> = None;
+    let mut pitch_deg: Option<f32> = None;
+    let mut fov_y_deg: Option<f32> = None;
+    let mut stats_json_path: Option<String> = None;
+    let mut positional_only = false;
+
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if positional_only {
+            if input.is_some() {
+                return Err(format!("unexpected extra positional argument: '{arg}'"));
+            }
+            if arg.is_empty() {
+                return Err(String::from("input path must not be empty"));
+            }
+            input = Some(String::from(arg));
+            i += 1;
+            continue;
+        }
+
+        if arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            "--list-presets" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::ListPresets);
+            }
+            "-o" | "--out" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(format!("value for {flag} must not be empty"));
+                }
+                out_path = String::from(val);
+            }
+            "-s" | "--shader" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(format!("value for {flag} must not be empty"));
+                }
+                shader = String::from(val);
+            }
+            "--size" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let dims = parse_size(val)?;
+                width = dims.0;
+                height = dims.1;
+            }
+            "--views" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                match val {
+                    "1" => views = ViewMode::Single,
+                    "4" => views = ViewMode::FourView,
+                    _ => return Err(format!("invalid --views '{val}': expected 1 or 4")),
+                }
+            }
+            "--ssaa" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                match val {
+                    "1" => ssaa = 1,
+                    "2" => ssaa = 2,
+                    _ => return Err(format!("invalid --ssaa '{val}': expected 1 or 2")),
+                }
+            }
+            "--threads" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                threads = parse_strict_usize(val, "--threads")?;
+            }
+            "--yaw" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                yaw_deg = Some(parse_finite_f32(val, "--yaw")?);
+            }
+            "--pitch" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                pitch_deg = Some(parse_finite_f32(val, "--pitch")?);
+            }
+            "--fov" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let fov = parse_finite_f32(val, "--fov")?;
+                if !(fov > 1.0 && fov < 179.0) {
+                    return Err(format!(
+                        "invalid --fov '{val}': expected degrees strictly between 1 and 179"
+                    ));
+                }
+                fov_y_deg = Some(fov);
+            }
+            "--stats-json" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(String::from("value for --stats-json must not be empty"));
+                }
+                stats_json_path = Some(String::from(val));
+            }
+            _ => {
+                if arg.starts_with('-') && arg != "-" {
+                    return Err(format!("unknown option: '{arg}'"));
+                }
+                if input.is_some() {
+                    return Err(format!("unexpected extra positional argument: '{arg}'"));
+                }
+                if arg.is_empty() {
+                    return Err(String::from("input path must not be empty"));
+                }
+                input = Some(String::from(arg));
+            }
+        }
+        i += 1;
+    }
+
+    let input_path = match input {
+        Some(p) => p,
+        None => return Err(String::from("missing input mesh path (.obj or .ply); try --help")),
+    };
+
+    Ok(CliAction::Run(CliOptions {
+        input: input_path,
+        out_path,
+        shader,
+        width,
+        height,
+        views,
+        ssaa,
+        threads,
+        yaw_deg,
+        pitch_deg,
+        fov_y_deg,
+        stats_json_path,
+    }))
+}

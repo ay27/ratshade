@@ -1,0 +1,141 @@
+//! Camera types, render configuration, and bounding-sphere auto-framing.
+
+use mesh_io::{MeshStats, Vec3};
+
+use crate::math::{
+    deg_to_rad, f32_add, f32_clamp, f32_gt, f32_le, f32_lt, f32_max, f32_min, f32_mul, f32_sub,
+    safe_cos, safe_div, safe_sin, safe_sqrt, safe_tan, vec3, vec3_add, vec3_is_finite, vec3_len,
+    vec3_scale, vec3_sub, vec3_zero,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+pub enum ViewLayout {
+    Single,
+    FourView,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Camera {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct RenderConfig {
+    pub width: usize,
+    pub height: usize,
+    pub tile_size: usize,
+    pub ssaa: usize,
+    pub threads: usize,
+    pub yaw_deg: f32,
+    pub pitch_deg: f32,
+    pub fov_y_deg: f32,
+    pub layout: ViewLayout,
+    pub bg_r: u8,
+    pub bg_g: u8,
+    pub bg_b: u8,
+}
+
+impl RenderConfig {
+    pub fn default_single(width: usize, height: usize) -> RenderConfig {
+        RenderConfig {
+            width,
+            height,
+            tile_size: 32,
+            ssaa: 1,
+            threads: 1,
+            yaw_deg: 35.0,
+            pitch_deg: 25.0,
+            fov_y_deg: 45.0,
+            layout: ViewLayout::Single,
+            bg_r: 24,
+            bg_g: 26,
+            bg_b: 32,
+        }
+    }
+}
+
+/// Frames the bounding sphere of `stats` at roughly 75% of the limiting viewport axis.
+///
+/// Empty, single-point, or non-finite bounding boxes fall back cleanly to a unit
+/// sphere centered at the origin so `eye`, `near`, and `far` are always valid.
+pub fn auto_frame_camera(
+    stats: &MeshStats,
+    aspect: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    fov_y_deg: f32,
+) -> Camera {
+    let valid_bbox = stats.vertex_count > 0
+        && vec3_is_finite(stats.bbox_min)
+        && vec3_is_finite(stats.bbox_max)
+        && f32_le(stats.bbox_min.x, stats.bbox_max.x)
+        && f32_le(stats.bbox_min.y, stats.bbox_max.y)
+        && f32_le(stats.bbox_min.z, stats.bbox_max.z);
+
+    let (target, radius) = if valid_bbox {
+        let center = vec3_scale(vec3_add(stats.bbox_min, stats.bbox_max), 0.5);
+        let half = vec3_scale(vec3_sub(stats.bbox_max, stats.bbox_min), 0.5);
+        let raw_r = vec3_len(half);
+        let r = if !raw_r.is_finite() || f32_le(raw_r, 1.0e-4) {
+            1.0
+        } else {
+            raw_r
+        };
+        if vec3_is_finite(center) {
+            (center, r)
+        } else {
+            (vec3_zero(), 1.0)
+        }
+    } else {
+        (vec3_zero(), 1.0)
+    };
+
+    let safe_fov = f32_clamp(if fov_y_deg.is_finite() { fov_y_deg } else { 45.0 }, 5.0, 170.0);
+    let safe_aspect = f32_clamp(if aspect.is_finite() { aspect } else { 1.0 }, 0.01, 100.0);
+    let safe_yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
+    let safe_pitch = f32_clamp(if pitch_deg.is_finite() { pitch_deg } else { 0.0 }, -89.0, 89.0);
+
+    let half_fov_y = f32_mul(deg_to_rad(safe_fov), 0.5);
+    let sin_y = f32_max(safe_sin(half_fov_y), 0.05);
+    let tan_y = f32_max(safe_tan(half_fov_y), 0.05);
+    let tan_x = f32_mul(tan_y, safe_aspect);
+    let sin_x = f32_max(safe_div(tan_x, safe_sqrt(f32_add(1.0, f32_mul(tan_x, tan_x)))), 0.05);
+    let eff_sin = f32_min(sin_y, sin_x);
+
+    let dist_raw = safe_div(radius, f32_mul(0.75, eff_sin));
+    let dist = f32_max(dist_raw, f32_mul(radius, 1.25));
+
+    let yaw = deg_to_rad(safe_yaw);
+    let pitch = deg_to_rad(safe_pitch);
+    let cos_p = safe_cos(pitch);
+    let dir = vec3(
+        f32_mul(safe_sin(yaw), cos_p),
+        safe_sin(pitch),
+        f32_mul(safe_cos(yaw), cos_p),
+    );
+    let eye = vec3_add(target, vec3_scale(dir, dist));
+
+    let min_near = f32_max(f32_mul(radius, 0.02), 1.0e-3);
+    let tight_near = f32_sub(dist, f32_mul(radius, 1.5));
+    let near = f32_max(if f32_gt(tight_near, min_near) { tight_near } else { min_near }, 1.0e-3);
+    let far_cand = f32_add(dist, f32_mul(radius, 2.5));
+    let far = if f32_lt(far_cand, f32_add(near, 1.0)) {
+        f32_add(near, 1.0)
+    } else {
+        far_cand
+    };
+
+    Camera {
+        eye,
+        target,
+        up: vec3(0.0, 1.0, 0.0),
+        fov_y_deg: safe_fov,
+        near,
+        far,
+    }
+}

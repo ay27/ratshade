@@ -1,7 +1,14 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "png_out",
     proved = False,
     deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "png_out_test",
+    size = "small",
+    crate = ":png_out",
+    proved = False,
 )

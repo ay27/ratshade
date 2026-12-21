@@ -2,18 +2,198 @@
 
 #![targets("x86_64-linux")]
 
+mod checksum;
+
+#[cfg(test)]
+mod tests;
+
+use checksum::{Adler32, Crc32};
+
+const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
+const PNG_MAX_U31: u32 = 0x7FFF_FFFF;
+const PNG_MAX_CHUNK_LEN: usize = 0x7FFF_FFFF;
+const IHDR_DATA_LEN: usize = 13;
+const MAX_STORED_BLOCK: usize = 65535;
+const ZLIB_HEADER: [u8; 2] = [0x78, 0x01];
+const IEND_CHUNK: [u8; 12] = [
+    0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
+];
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
 pub enum EncodeError {
     InvalidDimensions,
     BufferSizeMismatch,
 }
 
+fn push_with_crc(out: &mut Vec<u8>, crc: &mut Crc32, bytes: &[u8]) {
+    out.extend_from_slice(bytes);
+    crc.update(bytes);
+}
+
+fn write_ihdr(out: &mut Vec<u8>, width: u32, height: u32) {
+    let len_bytes = (IHDR_DATA_LEN as u32).to_be_bytes();
+    out.extend_from_slice(&len_bytes);
+
+    let mut crc = Crc32::new();
+    push_with_crc(out, &mut crc, b"IHDR");
+    let w = width.to_be_bytes();
+    let h = height.to_be_bytes();
+    let ihdr = [
+        w[0], w[1], w[2], w[3], h[0], h[1], h[2], h[3],
+        8, // bit_depth: 8 bits per channel
+        2, // color_type: truecolor RGB
+        0, // compression: zlib/DEFLATE
+        0, // filter: adaptive filtering
+        0, // interlace: none
+    ];
+    push_with_crc(out, &mut crc, &ihdr);
+    out.extend_from_slice(&crc.finish().to_be_bytes());
+}
+
+fn write_idat(
+    out: &mut Vec<u8>,
+    height: usize,
+    row_bytes: usize,
+    stride: usize,
+    raw_len: usize,
+    idat_len: u32,
+    rgb: &[u8],
+) {
+    out.extend_from_slice(&idat_len.to_be_bytes());
+
+    let mut crc = Crc32::new();
+    let mut adler = Adler32::new();
+
+    push_with_crc(out, &mut crc, b"IDAT");
+    push_with_crc(out, &mut crc, &ZLIB_HEADER);
+
+    let mut remaining_total = raw_len;
+    let mut row: usize = 0;
+    // col == 0 emits the scanline filter byte (0); col in 1..=row_bytes emits RGB data.
+    let mut col: usize = 0;
+
+    while remaining_total > 0 {
+        let block_len = if remaining_total < MAX_STORED_BLOCK {
+            remaining_total
+        } else {
+            MAX_STORED_BLOCK
+        };
+        let is_last = remaining_total == block_len;
+        let bfinal: u8 = if is_last { 0x01 } else { 0x00 };
+        let len_u16 = block_len as u16;
+        let nlen_u16 = !len_u16;
+        let len_bytes = len_u16.to_le_bytes();
+        let nlen_bytes = nlen_u16.to_le_bytes();
+        let block_header = [
+            bfinal,
+            len_bytes[0],
+            len_bytes[1],
+            nlen_bytes[0],
+            nlen_bytes[1],
+        ];
+        push_with_crc(out, &mut crc, &block_header);
+
+        let mut block_rem = block_len;
+        while block_rem > 0 && row < height {
+            if col == 0 {
+                let filter_byte: u8 = 0;
+                out.push(filter_byte);
+                crc.update_byte(filter_byte);
+                adler.update_byte(filter_byte);
+                col = 1;
+                block_rem -= 1;
+            } else {
+                let rgb_col = col - 1;
+                let row_rem = row_bytes - rgb_col;
+                let take = if block_rem < row_rem { block_rem } else { row_rem };
+                let start = row * row_bytes + rgb_col;
+                let end = start + take;
+                let slice = &rgb[start..end];
+                out.extend_from_slice(slice);
+                crc.update(slice);
+                adler.update(slice);
+                col += take;
+                block_rem -= take;
+                if col == stride {
+                    col = 0;
+                    row += 1;
+                }
+            }
+        }
+        remaining_total -= block_len;
+    }
+
+    let adler_bytes = adler.finish().to_be_bytes();
+    push_with_crc(out, &mut crc, &adler_bytes);
+    out.extend_from_slice(&crc.finish().to_be_bytes());
+}
+
+fn write_iend(out: &mut Vec<u8>) {
+    out.extend_from_slice(&IEND_CHUNK);
+}
+
+/// Encodes an RGB8 pixel buffer (row-major, 3 bytes per pixel) into a PNG byte vector.
 pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, EncodeError> {
-    if width == 0 || height == 0 {
+    if width == 0 || height == 0 || width > PNG_MAX_U31 || height > PNG_MAX_U31 {
         return Err(EncodeError::InvalidDimensions);
     }
-    let expected = (width as usize) * (height as usize) * 3;
+    let w = width as usize;
+    let h = height as usize;
+
+    let row_bytes = match w.checked_mul(3) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+    let expected = match row_bytes.checked_mul(h) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
     if rgb.len() != expected {
         return Err(EncodeError::BufferSizeMismatch);
     }
-    Ok(Vec::new())
+
+    let stride = match row_bytes.checked_add(1) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+    let raw_len = match stride.checked_mul(h) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+    let block_count = (raw_len - 1) / MAX_STORED_BLOCK + 1;
+    let block_overhead = match block_count.checked_mul(5) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+    let idat_len_usize = match raw_len
+        .checked_add(block_overhead)
+        .and_then(|v| v.checked_add(6)) // 2-byte zlib header + 4-byte Adler-32
+    {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+    if idat_len_usize > PNG_MAX_CHUNK_LEN {
+        return Err(EncodeError::InvalidDimensions);
+    }
+
+    // 8 (sig) + 25 (IHDR) + 12 (IDAT framing) + 12 (IEND) = 57 bytes fixed overhead.
+    let total_len = match idat_len_usize.checked_add(57) {
+        Some(v) => v,
+        None => return Err(EncodeError::InvalidDimensions),
+    };
+
+    let mut out = Vec::with_capacity(total_len);
+    out.extend_from_slice(&PNG_SIGNATURE);
+    write_ihdr(&mut out, width, height);
+    write_idat(
+        &mut out,
+        h,
+        row_bytes,
+        stride,
+        raw_len,
+        idat_len_usize as u32,
+        rgb,
+    );
+    write_iend(&mut out);
+    Ok(out)
 }

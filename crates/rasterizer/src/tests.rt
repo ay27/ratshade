@@ -1,0 +1,305 @@
+//! Unit tests for auto-framing, shader rendering, occlusion, SSAA, threads, and four-view.
+
+use mesh_io::{Mesh, MeshStats, Triangle, Vec2, Vec3, compute_stats};
+use shader_dsl::{Program, parse_and_compile};
+
+use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera};
+use crate::tile::{Framebuffer, render, render_with_camera};
+
+const CLAY_RSL: &[u8] = b"\
+let key_dir = normalize(vec3(0.55, 0.78, 0.45));\n\
+let fill_dir = normalize(vec3(-0.70, 0.25, 0.55));\n\
+let rim_dir = normalize(vec3(-0.20, 0.45, -0.85));\n\
+let n = normalize(normal);\n\
+let v = normalize(view_dir);\n\
+let key = clamp(dot(n, key_dir), 0.0, 1.0);\n\
+let fill = clamp(dot(n, fill_dir), 0.0, 1.0);\n\
+let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);\n\
+let base = vec3(0.76, 0.77, 0.79);\n\
+let shaded = base * (0.18 + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;\n\
+clamp(shaded, 0.0, 1.0)\n";
+
+const BACKFACE_RSL: &[u8] = b"\
+let key_dir = normalize(vec3(0.50, 0.75, 0.60));\n\
+let n = normalize(face_normal);\n\
+let ndl = clamp(abs(dot(n, key_dir)), 0.0, 1.0);\n\
+let edge = wireframe(bary, 0.9);\n\
+let tone = if front_facing {\n\
+    vec3(0.24, 0.56, 0.86) * (0.35 + 0.65 * ndl)\n\
+} else {\n\
+    vec3(0.92, 0.18, 0.16) * (0.45 + 0.55 * ndl)\n\
+};\n\
+mix(tone, vec3(0.05, 0.06, 0.08), edge * 0.35)\n";
+
+const NORMAL_RSL: &[u8] = b"\
+let n = normalize(normal);\n\
+clamp(n * 0.5 + vec3(0.5, 0.5, 0.5), 0.0, 1.0)\n";
+
+const DEPTH_COLOR_RSL: &[u8] = b"\
+if pos.z > -0.5 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }\n";
+
+fn compile_shader(src: &[u8]) -> Program {
+    match parse_and_compile(src) {
+        Ok(p) => p,
+        Err(_) => panic!("shader failed to compile"),
+    }
+}
+
+fn push_quad(
+    tris: &mut Vec<Triangle>,
+    a: usize,
+    b: usize,
+    c: usize,
+    d: usize,
+) {
+    let uv00 = Vec2 { u: 0.0, v: 0.0 };
+    let uv10 = Vec2 { u: 1.0, v: 0.0 };
+    let uv11 = Vec2 { u: 1.0, v: 1.0 };
+    let uv01 = Vec2 { u: 0.0, v: 1.0 };
+    tris.push(Triangle {
+        i0: a,
+        i1: b,
+        i2: c,
+        uv0: uv00,
+        uv1: uv10,
+        uv2: uv11,
+    });
+    tris.push(Triangle {
+        i0: a,
+        i1: c,
+        i2: d,
+        uv0: uv00,
+        uv1: uv11,
+        uv2: uv01,
+    });
+}
+
+fn make_unit_cube() -> Mesh {
+    let mut positions: Vec<Vec3> = Vec::with_capacity(8);
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+    positions.push(Vec3 { x: 1.0, y: 0.0, z: 1.0 });
+    positions.push(Vec3 { x: 1.0, y: 1.0, z: 1.0 });
+    positions.push(Vec3 { x: 0.0, y: 1.0, z: 1.0 });
+
+    let mut triangles: Vec<Triangle> = Vec::with_capacity(12);
+    // Front (+Z), Back (-Z), Right (+X), Left (-X), Top (+Y), Bottom (-Y) with CCW outward winding.
+    push_quad(&mut triangles, 4, 5, 6, 7);
+    push_quad(&mut triangles, 1, 0, 3, 2);
+    push_quad(&mut triangles, 5, 1, 2, 6);
+    push_quad(&mut triangles, 0, 4, 7, 3);
+    push_quad(&mut triangles, 7, 6, 2, 3);
+    push_quad(&mut triangles, 0, 1, 5, 4);
+
+    // Leave normals empty to exercise geometric face-normal fallback cleanly.
+    Mesh {
+        positions,
+        normals: Vec::new(),
+        triangles,
+    }
+}
+
+fn make_two_overlapping_tris(near_first: bool) -> Mesh {
+    let mut positions: Vec<Vec3> = Vec::with_capacity(6);
+    // Far triangle at z = -1.0 (indices 0, 1, 2)
+    positions.push(Vec3 { x: -0.8, y: -0.8, z: -1.0 });
+    positions.push(Vec3 { x: 0.8, y: -0.8, z: -1.0 });
+    positions.push(Vec3 { x: 0.0, y: 0.8, z: -1.0 });
+    // Near triangle at z = 0.0 (indices 3, 4, 5)
+    positions.push(Vec3 { x: -0.8, y: -0.8, z: 0.0 });
+    positions.push(Vec3 { x: 0.8, y: -0.8, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 0.8, z: 0.0 });
+
+    let uv = Vec2 { u: 0.0, v: 0.0 };
+    let far_tri = Triangle { i0: 0, i1: 1, i2: 2, uv0: uv, uv1: uv, uv2: uv };
+    let near_tri = Triangle { i0: 3, i1: 4, i2: 5, uv0: uv, uv1: uv, uv2: uv };
+
+    let mut triangles: Vec<Triangle> = Vec::with_capacity(2);
+    if near_first {
+        triangles.push(near_tri);
+        triangles.push(far_tri);
+    } else {
+        triangles.push(far_tri);
+        triangles.push(near_tri);
+    }
+    Mesh {
+        positions,
+        normals: Vec::new(),
+        triangles,
+    }
+}
+
+fn count_non_bg_in_rect(
+    fb: &Framebuffer,
+    x0: usize,
+    y0: usize,
+    x1: usize,
+    y1: usize,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+) -> usize {
+    let mut count: usize = 0;
+    let mut y = y0;
+    while y < y1 && y < fb.height {
+        let mut x = x0;
+        while x < x1 && x < fb.width {
+            let i = (y * fb.width + x) * 3;
+            if fb.pixels[i] != bg_r || fb.pixels[i + 1] != bg_g || fb.pixels[i + 2] != bg_b {
+                count += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    count
+}
+
+fn assert_approx(actual: f32, expected: f32, tol: f32) {
+    let diff = if actual > expected {
+        actual - expected
+    } else {
+        expected - actual
+    };
+    assert!(diff <= tol);
+}
+
+#[test]
+fn auto_frame_camera_cube_and_empty() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let cam = auto_frame_camera(&stats, 1.0, 35.0, 25.0, 45.0);
+
+    assert_approx(cam.target.x, 0.5, 1.0e-4);
+    assert_approx(cam.target.y, 0.5, 1.0e-4);
+    assert_approx(cam.target.z, 0.5, 1.0e-4);
+    assert!(cam.eye.x.is_finite() && cam.eye.y.is_finite() && cam.eye.z.is_finite());
+    assert!(cam.near > 0.0);
+    assert!(cam.far > cam.near);
+    assert!(cam.eye.z > cam.target.z);
+
+    let empty_stats = MeshStats {
+        vertex_count: 0,
+        triangle_count: 0,
+        degenerate_triangles: 0,
+        boundary_edges: 0,
+        non_manifold_edges: 0,
+        bbox_min: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        bbox_max: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+    };
+    let empty_cam = auto_frame_camera(&empty_stats, 1.5, 0.0, 0.0, 45.0);
+    assert_approx(empty_cam.target.x, 0.0, 1.0e-4);
+    assert_approx(empty_cam.target.y, 0.0, 1.0e-4);
+    assert_approx(empty_cam.target.z, 0.0, 1.0e-4);
+    assert!(empty_cam.eye.x.is_finite() && empty_cam.eye.y.is_finite() && empty_cam.eye.z.is_finite());
+    assert!(empty_cam.near > 0.0 && empty_cam.far > empty_cam.near);
+}
+
+#[test]
+fn render_cube_clay_backface_and_normal() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let cfg = RenderConfig::default_single(64, 64);
+
+    let clay_prog = compile_shader(CLAY_RSL);
+    let clay_fb = render(&cube, &stats, &clay_prog, &cfg);
+    assert!(clay_fb.width == 64 && clay_fb.height == 64);
+    assert!(clay_fb.pixels.len() == 64 * 64 * 3);
+    assert!(count_non_bg_in_rect(&clay_fb, 0, 0, 64, 64, cfg.bg_r, cfg.bg_g, cfg.bg_b) > 200);
+
+    let back_prog = compile_shader(BACKFACE_RSL);
+    let back_fb = render(&cube, &stats, &back_prog, &cfg);
+    assert!(back_fb.pixels.len() == 64 * 64 * 3);
+    let center = (32 * 64 + 32) * 3;
+    // Outward-facing cube should render blue-dominant pixels (front_facing == true).
+    assert!(back_fb.pixels[center + 2] > back_fb.pixels[center]);
+
+    let normal_prog = compile_shader(NORMAL_RSL);
+    let normal_fb = render(&cube, &stats, &normal_prog, &cfg);
+    assert!(normal_fb.pixels.len() == 64 * 64 * 3);
+    assert!(count_non_bg_in_rect(&normal_fb, 0, 0, 64, 64, cfg.bg_r, cfg.bg_g, cfg.bg_b) > 200);
+}
+
+#[test]
+fn depth_buffer_occludes_far_triangle() {
+    let prog = compile_shader(DEPTH_COLOR_RSL);
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let cfg = RenderConfig::default_single(64, 64);
+
+    // Draw far blue triangle first, then near red triangle.
+    let mesh_far_first = make_two_overlapping_tris(false);
+    let fb1 = render_with_camera(&mesh_far_first, &prog, &cam, &cfg);
+    let c = (32 * 64 + 32) * 3;
+    assert!(fb1.pixels[c] == 255 && fb1.pixels[c + 1] == 0 && fb1.pixels[c + 2] == 0);
+
+    // Draw near red triangle first, then far blue triangle — red must still win.
+    let mesh_near_first = make_two_overlapping_tris(true);
+    let fb2 = render_with_camera(&mesh_near_first, &prog, &cam, &cfg);
+    assert!(fb2.pixels[c] == 255 && fb2.pixels[c + 1] == 0 && fb2.pixels[c + 2] == 0);
+}
+
+#[test]
+fn render_ssaa2_and_multithreaded_match() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let prog = compile_shader(CLAY_RSL);
+
+    let cfg_t1 = RenderConfig::default_single(64, 64);
+    let mut cfg_t2 = RenderConfig::default_single(64, 64);
+    cfg_t2.threads = 2;
+
+    let fb1 = render(&cube, &stats, &prog, &cfg_t1);
+    let fb2 = render(&cube, &stats, &prog, &cfg_t2);
+    assert!(fb1.pixels.len() == 64 * 64 * 3);
+    assert!(fb2.pixels.len() == 64 * 64 * 3);
+    let mut i: usize = 0;
+    while i < fb1.pixels.len() {
+        assert!(fb1.pixels[i] == fb2.pixels[i]);
+        i += 1;
+    }
+
+    let mut cfg_ssaa = RenderConfig::default_single(64, 64);
+    cfg_ssaa.ssaa = 2;
+    cfg_ssaa.threads = 2;
+    let fb_ssaa = render(&cube, &stats, &prog, &cfg_ssaa);
+    assert!(fb_ssaa.width == 64 && fb_ssaa.height == 64);
+    assert!(fb_ssaa.pixels.len() == 64 * 64 * 3);
+    assert!(count_non_bg_in_rect(&fb_ssaa, 0, 0, 64, 64, cfg_ssaa.bg_r, cfg_ssaa.bg_g, cfg_ssaa.bg_b) > 200);
+}
+
+#[test]
+fn render_four_view_layout() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let prog = compile_shader(NORMAL_RSL);
+
+    let mut cfg = RenderConfig::default_single(97, 97);
+    cfg.layout = ViewLayout::FourView;
+    cfg.threads = 2;
+
+    let fb = render(&cube, &stats, &prog, &cfg);
+    assert!(fb.width == 97 && fb.height == 97);
+    assert!(fb.pixels.len() == 97 * 97 * 3);
+
+    // Each of the 4 quadrants (split at mid = 48) should contain rendered pixels.
+    assert!(count_non_bg_in_rect(&fb, 0, 0, 48, 48, cfg.bg_r, cfg.bg_g, cfg.bg_b) > 50);
+    assert!(count_non_bg_in_rect(&fb, 49, 0, 97, 48, cfg.bg_r, cfg.bg_g, cfg.bg_b) > 50);
+    assert!(count_non_bg_in_rect(&fb, 0, 49, 48, 97, cfg.bg_r, cfg.bg_g, cfg.bg_b) > 50);
+    assert!(count_non_bg_in_rect(&fb, 49, 49, 97, 97, cfg.bg_r, cfg.bg_g, cfg.bg_b) > 50);
+
+    // Crisp 1px dark divider lines at x = 48 and y = 48.
+    let vdiv = (10 * 97 + 48) * 3;
+    let hdiv = (48 * 97 + 10) * 3;
+    assert!(fb.pixels[vdiv] == 12 && fb.pixels[vdiv + 1] == 14 && fb.pixels[vdiv + 2] == 18);
+    assert!(fb.pixels[hdiv] == 12 && fb.pixels[hdiv + 1] == 14 && fb.pixels[hdiv + 2] == 18);
+}
