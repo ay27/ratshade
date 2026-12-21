@@ -45,6 +45,17 @@ pub struct FragCtx {
     pub front_facing: bool,
     pub face_id: f32,
     pub tri_quality: f32,
+    pub albedo_r: f32,
+    pub albedo_g: f32,
+    pub albedo_b: f32,
+    pub alpha: f32,
+    pub metallic: f32,
+    pub roughness: f32,
+    pub ao: f32,
+    pub emissive_r: f32,
+    pub emissive_g: f32,
+    pub emissive_b: f32,
+    pub has_texture: bool,
 }
 
 /// Static value types in `.rsl`.
@@ -67,7 +78,7 @@ pub enum Value {
     Bool(bool),
 }
 
-/// All 12 read-only fields exposed from `FragCtx`.
+/// All 19 read-only fields exposed from `FragCtx`.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum InputKind {
     Pos,
@@ -82,6 +93,13 @@ pub enum InputKind {
     FrontFacing,
     FaceId,
     TriQuality,
+    Albedo,
+    Alpha,
+    Metallic,
+    Roughness,
+    Ao,
+    Emissive,
+    HasTexture,
 }
 
 /// Unary operators.
@@ -194,6 +212,20 @@ pub fn lookup_input(name: &[u8]) -> Option<(InputKind, Ty)> {
         Some((InputKind::FaceId, Ty::F32))
     } else if bytes_eq(name, b"tri_quality") {
         Some((InputKind::TriQuality, Ty::F32))
+    } else if bytes_eq(name, b"albedo") {
+        Some((InputKind::Albedo, Ty::Vec3))
+    } else if bytes_eq(name, b"alpha") {
+        Some((InputKind::Alpha, Ty::F32))
+    } else if bytes_eq(name, b"metallic") {
+        Some((InputKind::Metallic, Ty::F32))
+    } else if bytes_eq(name, b"roughness") {
+        Some((InputKind::Roughness, Ty::F32))
+    } else if bytes_eq(name, b"ao") {
+        Some((InputKind::Ao, Ty::F32))
+    } else if bytes_eq(name, b"emissive") {
+        Some((InputKind::Emissive, Ty::Vec3))
+    } else if bytes_eq(name, b"has_texture") {
+        Some((InputKind::HasTexture, Ty::Bool))
     } else {
         None
     }
@@ -475,6 +507,13 @@ pub fn load_input(kind: InputKind, ctx: &FragCtx) -> Value {
         InputKind::FrontFacing => Value::Bool(ctx.front_facing),
         InputKind::FaceId => Value::Float(ctx.face_id),
         InputKind::TriQuality => Value::Float(ctx.tri_quality),
+        InputKind::Albedo => Value::Vec3(ctx.albedo_r, ctx.albedo_g, ctx.albedo_b),
+        InputKind::Alpha => Value::Float(ctx.alpha),
+        InputKind::Metallic => Value::Float(ctx.metallic),
+        InputKind::Roughness => Value::Float(ctx.roughness),
+        InputKind::Ao => Value::Float(ctx.ao),
+        InputKind::Emissive => Value::Vec3(ctx.emissive_r, ctx.emissive_g, ctx.emissive_b),
+        InputKind::HasTexture => Value::Bool(ctx.has_texture),
     }
 }
 

@@ -102,6 +102,13 @@ Typing rules (summary):
 | `front_facing` | `bool` | `true` if triangle winding faces camera |
 | `face_id` | `f32` | Triangle index (converted to `f32`) |
 | `tri_quality` | `f32` | Triangle aspect/equilateral quality metric in `[0.0, 1.0]` |
+| `albedo` | `vec3` | Pre-sampled linear base color (`baseColorTexture * baseColorFactor`) |
+| `alpha` | `f32` | Pre-sampled base color alpha in `[0.0, 1.0]` |
+| `metallic` | `f32` | Pre-sampled metallic factor in `[0.0, 1.0]` |
+| `roughness` | `f32` | Pre-sampled roughness factor in `[0.0, 1.0]` |
+| `ao` | `f32` | Pre-sampled ambient occlusion factor in `[0.0, 1.0]` |
+| `emissive` | `vec3` | Pre-sampled linear emissive radiance |
+| `has_texture` | `bool` | `true` when the fragment belongs to a material with bound base color texture |
 
 ---
 

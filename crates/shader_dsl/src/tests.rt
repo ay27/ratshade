@@ -1,4 +1,4 @@
-//! Unit tests for `shader_dsl` covering all 6 `.rsl` presets, bytecode invariants,
+//! Unit tests for `shader_dsl` covering all 8 `.rsl` presets, bytecode invariants,
 //! `eval_ast == eval_vm` bit-for-bit equivalence, safe float behavior, and error rejection.
 
 use crate::bytecode::{Instr, Program, compile};
@@ -90,6 +90,100 @@ let edge = wireframe(bary, 0.75);
 let base = vec3(d, d, d);
 mix(base, vec3(0.10, 0.35, 0.65), edge * 0.20)\n";
 
+const PBR_RSL: &[u8] = b"\
+// Cook-Torrance GGX PBR shader with camera-relative studio lighting & ACES tone mapping (v0.1 .rsl)
+let pi = 3.14159265;
+let n = normalize(view_normal);
+let v = vec3(0.0, 0.0, 1.0);
+let ndv = max(dot(n, v), 0.001);
+
+let base_color = clamp(albedo, 0.0, 1.0);
+let met = clamp(metallic, 0.0, 1.0);
+let rough = clamp(roughness, 0.045, 1.0);
+let ao_val = clamp(ao, 0.0, 1.0);
+let a = rough * rough;
+let a2 = a * a;
+let k_dir = ((rough + 1.0) * (rough + 1.0)) * 0.125;
+let g_v = ndv / (ndv * (1.0 - k_dir) + k_dir);
+let f0 = mix(vec3(0.04), base_color, met);
+
+// Key light (warm studio softbox)
+let l1 = normalize(vec3(0.55, 0.72, 0.58));
+let h1 = normalize(l1 + v);
+let ndl1 = clamp(dot(n, l1), 0.0, 1.0);
+let ndh1 = clamp(dot(n, h1), 0.0, 1.0);
+let hdv1 = clamp(dot(h1, v), 0.0, 1.0);
+let d1_den = ndh1 * ndh1 * (a2 - 1.0) + 1.0;
+let d1 = a2 / max(pi * d1_den * d1_den, 0.0001);
+let g1 = g_v * (ndl1 / (ndl1 * (1.0 - k_dir) + k_dir));
+let f1 = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv1, 0.0, 1.0), 5.0);
+let spec1 = (f1 * (d1 * g1)) / max(4.0 * ndv * ndl1, 0.001);
+let diff1 = (vec3(1.0) - f1) * (1.0 - met) * base_color / pi;
+let lo1 = (diff1 + spec1) * vec3(2.40, 2.34, 2.24) * ndl1;
+
+// Fill light (cool softbox)
+let l2 = normalize(vec3(-0.72, 0.25, 0.52));
+let h2 = normalize(l2 + v);
+let ndl2 = clamp(dot(n, l2), 0.0, 1.0);
+let ndh2 = clamp(dot(n, h2), 0.0, 1.0);
+let hdv2 = clamp(dot(h2, v), 0.0, 1.0);
+let d2_den = ndh2 * ndh2 * (a2 - 1.0) + 1.0;
+let d2 = a2 / max(pi * d2_den * d2_den, 0.0001);
+let g2 = g_v * (ndl2 / (ndl2 * (1.0 - k_dir) + k_dir));
+let f2 = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv2, 0.0, 1.0), 5.0);
+let spec2 = (f2 * (d2 * g2)) / max(4.0 * ndv * ndl2, 0.001);
+let diff2 = (vec3(1.0) - f2) * (1.0 - met) * base_color / pi;
+let lo2 = (diff2 + spec2) * vec3(0.78, 0.88, 1.05) * ndl2;
+
+// Rim light (back accent)
+let l3 = normalize(vec3(-0.22, 0.55, -0.80));
+let h3 = normalize(l3 + v);
+let ndl3 = clamp(dot(n, l3), 0.0, 1.0);
+let ndh3 = clamp(dot(n, h3), 0.0, 1.0);
+let hdv3 = clamp(dot(h3, v), 0.0, 1.0);
+let d3_den = ndh3 * ndh3 * (a2 - 1.0) + 1.0;
+let d3 = a2 / max(pi * d3_den * d3_den, 0.0001);
+let g3 = g_v * (ndl3 / (ndl3 * (1.0 - k_dir) + k_dir));
+let f3 = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv3, 0.0, 1.0), 5.0);
+let spec3 = (f3 * (d3 * g3)) / max(4.0 * ndv * ndl3, 0.001);
+let diff3 = (vec3(1.0) - f3) * (1.0 - met) * base_color / pi;
+let lo3 = (diff3 + spec3) * vec3(0.95, 1.00, 1.12) * ndl3;
+
+// Procedural view-space studio IBL approximation
+let r = n * (2.0 * ndv) - v;
+let sky_t = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
+let env_base = mix(vec3(0.14, 0.15, 0.17), vec3(0.62, 0.68, 0.78), sky_t);
+let sb1 = pow(clamp(dot(r, l1), 0.0, 1.0), mix(48.0, 2.0, rough));
+let sb2 = pow(clamp(dot(r, l2), 0.0, 1.0), mix(24.0, 1.5, rough));
+let horizon = pow(clamp(1.0 - abs(r.y), 0.0, 1.0), 4.0);
+let env_spec = env_base
+    + vec3(1.15, 1.12, 1.08) * sb1 * (1.0 - rough * 0.75)
+    + vec3(0.35, 0.42, 0.52) * sb2 * (1.0 - rough * 0.65)
+    + vec3(0.18, 0.20, 0.24) * horizon * (1.0 - rough * 0.5);
+let env_diff = mix(vec3(0.12, 0.13, 0.15), vec3(0.42, 0.45, 0.50), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+let f_env = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+let ambient = ((vec3(1.0) - f_env) * (1.0 - met) * base_color * env_diff + f_env * env_spec) * ao_val;
+
+// Combine and ACES Filmic tone map -> sRGB gamma
+let hdr = max(ambient + lo1 + lo2 + lo3 + emissive, vec3(0.0));
+let tr = (hdr.x * (2.51 * hdr.x + 0.03)) / (hdr.x * (2.43 * hdr.x + 0.59) + 0.14);
+let tg = (hdr.y * (2.51 * hdr.y + 0.03)) / (hdr.y * (2.43 * hdr.y + 0.59) + 0.14);
+let tb = (hdr.z * (2.51 * hdr.z + 0.03)) / (hdr.z * (2.43 * hdr.z + 0.59) + 0.14);
+vec3(
+    pow(clamp(tr, 0.0, 1.0), 0.454545),
+    pow(clamp(tg, 0.0, 1.0), 0.454545),
+    pow(clamp(tb, 0.0, 1.0), 0.454545)
+)\n";
+
+const ALBEDO_RSL: &[u8] = b"\
+// Unlit baseColor albedo inspection shader in sRGB space (v0.1 .rsl)
+let c = clamp(albedo, 0.0, 1.0);
+vec3(
+    pow(c.x, 0.454545),
+    pow(c.y, 0.454545),
+    pow(c.z, 0.454545)
+)\n";
+
 fn sample_front_ctx() -> FragCtx {
     FragCtx {
         pos_x: 0.2,
@@ -119,6 +213,17 @@ fn sample_front_ctx() -> FragCtx {
         front_facing: true,
         face_id: 7.0,
         tri_quality: 0.92,
+        albedo_r: 0.65,
+        albedo_g: 0.45,
+        albedo_b: 0.25,
+        alpha: 1.0,
+        metallic: 0.8,
+        roughness: 0.3,
+        ao: 0.9,
+        emissive_r: 0.05,
+        emissive_g: 0.1,
+        emissive_b: 0.2,
+        has_texture: true,
     }
 }
 
@@ -151,6 +256,17 @@ fn sample_edge_back_ctx() -> FragCtx {
         front_facing: false,
         face_id: 42.0,
         tri_quality: 0.15,
+        albedo_r: 0.2,
+        albedo_g: 0.7,
+        albedo_b: 0.3,
+        alpha: 0.6,
+        metallic: 0.1,
+        roughness: 0.85,
+        ao: 0.5,
+        emissive_r: 0.0,
+        emissive_g: 0.0,
+        emissive_b: 0.0,
+        has_texture: false,
     }
 }
 
@@ -183,6 +299,17 @@ fn sample_degenerate_ctx() -> FragCtx {
         front_facing: true,
         face_id: 0.0,
         tri_quality: 0.0,
+        albedo_r: f32::NAN,
+        albedo_g: f32::INFINITY,
+        albedo_b: -1.0,
+        alpha: f32::NAN,
+        metallic: 2.0,
+        roughness: -0.5,
+        ao: f32::INFINITY,
+        emissive_r: f32::NAN,
+        emissive_g: 0.0,
+        emissive_b: 10.0,
+        has_texture: true,
     }
 }
 
@@ -264,6 +391,8 @@ fn presets_compile_and_match_ast_vm() {
     verify_shader(NORMAL_RSL);
     verify_shader(UV_CHECKER_RSL);
     verify_shader(DEPTH_RSL);
+    verify_shader(PBR_RSL);
+    verify_shader(ALBEDO_RSL);
 }
 
 #[test]
@@ -303,7 +432,7 @@ fn all_builtins_shadowing_and_short_circuit() {
         let u = vec2(uv.x, uv.y);
         let v4 = vec4(u.x, u.y, depth, 1.0);
         let v4s = vec4(0.5);
-        let ok = (v4.w == 1.0) && !(v4s.z != 0.5) && (false && (1.0 / 0.0 > 0.0) || true);
+        let ok = (v4.w == 1.0) && !(v4s.z != 0.5) && (has_texture || !has_texture) && (false && (1.0 / 0.0 > 0.0) || true);
         let s = smoothstep(0.0, 1.0, v4.z);
         let normal = vec3(s);
         let x = 0.25;
