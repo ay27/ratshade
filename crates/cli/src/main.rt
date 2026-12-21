@@ -22,6 +22,7 @@ pub(crate) enum MeshFormat {
     Obj,
     Ply,
     Glb,
+    Blend,
 }
 
 fn has_ext_ignore_ascii_case(path: &str, ext: &str) -> bool {
@@ -56,14 +57,46 @@ fn has_glb_magic(bytes: &[u8]) -> bool {
         && bytes[3] == b'F'
 }
 
-/// Detects mesh format by case-insensitive `.glb`/`.ply`/`.obj` extension, falling back to magic bytes.
+fn has_blend_magic(bytes: &[u8]) -> bool {
+    if bytes.len() >= 7
+        && bytes[0] == b'B'
+        && bytes[1] == b'L'
+        && bytes[2] == b'E'
+        && bytes[3] == b'N'
+        && bytes[4] == b'D'
+        && bytes[5] == b'E'
+        && bytes[6] == b'R'
+    {
+        return true;
+    }
+    if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
+        return true;
+    }
+    if bytes.len() >= 4
+        && ((bytes[0] == 0x28 && bytes[1] == 0xb5 && bytes[2] == 0x2f && bytes[3] == 0xfd)
+            || (bytes[0] >= 0x50
+                && bytes[0] <= 0x5f
+                && bytes[1] == 0x2a
+                && bytes[2] == 0x4d
+                && bytes[3] == 0x18))
+    {
+        return true;
+    }
+    false
+}
+
+/// Detects mesh format by case-insensitive `.blend`/`.glb`/`.ply`/`.obj` extension, falling back to magic bytes.
 pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
-    if has_ext_ignore_ascii_case(path, ".glb") {
+    if has_ext_ignore_ascii_case(path, ".blend") {
+        MeshFormat::Blend
+    } else if has_ext_ignore_ascii_case(path, ".glb") {
         MeshFormat::Glb
     } else if has_ext_ignore_ascii_case(path, ".ply") {
         MeshFormat::Ply
     } else if has_ext_ignore_ascii_case(path, ".obj") {
         MeshFormat::Obj
+    } else if has_blend_magic(bytes) {
+        MeshFormat::Blend
     } else if has_glb_magic(bytes) {
         MeshFormat::Glb
     } else if has_ply_magic(bytes) {
@@ -71,6 +104,21 @@ pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
     } else {
         MeshFormat::Obj
     }
+}
+
+fn parent_dir(path: &str) -> Option<&str> {
+    let pb = path.as_bytes();
+    let mut i = pb.len();
+    while i > 0 {
+        i -= 1;
+        if pb[i] == b'/' {
+            if i == 0 {
+                return Some("/");
+            }
+            return Some(&path[..i]);
+        }
+    }
+    Some(".")
 }
 
 fn parse_error_msg(err: ParseError) -> &'static str {
@@ -103,6 +151,7 @@ fn parse_mesh(path: &str, bytes: &[u8], threads: usize) -> Result<(Mesh, MeshFor
         MeshFormat::Obj => mesh_io::parse_obj(bytes),
         MeshFormat::Ply => mesh_io::parse_ply(bytes),
         MeshFormat::Glb => mesh_io::parse_glb_with_threads(bytes, threads),
+        MeshFormat::Blend => mesh_io::parse_blend_with_options(bytes, parent_dir(path), threads),
     };
     match result {
         Ok(mesh) => Ok((mesh, fmt)),
@@ -152,7 +201,7 @@ fn run(raw_args: &[String]) -> Result<(), String> {
     let shader_name = match opts.shader {
         Some(ref s) => s.as_str(),
         None => match fmt {
-            MeshFormat::Glb => "pbr",
+            MeshFormat::Glb | MeshFormat::Blend => "pbr",
             _ => args::DEFAULT_SHADER,
         },
     };
@@ -181,7 +230,13 @@ fn run(raw_args: &[String]) -> Result<(), String> {
 
     let mut config = RenderConfig::default_single(opts.width, opts.height);
     config.layout = opts.views.to_layout();
-    config.up_axis = opts.up_axis;
+    config.up_axis = match opts.up_axis {
+        Some(u) => u,
+        None => match fmt {
+            MeshFormat::Blend => rasterizer::UpAxis::PosZ,
+            _ => rasterizer::UpAxis::PosY,
+        },
+    };
     config.ssaa = opts.ssaa;
     config.threads = resolved_threads;
     if let Some(yaw) = opts.yaw_deg {
