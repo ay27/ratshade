@@ -1,7 +1,14 @@
-load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 
 rattle_library(
     name = "mesh_io",
     proved = False,
     deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "mesh_io_test",
+    size = "small",
+    crate = ":mesh_io",
+    proved = False,
 )

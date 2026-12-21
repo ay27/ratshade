@@ -1,0 +1,120 @@
+//! Minimal reference AST evaluator for `.rsl` shaders.
+//!
+//! Serves as the semantic specification oracle for `eval_vm(compile(ast), ctx)`.
+//! Every operator and intrinsic delegates to the shared helpers in `crate::types`.
+
+use crate::ast::MAX_DEPTH;
+use crate::typecheck::{TypedAst, TypedKind};
+use crate::types::{
+    BinaryOp, FragCtx, Rgb, Value, as_bool, as_vec3, eval_binary, eval_builtin1, eval_builtin2,
+    eval_builtin3, eval_builtin4, eval_swizzle, eval_unary, load_input, sanitize_rgb,
+};
+
+fn eval_node(
+    ast: &TypedAst,
+    mut node_id: usize,
+    ctx: &FragCtx,
+    locals: &mut Vec<Value>,
+    depth: usize,
+) -> Value {
+    if depth >= MAX_DEPTH {
+        return Value::Float(0.0);
+    }
+    loop {
+        if node_id >= ast.nodes.len() {
+            return Value::Float(0.0);
+        }
+        let kind = ast.nodes[node_id].kind;
+        match kind {
+            TypedKind::Let { slot, init, body } => {
+                let val = eval_node(ast, init, ctx, locals, depth + 1);
+                if slot < locals.len() {
+                    locals[slot] = val;
+                }
+                node_id = body;
+            }
+            TypedKind::LitConst(v) => return v,
+            TypedKind::LoadInput(input) => return load_input(input, ctx),
+            TypedKind::LoadLocal(slot) => {
+                if slot < locals.len() {
+                    return locals[slot];
+                } else {
+                    return Value::Float(0.0);
+                }
+            }
+            TypedKind::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let c = as_bool(eval_node(ast, cond, ctx, locals, depth + 1));
+                let branch = if c { then_br } else { else_br };
+                return eval_node(ast, branch, ctx, locals, depth + 1);
+            }
+            TypedKind::Unary { op, operand } => {
+                let v = eval_node(ast, operand, ctx, locals, depth + 1);
+                return eval_unary(op, v);
+            }
+            TypedKind::Binary { op, lhs, rhs } => {
+                let lv = eval_node(ast, lhs, ctx, locals, depth + 1);
+                match op {
+                    BinaryOp::And => {
+                        if !as_bool(lv) {
+                            return Value::Bool(false);
+                        }
+                        let rv = eval_node(ast, rhs, ctx, locals, depth + 1);
+                        return Value::Bool(as_bool(rv));
+                    }
+                    BinaryOp::Or => {
+                        if as_bool(lv) {
+                            return Value::Bool(true);
+                        }
+                        let rv = eval_node(ast, rhs, ctx, locals, depth + 1);
+                        return Value::Bool(as_bool(rv));
+                    }
+                    _ => {
+                        let rv = eval_node(ast, rhs, ctx, locals, depth + 1);
+                        return eval_binary(op, lv, rv);
+                    }
+                }
+            }
+            TypedKind::Swizzle { target, comp } => {
+                let tv = eval_node(ast, target, ctx, locals, depth + 1);
+                return eval_swizzle(tv, comp);
+            }
+            TypedKind::Call1(b, a) => {
+                let va = eval_node(ast, a, ctx, locals, depth + 1);
+                return eval_builtin1(b, va);
+            }
+            TypedKind::Call2(b, a, b_id) => {
+                let va = eval_node(ast, a, ctx, locals, depth + 1);
+                let vb = eval_node(ast, b_id, ctx, locals, depth + 1);
+                return eval_builtin2(b, va, vb);
+            }
+            TypedKind::Call3(b, a, b_id, c) => {
+                let va = eval_node(ast, a, ctx, locals, depth + 1);
+                let vb = eval_node(ast, b_id, ctx, locals, depth + 1);
+                let vc = eval_node(ast, c, ctx, locals, depth + 1);
+                return eval_builtin3(b, va, vb, vc);
+            }
+            TypedKind::Call4(b, a, b_id, c, d) => {
+                let va = eval_node(ast, a, ctx, locals, depth + 1);
+                let vb = eval_node(ast, b_id, ctx, locals, depth + 1);
+                let vc = eval_node(ast, c, ctx, locals, depth + 1);
+                let vd = eval_node(ast, d, ctx, locals, depth + 1);
+                return eval_builtin4(b, va, vb, vc, vd);
+            }
+        }
+    }
+}
+
+/// Evaluate a type-checked shader AST against a fragment context, clamping output RGB to `[0.0, 1.0]`.
+pub fn eval_ast(ast: &TypedAst, ctx: &FragCtx) -> Rgb {
+    let mut locals: Vec<Value> = Vec::with_capacity(ast.max_locals);
+    while locals.len() < ast.max_locals {
+        locals.push(Value::Float(0.0));
+    }
+    let val = eval_node(ast, ast.root, ctx, &mut locals, 0);
+    let (r, g, b) = as_vec3(val);
+    sanitize_rgb(r, g, b)
+}

@@ -1,0 +1,245 @@
+//! Byte-slice lexer for `.rsl` matching `docs/SHADER_DSL.md` Section 1.
+
+use crate::types::{CompileError, bytes_eq};
+
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum TokenKind {
+    // Keywords
+    Let,
+    If,
+    Else,
+    True,
+    False,
+    // Identifiers & literals (span stored on `Token`)
+    Ident,
+    FloatLit,
+    // Operators
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Bang,
+    Eq,
+    EqEq,
+    BangEq,
+    Lt,
+    LtEq,
+    Gt,
+    GtEq,
+    AndAnd,
+    OrOr,
+    // Punctuation
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    Comma,
+    Semi,
+    Dot,
+    Eof,
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct Token {
+    pub kind: TokenKind,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[inline]
+fn is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+#[inline]
+fn is_digit(b: u8) -> bool {
+    b >= b'0' && b <= b'9'
+}
+
+#[inline]
+fn is_ident_start(b: u8) -> bool {
+    (b >= b'A' && b <= b'Z') || (b >= b'a' && b <= b'z') || b == b'_'
+}
+
+#[inline]
+fn is_ident_cont(b: u8) -> bool {
+    is_ident_start(b) || is_digit(b)
+}
+
+fn keyword_or_ident(slice: &[u8]) -> TokenKind {
+    if bytes_eq(slice, b"let") {
+        TokenKind::Let
+    } else if bytes_eq(slice, b"if") {
+        TokenKind::If
+    } else if bytes_eq(slice, b"else") {
+        TokenKind::Else
+    } else if bytes_eq(slice, b"true") {
+        TokenKind::True
+    } else if bytes_eq(slice, b"false") {
+        TokenKind::False
+    } else {
+        TokenKind::Ident
+    }
+}
+
+/// Tokenize an entire `.rsl` byte slice, always terminating with `TokenKind::Eof`.
+pub fn tokenize(src: &[u8]) -> Result<Vec<Token>, CompileError> {
+    let mut tokens: Vec<Token> = Vec::new();
+    let len = src.len();
+    let mut i: usize = 0;
+
+    while i < len {
+        let b = src[i];
+        if is_ws(b) {
+            i += 1;
+            continue;
+        }
+        // Line comment: `//` to end of line
+        if b == b'/' && i + 1 < len && src[i + 1] == b'/' {
+            i += 2;
+            while i < len && src[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if is_ident_start(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_ident_cont(src[i]) {
+                i += 1;
+            }
+            let kind = keyword_or_ident(&src[start..i]);
+            tokens.push(Token { kind, start, end: i });
+            continue;
+        }
+        if is_digit(b) {
+            let start = i;
+            i += 1;
+            while i < len && is_digit(src[i]) {
+                i += 1;
+            }
+            // Fractional part only when `.` is followed by at least one digit.
+            if i + 1 < len && src[i] == b'.' && is_digit(src[i + 1]) {
+                i += 1;
+                while i < len && is_digit(src[i]) {
+                    i += 1;
+                }
+            }
+            tokens.push(Token {
+                kind: TokenKind::FloatLit,
+                start,
+                end: i,
+            });
+            continue;
+        }
+
+        let start = i;
+        let kind = match b {
+            b'+' => {
+                i += 1;
+                TokenKind::Plus
+            }
+            b'-' => {
+                i += 1;
+                TokenKind::Minus
+            }
+            b'*' => {
+                i += 1;
+                TokenKind::Star
+            }
+            b'/' => {
+                i += 1;
+                TokenKind::Slash
+            }
+            b'(' => {
+                i += 1;
+                TokenKind::LParen
+            }
+            b')' => {
+                i += 1;
+                TokenKind::RParen
+            }
+            b'{' => {
+                i += 1;
+                TokenKind::LBrace
+            }
+            b'}' => {
+                i += 1;
+                TokenKind::RBrace
+            }
+            b',' => {
+                i += 1;
+                TokenKind::Comma
+            }
+            b';' => {
+                i += 1;
+                TokenKind::Semi
+            }
+            b'.' => {
+                i += 1;
+                TokenKind::Dot
+            }
+            b'=' => {
+                if i + 1 < len && src[i + 1] == b'=' {
+                    i += 2;
+                    TokenKind::EqEq
+                } else {
+                    i += 1;
+                    TokenKind::Eq
+                }
+            }
+            b'!' => {
+                if i + 1 < len && src[i + 1] == b'=' {
+                    i += 2;
+                    TokenKind::BangEq
+                } else {
+                    i += 1;
+                    TokenKind::Bang
+                }
+            }
+            b'<' => {
+                if i + 1 < len && src[i + 1] == b'=' {
+                    i += 2;
+                    TokenKind::LtEq
+                } else {
+                    i += 1;
+                    TokenKind::Lt
+                }
+            }
+            b'>' => {
+                if i + 1 < len && src[i + 1] == b'=' {
+                    i += 2;
+                    TokenKind::GtEq
+                } else {
+                    i += 1;
+                    TokenKind::Gt
+                }
+            }
+            b'&' => {
+                if i + 1 < len && src[i + 1] == b'&' {
+                    i += 2;
+                    TokenKind::AndAnd
+                } else {
+                    return Err(CompileError::LexError);
+                }
+            }
+            b'|' => {
+                if i + 1 < len && src[i + 1] == b'|' {
+                    i += 2;
+                    TokenKind::OrOr
+                } else {
+                    return Err(CompileError::LexError);
+                }
+            }
+            _ => return Err(CompileError::LexError),
+        };
+        tokens.push(Token { kind, start, end: i });
+    }
+
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        start: len,
+        end: len,
+    });
+    Ok(tokens)
+}

@@ -1,0 +1,661 @@
+//! Core types and shared pure IEEE-754 primitives for `.rsl` shaders.
+//!
+//! Both `eval_ast` and `eval_vm` delegate every operation to the helpers in this
+//! module so they produce bit-identical `Rgb` results for every `FragCtx`.
+//! Arithmetic uses `std::num::MaybeNan<f32>` so there are no NaN preconditions
+//! when transitioning to Phase 2 verification.
+
+use std::num::MaybeNan;
+
+/// Linear RGB output color; channels returned by `eval_ast`/`eval_vm` are finite in `[0.0, 1.0]`.
+#[derive(Clone, Copy, Drop)]
+pub struct Rgb {
+    pub r: f32,
+    pub g: f32,
+    pub b: f32,
+}
+
+/// Read-only per-fragment diagnostic inputs matching `docs/SHADER_DSL.md` Section 4.
+#[derive(Clone, Copy, Drop)]
+pub struct FragCtx {
+    pub pos_x: f32,
+    pub pos_y: f32,
+    pub pos_z: f32,
+    pub normal_x: f32,
+    pub normal_y: f32,
+    pub normal_z: f32,
+    pub face_normal_x: f32,
+    pub face_normal_y: f32,
+    pub face_normal_z: f32,
+    pub view_dir_x: f32,
+    pub view_dir_y: f32,
+    pub view_dir_z: f32,
+    pub uv_x: f32,
+    pub uv_y: f32,
+    pub bary_x: f32,
+    pub bary_y: f32,
+    pub bary_z: f32,
+    pub depth: f32,
+    pub front_facing: bool,
+    pub face_id: f32,
+    pub tri_quality: f32,
+}
+
+/// Static value types in `.rsl`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Ty {
+    F32,
+    Vec2,
+    Vec3,
+    Vec4,
+    Bool,
+}
+
+/// Runtime value stored in AST evaluation locals and bytecode registers.
+#[derive(Clone, Copy, Drop)]
+pub enum Value {
+    Float(f32),
+    Vec2(f32, f32),
+    Vec3(f32, f32, f32),
+    Vec4(f32, f32, f32, f32),
+    Bool(bool),
+}
+
+/// All 10 read-only fields exposed from `FragCtx`.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum InputKind {
+    Pos,
+    Normal,
+    FaceNormal,
+    ViewDir,
+    Uv,
+    Bary,
+    Depth,
+    FrontFacing,
+    FaceId,
+    TriQuality,
+}
+
+/// Unary operators.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+/// Binary operators.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum BinaryOp {
+    Add,
+    Sub,
+    Mul,
+    Div,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+    And,
+    Or,
+}
+
+/// Vector component swizzle selector.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Comp {
+    X,
+    Y,
+    Z,
+    W,
+}
+
+/// Resolved 1-argument pure built-ins.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Builtin1 {
+    Vec3Splat,
+    Vec4Splat,
+    Length,
+    Normalize,
+    AbsF32,
+    AbsVec3,
+    Floor,
+}
+
+/// Resolved 2-argument pure built-ins.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Builtin2 {
+    Vec2,
+    Dot,
+    Cross,
+    MinF32,
+    MinVec3,
+    MaxF32,
+    MaxVec3,
+    Pow,
+    Wireframe,
+}
+
+/// Resolved 3-argument pure built-ins.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Builtin3 {
+    Vec3,
+    ClampF32,
+    ClampVec3,
+    MixF32,
+    MixVec3,
+    Smoothstep,
+}
+
+/// Resolved 4-argument pure built-ins (extends ISA with `Call4` for `vec4(x, y, z, w)`).
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum Builtin4 {
+    Vec4,
+}
+
+/// Compilation failure category.
+#[derive(Clone, Copy, Drop, PartialEq, Eq)]
+pub enum CompileError {
+    LexError,
+    ParseError,
+    TypeError,
+}
+
+/// Look up a `FragCtx` input by identifier bytes.
+pub fn lookup_input(name: &[u8]) -> Option<(InputKind, Ty)> {
+    if bytes_eq(name, b"pos") {
+        Some((InputKind::Pos, Ty::Vec3))
+    } else if bytes_eq(name, b"normal") {
+        Some((InputKind::Normal, Ty::Vec3))
+    } else if bytes_eq(name, b"face_normal") {
+        Some((InputKind::FaceNormal, Ty::Vec3))
+    } else if bytes_eq(name, b"view_dir") {
+        Some((InputKind::ViewDir, Ty::Vec3))
+    } else if bytes_eq(name, b"uv") {
+        Some((InputKind::Uv, Ty::Vec2))
+    } else if bytes_eq(name, b"bary") {
+        Some((InputKind::Bary, Ty::Vec3))
+    } else if bytes_eq(name, b"depth") {
+        Some((InputKind::Depth, Ty::F32))
+    } else if bytes_eq(name, b"front_facing") {
+        Some((InputKind::FrontFacing, Ty::Bool))
+    } else if bytes_eq(name, b"face_id") {
+        Some((InputKind::FaceId, Ty::F32))
+    } else if bytes_eq(name, b"tri_quality") {
+        Some((InputKind::TriQuality, Ty::F32))
+    } else {
+        None
+    }
+}
+
+/// Compare two byte slices for exact equality.
+pub fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < a.len() {
+        if a[i] != b[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Convert `MaybeNan<f32>` to `f32` deterministically (canonical quiet NaN bits on NaN).
+#[inline]
+pub fn mn_to_f32(m: MaybeNan<f32>) -> f32 {
+    if m.is_nan() {
+        f32::NAN
+    } else {
+        f32::from_bits(m.to_bits())
+    }
+}
+
+#[inline]
+pub fn f32_add(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a) + MaybeNan::new(b))
+}
+
+#[inline]
+pub fn f32_sub(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a) - MaybeNan::new(b))
+}
+
+#[inline]
+pub fn f32_mul(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a) * MaybeNan::new(b))
+}
+
+#[inline]
+pub fn f32_neg(a: f32) -> f32 {
+    mn_to_f32(-MaybeNan::new(a))
+}
+
+#[inline]
+pub fn f32_abs(a: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a).abs())
+}
+
+#[inline]
+pub fn f32_min(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a).min(MaybeNan::new(b)))
+}
+
+#[inline]
+pub fn f32_max(a: f32, b: f32) -> f32 {
+    mn_to_f32(MaybeNan::new(a).max(MaybeNan::new(b)))
+}
+
+/// Deterministic clamp avoiding `PartialOrd::clamp` panics on NaN or `lo > hi`.
+#[inline]
+pub fn f32_clamp(x: f32, lo: f32, hi: f32) -> f32 {
+    if lo.is_nan() || hi.is_nan() {
+        0.0
+    } else if lo > hi {
+        hi
+    } else {
+        f32_min(f32_max(x, lo), hi)
+    }
+}
+
+/// Division returning `0.0` when `b == 0.0` or `!b.is_finite()`.
+#[inline]
+pub fn safe_div(a: f32, b: f32) -> f32 {
+    if !b.is_finite() || b == 0.0 {
+        0.0
+    } else {
+        mn_to_f32(MaybeNan::new(a) / MaybeNan::new(b))
+    }
+}
+
+/// Square root returning `0.0` for negative or non-finite inputs.
+#[inline]
+pub fn safe_sqrt(a: f32) -> f32 {
+    if !a.is_finite() || a < 0.0 {
+        0.0
+    } else {
+        mn_to_f32(MaybeNan::new(a).sqrt())
+    }
+}
+
+/// Floor returning `0.0` for non-finite inputs.
+#[inline]
+pub fn safe_floor(a: f32) -> f32 {
+    if !a.is_finite() {
+        0.0
+    } else {
+        mn_to_f32(MaybeNan::new(a).floor())
+    }
+}
+
+/// Safe power returning `0.0` for non-finite inputs, `base < 0` with non-integer exponent,
+/// `base == 0 && exp <= 0`, or non-finite results.
+#[inline]
+pub fn safe_pow(base: f32, exp: f32) -> f32 {
+    if !base.is_finite() || !exp.is_finite() {
+        0.0
+    } else if base < 0.0 {
+        if safe_floor(exp) == exp {
+            let res = base.powf(exp);
+            if res.is_finite() { res } else { 0.0 }
+        } else {
+            0.0
+        }
+    } else if base == 0.0 && exp <= 0.0 {
+        0.0
+    } else {
+        let res = base.powf(exp);
+        if res.is_finite() { res } else { 0.0 }
+    }
+}
+
+/// Euclidean norm of a `vec3`, returning `0.0` if non-finite.
+#[inline]
+pub fn vec3_length(x: f32, y: f32, z: f32) -> f32 {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() {
+        return 0.0;
+    }
+    let len_sq = f32_add(f32_add(f32_mul(x, x), f32_mul(y, y)), f32_mul(z, z));
+    safe_sqrt(len_sq)
+}
+
+/// Safe unit normalization returning `(0.0, 0.0, 0.0)` for zero or non-finite vectors.
+#[inline]
+pub fn safe_normalize(x: f32, y: f32, z: f32) -> (f32, f32, f32) {
+    let len = vec3_length(x, y, z);
+    if !len.is_finite() || len == 0.0 {
+        (0.0, 0.0, 0.0)
+    } else {
+        (safe_div(x, len), safe_div(y, len), safe_div(z, len))
+    }
+}
+
+/// Linear interpolation `a * (1.0 - t) + b * t`.
+#[inline]
+pub fn f32_mix(a: f32, b: f32, t: f32) -> f32 {
+    f32_add(f32_mul(a, f32_sub(1.0, t)), f32_mul(b, t))
+}
+
+/// Hermite smoothstep on `[e0, e1]`, safe when `e0 == e1` or inputs are non-finite.
+#[inline]
+pub fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    if !e0.is_finite() || !e1.is_finite() || !x.is_finite() {
+        return 0.0;
+    }
+    if e0 == e1 {
+        if x < e0 { 0.0 } else { 1.0 }
+    } else {
+        let t = f32_clamp(safe_div(f32_sub(x, e0), f32_sub(e1, e0)), 0.0, 1.0);
+        f32_mul(f32_mul(t, t), f32_sub(3.0, f32_mul(2.0, t)))
+    }
+}
+
+/// Anti-aliased barycentric edge mask in `[0.0, 1.0]` (`1.0` on edge, `0.0` in interior).
+///
+/// v0.1 `FragCtx` omits screen-space derivatives, so `width` is scaled by a fixed
+/// barycentric band factor (`0.02`).
+#[inline]
+pub fn wireframe(bx: f32, by: f32, bz: f32, width: f32) -> f32 {
+    if !bx.is_finite() || !by.is_finite() || !bz.is_finite() || !width.is_finite() {
+        return 0.0;
+    }
+    if width <= 0.0 {
+        return 0.0;
+    }
+    let band = f32_mul(width, 0.02);
+    let min_b = f32_min(f32_min(bx, by), bz);
+    let mask = f32_sub(1.0, smoothstep(0.0, band, min_b));
+    f32_clamp(mask, 0.0, 1.0)
+}
+
+/// Clamp a single channel to finite `[0.0, 1.0]`, mapping NaN/Inf and `-0.0` to `+0.0`.
+#[inline]
+pub fn sanitize_channel(c: f32) -> f32 {
+    if !c.is_finite() {
+        0.0
+    } else if c <= 0.0 {
+        0.0
+    } else if c >= 1.0 {
+        1.0
+    } else {
+        c
+    }
+}
+
+/// Clamp an RGB triple to finite `[0.0, 1.0]`.
+#[inline]
+pub fn sanitize_rgb(r: f32, g: f32, b: f32) -> Rgb {
+    Rgb {
+        r: sanitize_channel(r),
+        g: sanitize_channel(g),
+        b: sanitize_channel(b),
+    }
+}
+
+#[inline]
+pub fn as_bool(v: Value) -> bool {
+    match v {
+        Value::Bool(b) => b,
+        _ => false,
+    }
+}
+
+#[inline]
+pub fn as_f32(v: Value) -> f32 {
+    match v {
+        Value::Float(x) => x,
+        _ => 0.0,
+    }
+}
+
+#[inline]
+pub fn as_vec3(v: Value) -> (f32, f32, f32) {
+    match v {
+        Value::Vec3(x, y, z) => (x, y, z),
+        _ => (0.0, 0.0, 0.0),
+    }
+}
+
+/// Load a read-only input value from `FragCtx`.
+#[inline]
+pub fn load_input(kind: InputKind, ctx: &FragCtx) -> Value {
+    match kind {
+        InputKind::Pos => Value::Vec3(ctx.pos_x, ctx.pos_y, ctx.pos_z),
+        InputKind::Normal => Value::Vec3(ctx.normal_x, ctx.normal_y, ctx.normal_z),
+        InputKind::FaceNormal => Value::Vec3(ctx.face_normal_x, ctx.face_normal_y, ctx.face_normal_z),
+        InputKind::ViewDir => Value::Vec3(ctx.view_dir_x, ctx.view_dir_y, ctx.view_dir_z),
+        InputKind::Uv => Value::Vec2(ctx.uv_x, ctx.uv_y),
+        InputKind::Bary => Value::Vec3(ctx.bary_x, ctx.bary_y, ctx.bary_z),
+        InputKind::Depth => Value::Float(ctx.depth),
+        InputKind::FrontFacing => Value::Bool(ctx.front_facing),
+        InputKind::FaceId => Value::Float(ctx.face_id),
+        InputKind::TriQuality => Value::Float(ctx.tri_quality),
+    }
+}
+
+/// Shared unary operator evaluation.
+#[inline]
+pub fn eval_unary(op: UnaryOp, operand: Value) -> Value {
+    match op {
+        UnaryOp::Neg => match operand {
+            Value::Float(x) => Value::Float(f32_neg(x)),
+            Value::Vec2(x, y) => Value::Vec2(f32_neg(x), f32_neg(y)),
+            Value::Vec3(x, y, z) => Value::Vec3(f32_neg(x), f32_neg(y), f32_neg(z)),
+            Value::Vec4(x, y, z, w) => Value::Vec4(f32_neg(x), f32_neg(y), f32_neg(z), f32_neg(w)),
+            Value::Bool(_) => Value::Float(0.0),
+        },
+        UnaryOp::Not => Value::Bool(!as_bool(operand)),
+    }
+}
+
+#[inline]
+fn apply_arith(op: BinaryOp, a: f32, b: f32) -> f32 {
+    match op {
+        BinaryOp::Add => f32_add(a, b),
+        BinaryOp::Sub => f32_sub(a, b),
+        BinaryOp::Mul => f32_mul(a, b),
+        BinaryOp::Div => safe_div(a, b),
+        _ => 0.0,
+    }
+}
+
+#[inline]
+fn f32_eq(a: f32, b: f32) -> bool {
+    MaybeNan::new(a) == MaybeNan::new(b)
+}
+
+#[inline]
+fn values_eq(lhs: Value, rhs: Value) -> bool {
+    match (lhs, rhs) {
+        (Value::Float(a), Value::Float(b)) => f32_eq(a, b),
+        (Value::Vec2(ax, ay), Value::Vec2(bx, by)) => f32_eq(ax, bx) && f32_eq(ay, by),
+        (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) => {
+            f32_eq(ax, bx) && f32_eq(ay, by) && f32_eq(az, bz)
+        }
+        (Value::Vec4(ax, ay, az, aw), Value::Vec4(bx, by, bz, bw)) => {
+            f32_eq(ax, bx) && f32_eq(ay, by) && f32_eq(az, bz) && f32_eq(aw, bw)
+        }
+        (Value::Bool(a), Value::Bool(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Shared binary operator evaluation including scalar broadcasts and comparisons.
+#[inline]
+pub fn eval_binary(op: BinaryOp, lhs: Value, rhs: Value) -> Value {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => match (lhs, rhs) {
+            (Value::Float(a), Value::Float(b)) => Value::Float(apply_arith(op, a, b)),
+            (Value::Vec2(ax, ay), Value::Vec2(bx, by)) => {
+                Value::Vec2(apply_arith(op, ax, bx), apply_arith(op, ay, by))
+            }
+            (Value::Vec2(ax, ay), Value::Float(s)) => {
+                Value::Vec2(apply_arith(op, ax, s), apply_arith(op, ay, s))
+            }
+            (Value::Float(s), Value::Vec2(bx, by)) => {
+                Value::Vec2(apply_arith(op, s, bx), apply_arith(op, s, by))
+            }
+            (Value::Vec3(ax, ay, az), Value::Vec3(bx, by, bz)) => Value::Vec3(
+                apply_arith(op, ax, bx),
+                apply_arith(op, ay, by),
+                apply_arith(op, az, bz),
+            ),
+            (Value::Vec3(ax, ay, az), Value::Float(s)) => Value::Vec3(
+                apply_arith(op, ax, s),
+                apply_arith(op, ay, s),
+                apply_arith(op, az, s),
+            ),
+            (Value::Float(s), Value::Vec3(bx, by, bz)) => Value::Vec3(
+                apply_arith(op, s, bx),
+                apply_arith(op, s, by),
+                apply_arith(op, s, bz),
+            ),
+            (Value::Vec4(ax, ay, az, aw), Value::Vec4(bx, by, bz, bw)) => Value::Vec4(
+                apply_arith(op, ax, bx),
+                apply_arith(op, ay, by),
+                apply_arith(op, az, bz),
+                apply_arith(op, aw, bw),
+            ),
+            (Value::Vec4(ax, ay, az, aw), Value::Float(s)) => Value::Vec4(
+                apply_arith(op, ax, s),
+                apply_arith(op, ay, s),
+                apply_arith(op, az, s),
+                apply_arith(op, aw, s),
+            ),
+            (Value::Float(s), Value::Vec4(bx, by, bz, bw)) => Value::Vec4(
+                apply_arith(op, s, bx),
+                apply_arith(op, s, by),
+                apply_arith(op, s, bz),
+                apply_arith(op, s, bw),
+            ),
+            _ => Value::Float(0.0),
+        },
+        BinaryOp::Lt => Value::Bool(MaybeNan::new(as_f32(lhs)) < MaybeNan::new(as_f32(rhs))),
+        BinaryOp::Le => Value::Bool(MaybeNan::new(as_f32(lhs)) <= MaybeNan::new(as_f32(rhs))),
+        BinaryOp::Gt => Value::Bool(MaybeNan::new(as_f32(lhs)) > MaybeNan::new(as_f32(rhs))),
+        BinaryOp::Ge => Value::Bool(MaybeNan::new(as_f32(lhs)) >= MaybeNan::new(as_f32(rhs))),
+        BinaryOp::Eq => Value::Bool(values_eq(lhs, rhs)),
+        BinaryOp::Ne => Value::Bool(!values_eq(lhs, rhs)),
+        BinaryOp::And => Value::Bool(as_bool(lhs) && as_bool(rhs)),
+        BinaryOp::Or => Value::Bool(as_bool(lhs) || as_bool(rhs)),
+    }
+}
+
+/// Shared vector component extraction.
+#[inline]
+pub fn eval_swizzle(v: Value, comp: Comp) -> Value {
+    let out = match (v, comp) {
+        (Value::Vec2(x, _), Comp::X) => x,
+        (Value::Vec2(_, y), Comp::Y) => y,
+        (Value::Vec3(x, _, _), Comp::X) => x,
+        (Value::Vec3(_, y, _), Comp::Y) => y,
+        (Value::Vec3(_, _, z), Comp::Z) => z,
+        (Value::Vec4(x, _, _, _), Comp::X) => x,
+        (Value::Vec4(_, y, _, _), Comp::Y) => y,
+        (Value::Vec4(_, _, z, _), Comp::Z) => z,
+        (Value::Vec4(_, _, _, w), Comp::W) => w,
+        _ => 0.0,
+    };
+    Value::Float(out)
+}
+
+/// Shared 1-argument built-in evaluation.
+#[inline]
+pub fn eval_builtin1(b: Builtin1, a: Value) -> Value {
+    match b {
+        Builtin1::Vec3Splat => {
+            let x = as_f32(a);
+            Value::Vec3(x, x, x)
+        }
+        Builtin1::Vec4Splat => {
+            let x = as_f32(a);
+            Value::Vec4(x, x, x, x)
+        }
+        Builtin1::Length => {
+            let (x, y, z) = as_vec3(a);
+            Value::Float(vec3_length(x, y, z))
+        }
+        Builtin1::Normalize => {
+            let (x, y, z) = as_vec3(a);
+            let (nx, ny, nz) = safe_normalize(x, y, z);
+            Value::Vec3(nx, ny, nz)
+        }
+        Builtin1::AbsF32 => Value::Float(f32_abs(as_f32(a))),
+        Builtin1::AbsVec3 => {
+            let (x, y, z) = as_vec3(a);
+            Value::Vec3(f32_abs(x), f32_abs(y), f32_abs(z))
+        }
+        Builtin1::Floor => Value::Float(safe_floor(as_f32(a))),
+    }
+}
+
+/// Shared 2-argument built-in evaluation.
+#[inline]
+pub fn eval_builtin2(b: Builtin2, a: Value, b_val: Value) -> Value {
+    match b {
+        Builtin2::Vec2 => Value::Vec2(as_f32(a), as_f32(b_val)),
+        Builtin2::Dot => {
+            let (ax, ay, az) = as_vec3(a);
+            let (bx, by, bz) = as_vec3(b_val);
+            Value::Float(f32_add(f32_add(f32_mul(ax, bx), f32_mul(ay, by)), f32_mul(az, bz)))
+        }
+        Builtin2::Cross => {
+            let (ax, ay, az) = as_vec3(a);
+            let (bx, by, bz) = as_vec3(b_val);
+            Value::Vec3(
+                f32_sub(f32_mul(ay, bz), f32_mul(az, by)),
+                f32_sub(f32_mul(az, bx), f32_mul(ax, bz)),
+                f32_sub(f32_mul(ax, by), f32_mul(ay, bx)),
+            )
+        }
+        Builtin2::MinF32 => Value::Float(f32_min(as_f32(a), as_f32(b_val))),
+        Builtin2::MinVec3 => {
+            let (ax, ay, az) = as_vec3(a);
+            let (bx, by, bz) = as_vec3(b_val);
+            Value::Vec3(f32_min(ax, bx), f32_min(ay, by), f32_min(az, bz))
+        }
+        Builtin2::MaxF32 => Value::Float(f32_max(as_f32(a), as_f32(b_val))),
+        Builtin2::MaxVec3 => {
+            let (ax, ay, az) = as_vec3(a);
+            let (bx, by, bz) = as_vec3(b_val);
+            Value::Vec3(f32_max(ax, bx), f32_max(ay, by), f32_max(az, bz))
+        }
+        Builtin2::Pow => Value::Float(safe_pow(as_f32(a), as_f32(b_val))),
+        Builtin2::Wireframe => {
+            let (bx, by, bz) = as_vec3(a);
+            Value::Float(wireframe(bx, by, bz, as_f32(b_val)))
+        }
+    }
+}
+
+/// Shared 3-argument built-in evaluation.
+#[inline]
+pub fn eval_builtin3(b: Builtin3, a: Value, b_val: Value, c: Value) -> Value {
+    match b {
+        Builtin3::Vec3 => Value::Vec3(as_f32(a), as_f32(b_val), as_f32(c)),
+        Builtin3::ClampF32 => Value::Float(f32_clamp(as_f32(a), as_f32(b_val), as_f32(c))),
+        Builtin3::ClampVec3 => {
+            let (x, y, z) = as_vec3(a);
+            let lo = as_f32(b_val);
+            let hi = as_f32(c);
+            Value::Vec3(f32_clamp(x, lo, hi), f32_clamp(y, lo, hi), f32_clamp(z, lo, hi))
+        }
+        Builtin3::MixF32 => Value::Float(f32_mix(as_f32(a), as_f32(b_val), as_f32(c))),
+        Builtin3::MixVec3 => {
+            let (ax, ay, az) = as_vec3(a);
+            let (bx, by, bz) = as_vec3(b_val);
+            let t = as_f32(c);
+            Value::Vec3(f32_mix(ax, bx, t), f32_mix(ay, by, t), f32_mix(az, bz, t))
+        }
+        Builtin3::Smoothstep => Value::Float(smoothstep(as_f32(a), as_f32(b_val), as_f32(c))),
+    }
+}
+
+/// Shared 4-argument built-in evaluation.
+#[inline]
+pub fn eval_builtin4(b: Builtin4, a: Value, b_val: Value, c: Value, d: Value) -> Value {
+    match b {
+        Builtin4::Vec4 => Value::Vec4(as_f32(a), as_f32(b_val), as_f32(c), as_f32(d)),
+    }
+}

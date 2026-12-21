@@ -1,0 +1,473 @@
+//! Unit tests for OBJ/PLY parsing, topology diagnostics, and safety invariants.
+
+use crate::types::{Mesh, ParseError, Triangle, Vec2, Vec3, is_finite_vec3};
+use crate::{compute_stats, parse_obj, parse_ply};
+
+fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
+    (a - b).abs() <= eps
+}
+
+fn assert_mesh_invariants(mesh: &Mesh) {
+    let vlen = mesh.positions.len();
+    assert!(mesh.normals.len() == vlen);
+    let mut i: usize = 0;
+    while i < vlen {
+        assert!(is_finite_vec3(mesh.positions[i]));
+        assert!(is_finite_vec3(mesh.normals[i]));
+        i += 1;
+    }
+    let mut t: usize = 0;
+    while t < mesh.triangles.len() {
+        let tri = mesh.triangles[t];
+        assert!(tri.i0 < vlen);
+        assert!(tri.i1 < vlen);
+        assert!(tri.i2 < vlen);
+        t += 1;
+    }
+}
+
+fn push_f32_le(out: &mut Vec<u8>, v: f32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_f64_le(out: &mut Vec<u8>, v: f64) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_i32_le(out: &mut Vec<u8>, v: i32) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+#[test]
+fn cube_obj_parses_and_is_watertight() {
+    let src = b"# cube with CRLF and extra spaces\r\n\
+o Cube\r\n\
+  v  -1.0  -1.0  -1.0\r\n\
+v 1.0 -1.0 -1.0\r\n\
+v 1.0 1.0 -1.0\r\n\
+v -1.0 1.0 -1.0\r\n\
+v -1.0 -1.0 1.0\r\n\
+v 1.0 -1.0 1.0\r\n\
+v 1.0 1.0 1.0\r\n\
+v -1.0 1.0 1.0\r\n\
+vt 0.0 0.0\r\n\
+vt 1.0 0.0\r\n\
+vt 1.0 1.0\r\n\
+vt 0.0 1.0\r\n\
+usemtl clay\r\n\
+s off\r\n\
+f 1/1 3/3 2/2\r\n\
+f 1/1 4/4 3/3\r\n\
+f 5/1 6/2 7/3\r\n\
+f 5/1 7/3 8/4\r\n\
+f 1/1 2/2 6/3\r\n\
+f 1/1 6/3 5/4\r\n\
+f 3/1 4/2 8/3\r\n\
+f 3/1 8/3 7/4\r\n\
+f 1/1 5/2 8/3\r\n\
+f 1/1 8/3 4/4\r\n\
+f 2/1 3/2 7/3\r\n\
+f 2/1 7/3 6/4\r\n";
+
+    let mesh = match parse_obj(src) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&mesh);
+    let stats = compute_stats(&mesh);
+    assert!(stats.vertex_count == 8);
+    assert!(stats.triangle_count == 12);
+    assert!(stats.degenerate_triangles == 0);
+    assert!(stats.boundary_edges == 0);
+    assert!(stats.non_manifold_edges == 0);
+    assert!(approx_eq(stats.bbox_min.x, -1.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_min.y, -1.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_min.z, -1.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_max.x, 1.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_max.y, 1.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_max.z, 1.0, 1.0e-6));
+}
+
+#[test]
+fn obj_quad_and_pentagon_fan_triangulation() {
+    let quad_src = b"v 0 0 0\nv 1 0 0\nv 1 1 0\nv 0 1 0\nf 1 2 3 4\n";
+    let quad = match parse_obj(quad_src) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&quad);
+    assert!(quad.triangles.len() == 2);
+    assert!(quad.triangles[0].i0 == 0 && quad.triangles[0].i1 == 1 && quad.triangles[0].i2 == 2);
+    assert!(quad.triangles[1].i0 == 0 && quad.triangles[1].i1 == 2 && quad.triangles[1].i2 == 3);
+    let qstats = compute_stats(&quad);
+    assert!(qstats.boundary_edges == 4);
+    assert!(qstats.non_manifold_edges == 0);
+
+    let pent_src = b"v 0 0 0\nv 2 0 0\nv 3 1 0\nv 1 2 0\nv -1 1 0\nf 1 2 3 4 5\n";
+    let pent = match parse_obj(pent_src) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&pent);
+    assert!(pent.triangles.len() == 3);
+    assert!(pent.triangles[2].i0 == 0 && pent.triangles[2].i1 == 3 && pent.triangles[2].i2 == 4);
+    let pstats = compute_stats(&pent);
+    assert!(pstats.boundary_edges == 5);
+    assert!(pstats.non_manifold_edges == 0);
+}
+
+#[test]
+fn obj_negative_indices_and_face_formats() {
+    let src = b"\
+v 0 0 0\n\
+v 1 0 0\n\
+v 0 1 0\n\
+v 1 1 0\n\
+vt 0.25 0.75\n\
+vn 0 0 -1\n\
+f -4/-1/-1 -3//-1 -2/-1\n\
+f -3 -1 -2\n";
+
+    let mesh = match parse_obj(src) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.positions.len() == 4);
+    assert!(mesh.triangles.len() == 2);
+    assert!(mesh.triangles[0].i0 == 0 && mesh.triangles[0].i1 == 1 && mesh.triangles[0].i2 == 2);
+    assert!(approx_eq(mesh.triangles[0].uv0.u, 0.25, 1.0e-6));
+    assert!(approx_eq(mesh.triangles[0].uv0.v, 0.75, 1.0e-6));
+    assert!(approx_eq(mesh.normals[0].z, -1.0, 1.0e-5));
+    assert!(approx_eq(mesh.normals[1].z, -1.0, 1.0e-5));
+    assert!(approx_eq(mesh.normals[2].z, -1.0, 1.0e-5));
+}
+
+#[test]
+fn obj_fallback_smooth_normals() {
+    let src = b"v 0 0 0 # origin\nv 1 0 0 # +x\nv 0 1 0 # +y\nvt 0.5 # u only\nvt 0.25 0.75 # uv\nf 1/1 2/2 3/2 # tri\n";
+    let mesh = match parse_obj(src) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(approx_eq(mesh.triangles[0].uv0.u, 0.5, 1.0e-6));
+    assert!(approx_eq(mesh.triangles[0].uv0.v, 0.0, 1.0e-6));
+    assert!(approx_eq(mesh.triangles[0].uv1.u, 0.25, 1.0e-6));
+    assert!(approx_eq(mesh.triangles[0].uv1.v, 0.75, 1.0e-6));
+    assert!(approx_eq(mesh.normals[0].x, 0.0, 1.0e-5));
+    assert!(approx_eq(mesh.normals[0].y, 0.0, 1.0e-5));
+    assert!(approx_eq(mesh.normals[0].z, 1.0, 1.0e-5));
+}
+
+#[test]
+fn obj_malformed_inputs_rejected() {
+    assert!(matches!(parse_obj(b""), Err(ParseError::EmptyInput)));
+    assert!(matches!(parse_obj(b"# only comments\r\n   \t\r\n"), Err(ParseError::EmptyInput)));
+
+    // Matches `bench/gen_mesh.py --format obj --malformed`.
+    let malformed = b"\
+# adversarial malformed OBJ for safety & totality testing\n\
+v 0.0 0.0 0.0\n\
+v nan inf -inf\n\
+v 1.0\n\
+vt 0.5\n\
+f 1 2 999999\n\
+f -999999 0 1\n\
+f 1/1/1 2//2 3/abc/4\n\
+f 1 1 1\n\
+f 1 2\n\
+v 1e39 -1e39 0.0\n";
+    assert!(matches!(parse_obj(malformed), Err(ParseError::MalformedData)));
+
+    assert!(matches!(
+        parse_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 99\n"),
+        Err(ParseError::MalformedData)
+    ));
+    assert!(matches!(
+        parse_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf -99 1 2\n"),
+        Err(ParseError::MalformedData)
+    ));
+    assert!(matches!(
+        parse_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n"),
+        Err(ParseError::MalformedData)
+    ));
+    assert!(matches!(
+        parse_obj(b"v 1e39 0.0 0.0\n"),
+        Err(ParseError::MalformedData)
+    ));
+    assert!(matches!(
+        parse_obj(b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1/1/1 2//2 3/abc/4\n"),
+        Err(ParseError::MalformedData)
+    ));
+    assert!(matches!(
+        parse_obj(b"v 0 0 0\nv 1 0 0\nf 1 2\n"),
+        Err(ParseError::MalformedData)
+    ));
+}
+
+#[test]
+fn ply_ascii_cube_and_unknown_props() {
+    let cube_ply = b"\
+ply\n\
+format ascii 1.0\n\
+comment synthetic ASCII PLY cube\n\
+element vertex 8\n\
+property float x\n\
+property float y\n\
+property float z\n\
+property float s\n\
+property float t\n\
+element face 12\n\
+property list uchar int vertex_indices\n\
+end_header\n\
+-1.0 -1.0 -1.0 0.0 0.0\n\
+1.0 -1.0 -1.0 1.0 0.0\n\
+1.0 1.0 -1.0 1.0 1.0\n\
+-1.0 1.0 -1.0 0.0 1.0\n\
+-1.0 -1.0 1.0 0.0 0.0\n\
+1.0 -1.0 1.0 1.0 0.0\n\
+1.0 1.0 1.0 1.0 1.0\n\
+-1.0 1.0 1.0 0.0 1.0\n\
+3 0 2 1\n\
+3 0 3 2\n\
+3 4 5 6\n\
+3 4 6 7\n\
+3 0 1 5\n\
+3 0 5 4\n\
+3 2 3 7\n\
+3 2 7 6\n\
+3 0 4 7\n\
+3 0 7 3\n\
+3 1 2 6\n\
+3 1 6 5\n";
+
+    let mesh = match parse_ply(cube_ply) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&mesh);
+    let stats = compute_stats(&mesh);
+    assert!(stats.vertex_count == 8);
+    assert!(stats.triangle_count == 12);
+    assert!(stats.degenerate_triangles == 0);
+    assert!(stats.boundary_edges == 0);
+    assert!(stats.non_manifold_edges == 0);
+    assert!(approx_eq(mesh.triangles[0].uv1.u, 1.0, 1.0e-6));
+    assert!(approx_eq(mesh.triangles[0].uv1.v, 1.0, 1.0e-6));
+
+    // Double coords, u/v aliases, unknown vertex property, unknown element, quad `vertex_index`.
+    let quad_ply = b"\
+ply\n\
+format ascii 1.0\n\
+element vertex 4\n\
+property double x\n\
+property double y\n\
+property double z\n\
+property float u\n\
+property float v\n\
+property uchar red\n\
+element edge 1\n\
+property int v1\n\
+property int v2\n\
+element face 1\n\
+property list uchar uint vertex_index\n\
+end_header\n\
+0.0 0.0 0.0 0.0 0.0 255\n\
+1.0 0.0 0.0 1.0 0.0 128\n\
+1.0 1.0 0.0 1.0 1.0 64\n\
+0.0 1.0 0.0 0.0 1.0 0\n\
+0 1\n\
+4 0 1 2 3\n";
+
+    let qmesh = match parse_ply(quad_ply) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&qmesh);
+    assert!(qmesh.positions.len() == 4);
+    assert!(qmesh.triangles.len() == 2);
+    assert!(qmesh.triangles[0].i0 == 0 && qmesh.triangles[0].i1 == 1 && qmesh.triangles[0].i2 == 2);
+    assert!(qmesh.triangles[1].i0 == 0 && qmesh.triangles[1].i1 == 2 && qmesh.triangles[1].i2 == 3);
+    assert!(approx_eq(qmesh.triangles[0].uv2.u, 1.0, 1.0e-6));
+    assert!(approx_eq(qmesh.triangles[0].uv2.v, 1.0, 1.0e-6));
+}
+
+#[test]
+fn ply_binary_le_quad_and_double_and_skip() {
+    let mut buf: Vec<u8> = Vec::new();
+    let header = b"\
+ply\n\
+format binary_little_endian 1.0\n\
+element vertex 4\n\
+property double x\n\
+property double y\n\
+property double z\n\
+property uchar tag\n\
+property float s\n\
+property float t\n\
+element face 1\n\
+property list uchar int vertex_indices\n\
+end_header\n";
+    buf.extend_from_slice(header);
+
+    push_f64_le(&mut buf, 0.0);
+    push_f64_le(&mut buf, 0.0);
+    push_f64_le(&mut buf, 0.0);
+    buf.push(42);
+    push_f32_le(&mut buf, 0.0);
+    push_f32_le(&mut buf, 0.0);
+
+    push_f64_le(&mut buf, 2.0);
+    push_f64_le(&mut buf, 0.0);
+    push_f64_le(&mut buf, 0.0);
+    buf.push(43);
+    push_f32_le(&mut buf, 1.0);
+    push_f32_le(&mut buf, 0.0);
+
+    push_f64_le(&mut buf, 2.0);
+    push_f64_le(&mut buf, 3.0);
+    push_f64_le(&mut buf, 0.0);
+    buf.push(44);
+    push_f32_le(&mut buf, 1.0);
+    push_f32_le(&mut buf, 1.0);
+
+    push_f64_le(&mut buf, 0.0);
+    push_f64_le(&mut buf, 3.0);
+    push_f64_le(&mut buf, 0.0);
+    buf.push(45);
+    push_f32_le(&mut buf, 0.0);
+    push_f32_le(&mut buf, 1.0);
+
+    buf.push(4);
+    push_i32_le(&mut buf, 0);
+    push_i32_le(&mut buf, 1);
+    push_i32_le(&mut buf, 2);
+    push_i32_le(&mut buf, 3);
+
+    let mesh = match parse_ply(&buf) {
+        Ok(m) => m,
+        Err(_) => panic!(),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.positions.len() == 4);
+    assert!(mesh.triangles.len() == 2);
+    let stats = compute_stats(&mesh);
+    assert!(approx_eq(stats.bbox_max.x, 2.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_max.y, 3.0, 1.0e-6));
+    assert!(stats.boundary_edges == 4);
+    assert!(stats.non_manifold_edges == 0);
+    assert!(approx_eq(mesh.triangles[1].uv2.v, 1.0, 1.0e-6));
+}
+
+#[test]
+fn ply_malformed_and_truncated_rejected() {
+    assert!(matches!(parse_ply(b""), Err(ParseError::EmptyInput)));
+    assert!(matches!(parse_ply(b"not a ply\n"), Err(ParseError::InvalidHeader)));
+    assert!(matches!(
+        parse_ply(b"ply\nformat binary_big_endian 1.0\nelement vertex 0\nproperty float x\nproperty float y\nproperty float z\nend_header\n"),
+        Err(ParseError::UnsupportedFormat)
+    ));
+    assert!(matches!(
+        parse_ply(b"ply\nformat ascii 1.0\nelement vertex 1\nproperty float x\nproperty float y\nproperty float z\n"),
+        Err(ParseError::InvalidHeader)
+    ));
+
+    // Matches `bench/gen_mesh.py --format ply-ascii --malformed`.
+    let bad_ascii = b"\
+ply\n\
+format ascii 1.0\n\
+element vertex 5\n\
+property float x\n\
+property float y\n\
+property float z\n\
+element face 3\n\
+property list uchar int vertex_indices\n\
+end_header\n\
+0 0 0\n\
+1 nan 2\n\
+3 0 99999 1\n\
+255 0 1\n";
+    assert!(matches!(parse_ply(bad_ascii), Err(ParseError::MalformedData)));
+
+    // Matches `bench/gen_mesh.py --format ply-bin --malformed`.
+    let mut bad_bin: Vec<u8> = Vec::new();
+    bad_bin.extend_from_slice(
+        b"ply\n\
+format binary_little_endian 1.0\n\
+element vertex 1000\n\
+property float x\n\
+property float y\n\
+property float z\n\
+element face 500\n\
+property list uchar int vertex_indices\n\
+end_header\n",
+    );
+    let mut r: usize = 0;
+    while r < 4 {
+        bad_bin.extend_from_slice(&[0x00, 0x01, 0x02, 0xff]);
+        r += 1;
+    }
+    assert!(matches!(parse_ply(&bad_bin), Err(ParseError::MalformedData)));
+
+    // NaN vertex payload in binary LE.
+    let mut nan_bin: Vec<u8> = Vec::new();
+    nan_bin.extend_from_slice(
+        b"ply\n\
+format binary_little_endian 1.0\n\
+element vertex 1\n\
+property float x\n\
+property float y\n\
+property float z\n\
+end_header\n",
+    );
+    push_f32_le(&mut nan_bin, f32::from_bits(0x7fc0_0000));
+    push_f32_le(&mut nan_bin, 0.0);
+    push_f32_le(&mut nan_bin, 0.0);
+    assert!(matches!(parse_ply(&nan_bin), Err(ParseError::MalformedData)));
+}
+
+#[test]
+fn stats_degenerate_and_non_manifold_edges() {
+    let mut positions: Vec<Vec3> = Vec::new();
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: -1.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+    positions.push(Vec3 { x: 2.0, y: 0.0, z: 0.0 }); // collinear with 0 and 1
+
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut i: usize = 0;
+    while i < positions.len() {
+        normals.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+        i += 1;
+    }
+
+    let z = Vec2 { u: 0.0, v: 0.0 };
+    let mut triangles: Vec<Triangle> = Vec::new();
+    // Three triangles sharing undirected edge (0, 1).
+    triangles.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z, uv1: z, uv2: z });
+    triangles.push(Triangle { i0: 1, i1: 0, i2: 3, uv0: z, uv1: z, uv2: z });
+    triangles.push(Triangle { i0: 0, i1: 1, i2: 4, uv0: z, uv1: z, uv2: z });
+    // Duplicate-index degenerate triangle.
+    triangles.push(Triangle { i0: 0, i1: 0, i2: 1, uv0: z, uv1: z, uv2: z });
+    // Collinear zero-area degenerate triangle.
+    triangles.push(Triangle { i0: 0, i1: 1, i2: 5, uv0: z, uv1: z, uv2: z });
+
+    let mesh = Mesh {
+        positions,
+        normals,
+        triangles,
+    };
+    let stats = compute_stats(&mesh);
+    assert!(stats.vertex_count == 6);
+    assert!(stats.triangle_count == 5);
+    assert!(stats.degenerate_triangles == 2);
+    // Edge (0,1) has 4 incident distinct-index triangles -> 1 non-manifold edge.
+    assert!(stats.non_manifold_edges == 1);
+    assert!(stats.boundary_edges == 8);
+    assert!(approx_eq(stats.bbox_min.y, -1.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_max.x, 2.0, 1.0e-6));
+    assert!(approx_eq(stats.bbox_max.z, 1.0, 1.0e-6));
+}

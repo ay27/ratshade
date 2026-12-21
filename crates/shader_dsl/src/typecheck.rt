@@ -1,0 +1,526 @@
+//! Static type checker for `.rsl` shaders matching `docs/SHADER_DSL.md` Sections 3–5.
+//!
+//! Resolves every identifier to either a `FragCtx` input or a lexical local slot,
+//! resolves every built-in overload to `Builtin1`/`Builtin2`/`Builtin3`/`Builtin4`,
+//! and enforces root output type `Ty::Vec3`.
+
+use crate::ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES};
+use crate::types::{
+    BinaryOp, Builtin1, Builtin2, Builtin3, Builtin4, Comp, CompileError, InputKind, Ty, UnaryOp,
+    Value, bytes_eq, lookup_input,
+};
+
+/// Resolved typed AST node stored in `TypedAst::nodes`.
+#[derive(Clone, Copy, Drop)]
+pub enum TypedKind {
+    LitConst(Value),
+    LoadInput(InputKind),
+    LoadLocal(usize),
+    Let {
+        slot: usize,
+        init: usize,
+        body: usize,
+    },
+    If {
+        cond: usize,
+        then_br: usize,
+        else_br: usize,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: usize,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: usize,
+        rhs: usize,
+    },
+    Swizzle {
+        target: usize,
+        comp: Comp,
+    },
+    Call1(Builtin1, usize),
+    Call2(Builtin2, usize, usize),
+    Call3(Builtin3, usize, usize, usize),
+    Call4(Builtin4, usize, usize, usize, usize),
+}
+
+#[derive(Clone, Copy, Drop)]
+pub struct TypedNode {
+    pub ty: Ty,
+    pub kind: TypedKind,
+}
+
+/// Statically verified shader AST ready for both `eval_ast` and `compile`.
+#[derive(Drop)]
+pub struct TypedAst {
+    pub nodes: Vec<TypedNode>,
+    pub max_locals: usize,
+    pub root: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct Binding {
+    name_start: usize,
+    name_end: usize,
+    ty: Ty,
+    slot: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct LetLink {
+    slot: usize,
+    init: usize,
+}
+
+struct Checker<'a> {
+    ast: &'a Ast,
+    nodes: Vec<TypedNode>,
+    scope: Vec<Binding>,
+    max_locals: usize,
+}
+
+impl<'a> Checker<'a> {
+    fn new(ast: &'a Ast) -> Checker<'a> {
+        Checker {
+            ast,
+            nodes: Vec::new(),
+            scope: Vec::new(),
+            max_locals: 0,
+        }
+    }
+
+    fn slice(&self, start: usize, end: usize) -> Result<&'a [u8], CompileError> {
+        if start <= end && end <= self.ast.source.len() {
+            Ok(&self.ast.source.as_slice()[start..end])
+        } else {
+            Err(CompileError::TypeError)
+        }
+    }
+
+    fn push_typed(&mut self, ty: Ty, kind: TypedKind) -> Result<usize, CompileError> {
+        if self.nodes.len() >= MAX_NODES {
+            return Err(CompileError::TypeError);
+        }
+        let id = self.nodes.len();
+        self.nodes.push(TypedNode { ty, kind });
+        Ok(id)
+    }
+
+    fn lookup_local(&self, name: &[u8]) -> Option<(usize, Ty)> {
+        let mut i = self.scope.len();
+        while i > 0 {
+            i -= 1;
+            let b = self.scope[i];
+            if b.name_start <= b.name_end && b.name_end <= self.ast.source.len() {
+                let bname = &self.ast.source.as_slice()[b.name_start..b.name_end];
+                if bytes_eq(bname, name) {
+                    return Some((b.slot, b.ty));
+                }
+            }
+        }
+        None
+    }
+
+    fn push_local(&mut self, name_start: usize, name_end: usize, ty: Ty) -> usize {
+        let slot = self.scope.len();
+        self.scope.push(Binding {
+            name_start,
+            name_end,
+            ty,
+            slot,
+        });
+        if self.scope.len() > self.max_locals {
+            self.max_locals = self.scope.len();
+        }
+        slot
+    }
+
+    fn check_node(&mut self, mut node_id: usize, depth: usize) -> Result<(usize, Ty), CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::TypeError);
+        }
+        let saved_scope_len = self.scope.len();
+        let mut lets: Vec<LetLink> = Vec::new();
+
+        // Walk `Let` chains iteratively so long flat `let` blocks do not consume recursion depth.
+        let (mut body_id, body_ty) = loop {
+            if node_id >= self.ast.nodes.len() {
+                self.scope.truncate(saved_scope_len);
+                return Err(CompileError::TypeError);
+            }
+            let node = self.ast.nodes[node_id];
+            match node {
+                ExprNode::Let {
+                    name_start,
+                    name_end,
+                    init,
+                    body,
+                } => {
+                    let (typed_init, init_ty) = match self.check_node(init, depth + 1) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            self.scope.truncate(saved_scope_len);
+                            return Err(e);
+                        }
+                    };
+                    let slot = self.push_local(name_start, name_end, init_ty);
+                    lets.push(LetLink {
+                        slot,
+                        init: typed_init,
+                    });
+                    node_id = body;
+                }
+                _ => {
+                    let res = self.check_non_let(node, depth);
+                    match res {
+                        Ok(pair) => break pair,
+                        Err(e) => {
+                            self.scope.truncate(saved_scope_len);
+                            return Err(e);
+                        }
+                    }
+                }
+            }
+        };
+
+        self.scope.truncate(saved_scope_len);
+
+        while let Some(link) = lets.pop() {
+            body_id = self.push_typed(
+                body_ty,
+                TypedKind::Let {
+                    slot: link.slot,
+                    init: link.init,
+                    body: body_id,
+                },
+            )?;
+        }
+        Ok((body_id, body_ty))
+    }
+
+    fn check_non_let(
+        &mut self,
+        node: ExprNode,
+        depth: usize,
+    ) -> Result<(usize, Ty), CompileError> {
+        match node {
+            ExprNode::LitFloat(x) => {
+                let id = self.push_typed(Ty::F32, TypedKind::LitConst(Value::Float(x)))?;
+                Ok((id, Ty::F32))
+            }
+            ExprNode::LitBool(b) => {
+                let id = self.push_typed(Ty::Bool, TypedKind::LitConst(Value::Bool(b)))?;
+                Ok((id, Ty::Bool))
+            }
+            ExprNode::Ident { start, end } => {
+                let name = self.slice(start, end)?;
+                if let Some((slot, ty)) = self.lookup_local(name) {
+                    let id = self.push_typed(ty, TypedKind::LoadLocal(slot))?;
+                    Ok((id, ty))
+                } else if let Some((kind, ty)) = lookup_input(name) {
+                    let id = self.push_typed(ty, TypedKind::LoadInput(kind))?;
+                    Ok((id, ty))
+                } else {
+                    Err(CompileError::TypeError)
+                }
+            }
+            ExprNode::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let (tc, c_ty) = self.check_node(cond, depth + 1)?;
+                if c_ty != Ty::Bool {
+                    return Err(CompileError::TypeError);
+                }
+                let (tt, t_ty) = self.check_node(then_br, depth + 1)?;
+                let (te, e_ty) = self.check_node(else_br, depth + 1)?;
+                if t_ty != e_ty {
+                    return Err(CompileError::TypeError);
+                }
+                let id = self.push_typed(
+                    t_ty,
+                    TypedKind::If {
+                        cond: tc,
+                        then_br: tt,
+                        else_br: te,
+                    },
+                )?;
+                Ok((id, t_ty))
+            }
+            ExprNode::Unary { op, operand } => {
+                let (to, o_ty) = self.check_node(operand, depth + 1)?;
+                let res_ty = match op {
+                    UnaryOp::Neg => match o_ty {
+                        Ty::F32 | Ty::Vec2 | Ty::Vec3 | Ty::Vec4 => o_ty,
+                        Ty::Bool => return Err(CompileError::TypeError),
+                    },
+                    UnaryOp::Not => {
+                        if o_ty == Ty::Bool {
+                            Ty::Bool
+                        } else {
+                            return Err(CompileError::TypeError);
+                        }
+                    }
+                };
+                let id = self.push_typed(res_ty, TypedKind::Unary { op, operand: to })?;
+                Ok((id, res_ty))
+            }
+            ExprNode::Binary { op, lhs, rhs } => {
+                let (tl, l_ty) = self.check_node(lhs, depth + 1)?;
+                let (tr, r_ty) = self.check_node(rhs, depth + 1)?;
+                let res_ty = check_binary_ty(op, l_ty, r_ty)?;
+                let id = self.push_typed(
+                    res_ty,
+                    TypedKind::Binary {
+                        op,
+                        lhs: tl,
+                        rhs: tr,
+                    },
+                )?;
+                Ok((id, res_ty))
+            }
+            ExprNode::Swizzle { target, comp } => {
+                let (tt, t_ty) = self.check_node(target, depth + 1)?;
+                let valid = match (t_ty, comp) {
+                    (Ty::Vec2, Comp::X) | (Ty::Vec2, Comp::Y) => true,
+                    (Ty::Vec3, Comp::X) | (Ty::Vec3, Comp::Y) | (Ty::Vec3, Comp::Z) => true,
+                    (Ty::Vec4, Comp::X)
+                    | (Ty::Vec4, Comp::Y)
+                    | (Ty::Vec4, Comp::Z)
+                    | (Ty::Vec4, Comp::W) => true,
+                    _ => false,
+                };
+                if !valid {
+                    return Err(CompileError::TypeError);
+                }
+                let id = self.push_typed(Ty::F32, TypedKind::Swizzle { target: tt, comp })?;
+                Ok((id, Ty::F32))
+            }
+            ExprNode::Call {
+                name_start,
+                name_end,
+                args_start,
+                args_len,
+            } => self.check_call(name_start, name_end, args_start, args_len, depth),
+            ExprNode::Let { .. } => Err(CompileError::TypeError),
+        }
+    }
+
+    fn check_call(
+        &mut self,
+        name_start: usize,
+        name_end: usize,
+        args_start: usize,
+        args_len: usize,
+        depth: usize,
+    ) -> Result<(usize, Ty), CompileError> {
+        if args_start > self.ast.args.len() || args_len > self.ast.args.len() - args_start {
+            return Err(CompileError::TypeError);
+        }
+        if args_len == 0 || args_len > 4 {
+            return Err(CompileError::TypeError);
+        }
+        let mut arg_ids: [usize; 4] = [0; 4];
+        let mut arg_tys: [Ty; 4] = [Ty::F32; 4];
+        let mut i: usize = 0;
+        while i < args_len {
+            let (aid, aty) = self.check_node(self.ast.args[args_start + i], depth + 1)?;
+            arg_ids[i] = aid;
+            arg_tys[i] = aty;
+            i += 1;
+        }
+        let name = self.slice(name_start, name_end)?;
+        let (a0, a1, a2, a3) = (arg_ids[0], arg_ids[1], arg_ids[2], arg_ids[3]);
+        let (t0, t1, t2, t3) = (arg_tys[0], arg_tys[1], arg_tys[2], arg_tys[3]);
+
+        if bytes_eq(name, b"vec2") {
+            if args_len == 2 && t0 == Ty::F32 && t1 == Ty::F32 {
+                let id = self.push_typed(Ty::Vec2, TypedKind::Call2(Builtin2::Vec2, a0, a1))?;
+                return Ok((id, Ty::Vec2));
+            }
+        } else if bytes_eq(name, b"vec3") {
+            if args_len == 1 && t0 == Ty::F32 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call1(Builtin1::Vec3Splat, a0))?;
+                return Ok((id, Ty::Vec3));
+            }
+            if args_len == 3 && t0 == Ty::F32 && t1 == Ty::F32 && t2 == Ty::F32 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call3(Builtin3::Vec3, a0, a1, a2))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"vec4") {
+            if args_len == 1 && t0 == Ty::F32 {
+                let id = self.push_typed(Ty::Vec4, TypedKind::Call1(Builtin1::Vec4Splat, a0))?;
+                return Ok((id, Ty::Vec4));
+            }
+            if args_len == 4 && t0 == Ty::F32 && t1 == Ty::F32 && t2 == Ty::F32 && t3 == Ty::F32 {
+                let id =
+                    self.push_typed(Ty::Vec4, TypedKind::Call4(Builtin4::Vec4, a0, a1, a2, a3))?;
+                return Ok((id, Ty::Vec4));
+            }
+        } else if bytes_eq(name, b"dot") {
+            if args_len == 2 && t0 == Ty::Vec3 && t1 == Ty::Vec3 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call2(Builtin2::Dot, a0, a1))?;
+                return Ok((id, Ty::F32));
+            }
+        } else if bytes_eq(name, b"cross") {
+            if args_len == 2 && t0 == Ty::Vec3 && t1 == Ty::Vec3 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call2(Builtin2::Cross, a0, a1))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"length") {
+            if args_len == 1 && t0 == Ty::Vec3 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call1(Builtin1::Length, a0))?;
+                return Ok((id, Ty::F32));
+            }
+        } else if bytes_eq(name, b"normalize") {
+            if args_len == 1 && t0 == Ty::Vec3 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call1(Builtin1::Normalize, a0))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"clamp") {
+            if args_len == 3 && t0 == Ty::F32 && t1 == Ty::F32 && t2 == Ty::F32 {
+                let id =
+                    self.push_typed(Ty::F32, TypedKind::Call3(Builtin3::ClampF32, a0, a1, a2))?;
+                return Ok((id, Ty::F32));
+            }
+            if args_len == 3 && t0 == Ty::Vec3 && t1 == Ty::F32 && t2 == Ty::F32 {
+                let id =
+                    self.push_typed(Ty::Vec3, TypedKind::Call3(Builtin3::ClampVec3, a0, a1, a2))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"mix") {
+            if args_len == 3 && t0 == Ty::F32 && t1 == Ty::F32 && t2 == Ty::F32 {
+                let id =
+                    self.push_typed(Ty::F32, TypedKind::Call3(Builtin3::MixF32, a0, a1, a2))?;
+                return Ok((id, Ty::F32));
+            }
+            if args_len == 3 && t0 == Ty::Vec3 && t1 == Ty::Vec3 && t2 == Ty::F32 {
+                let id =
+                    self.push_typed(Ty::Vec3, TypedKind::Call3(Builtin3::MixVec3, a0, a1, a2))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"smoothstep") {
+            if args_len == 3 && t0 == Ty::F32 && t1 == Ty::F32 && t2 == Ty::F32 {
+                let id =
+                    self.push_typed(Ty::F32, TypedKind::Call3(Builtin3::Smoothstep, a0, a1, a2))?;
+                return Ok((id, Ty::F32));
+            }
+        } else if bytes_eq(name, b"abs") {
+            if args_len == 1 && t0 == Ty::F32 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call1(Builtin1::AbsF32, a0))?;
+                return Ok((id, Ty::F32));
+            }
+            if args_len == 1 && t0 == Ty::Vec3 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call1(Builtin1::AbsVec3, a0))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"min") {
+            if args_len == 2 && t0 == Ty::F32 && t1 == Ty::F32 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call2(Builtin2::MinF32, a0, a1))?;
+                return Ok((id, Ty::F32));
+            }
+            if args_len == 2 && t0 == Ty::Vec3 && t1 == Ty::Vec3 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call2(Builtin2::MinVec3, a0, a1))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"max") {
+            if args_len == 2 && t0 == Ty::F32 && t1 == Ty::F32 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call2(Builtin2::MaxF32, a0, a1))?;
+                return Ok((id, Ty::F32));
+            }
+            if args_len == 2 && t0 == Ty::Vec3 && t1 == Ty::Vec3 {
+                let id = self.push_typed(Ty::Vec3, TypedKind::Call2(Builtin2::MaxVec3, a0, a1))?;
+                return Ok((id, Ty::Vec3));
+            }
+        } else if bytes_eq(name, b"pow") {
+            if args_len == 2 && t0 == Ty::F32 && t1 == Ty::F32 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call2(Builtin2::Pow, a0, a1))?;
+                return Ok((id, Ty::F32));
+            }
+        } else if bytes_eq(name, b"floor") {
+            if args_len == 1 && t0 == Ty::F32 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call1(Builtin1::Floor, a0))?;
+                return Ok((id, Ty::F32));
+            }
+        } else if bytes_eq(name, b"wireframe") {
+            if args_len == 2 && t0 == Ty::Vec3 && t1 == Ty::F32 {
+                let id = self.push_typed(Ty::F32, TypedKind::Call2(Builtin2::Wireframe, a0, a1))?;
+                return Ok((id, Ty::F32));
+            }
+        }
+
+        Err(CompileError::TypeError)
+    }
+}
+
+fn check_binary_ty(op: BinaryOp, lhs: Ty, rhs: Ty) -> Result<Ty, CompileError> {
+    match op {
+        BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul | BinaryOp::Div => match (lhs, rhs) {
+            (Ty::F32, Ty::F32) => Ok(Ty::F32),
+            (Ty::Vec2, Ty::Vec2) | (Ty::Vec2, Ty::F32) | (Ty::F32, Ty::Vec2) => Ok(Ty::Vec2),
+            (Ty::Vec3, Ty::Vec3) | (Ty::Vec3, Ty::F32) | (Ty::F32, Ty::Vec3) => Ok(Ty::Vec3),
+            (Ty::Vec4, Ty::Vec4) | (Ty::Vec4, Ty::F32) | (Ty::F32, Ty::Vec4) => Ok(Ty::Vec4),
+            _ => Err(CompileError::TypeError),
+        },
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => {
+            if lhs == Ty::F32 && rhs == Ty::F32 {
+                Ok(Ty::Bool)
+            } else {
+                Err(CompileError::TypeError)
+            }
+        }
+        BinaryOp::Eq | BinaryOp::Ne => {
+            if lhs == rhs {
+                Ok(Ty::Bool)
+            } else {
+                Err(CompileError::TypeError)
+            }
+        }
+        BinaryOp::And | BinaryOp::Or => {
+            if lhs == Ty::Bool && rhs == Ty::Bool {
+                Ok(Ty::Bool)
+            } else {
+                Err(CompileError::TypeError)
+            }
+        }
+    }
+}
+
+/// Typecheck a parsed `Ast`, verifying all rules and enforcing root output type `Ty::Vec3`.
+pub fn typecheck(ast: &Ast) -> Result<TypedAst, CompileError> {
+    let mut checker = Checker::new(ast);
+    let (root, root_ty) = match checker.check_node(ast.root, 0) {
+        Ok(pair) => pair,
+        Err(e) => {
+            let Checker {
+                ast: _,
+                nodes: _,
+                scope: _,
+                max_locals: _,
+            } = checker;
+            return Err(e);
+        }
+    };
+    if root_ty != Ty::Vec3 {
+        let Checker {
+            ast: _,
+            nodes: _,
+            scope: _,
+            max_locals: _,
+        } = checker;
+        return Err(CompileError::TypeError);
+    }
+    let Checker {
+        ast: _,
+        nodes,
+        scope: _,
+        max_locals,
+    } = checker;
+    Ok(TypedAst {
+        nodes,
+        max_locals,
+        root,
+    })
+}

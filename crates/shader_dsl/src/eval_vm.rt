@@ -1,0 +1,129 @@
+//! Bounded single-pass flat register bytecode VM for `.rsl` shaders.
+//!
+//! Executes at most `program.code.len()` instructions, guards every register access
+//! against `program.max_regs`, enforces strictly-forward jumps (`target_pc > pc`),
+//! and delegates every operation to the exact same helpers in `crate::types` as
+//! `eval_ast`.
+
+use crate::bytecode::{Instr, Program};
+use crate::types::{
+    FragCtx, Rgb, Value, as_bool, as_vec3, eval_binary, eval_builtin1, eval_builtin2,
+    eval_builtin3, eval_builtin4, eval_swizzle, eval_unary, load_input, sanitize_rgb,
+};
+
+/// Execute a compiled `.rsl` bytecode program against `ctx`, returning finite RGB in `[0.0, 1.0]`.
+pub fn eval_vm(program: &Program, ctx: &FragCtx) -> Rgb {
+    let max_regs = program.max_regs;
+    let code_len = program.code.len();
+    let mut regs: Vec<Value> = Vec::with_capacity(max_regs);
+    while regs.len() < max_regs {
+        regs.push(Value::Float(0.0));
+    }
+
+    let mut pc: usize = 0;
+    let mut steps: usize = 0;
+
+    while pc < code_len && steps < code_len {
+        steps += 1;
+        let instr = program.code[pc];
+        match instr {
+            Instr::LoadConst(dst, val) => {
+                if dst < max_regs {
+                    regs[dst] = val;
+                }
+                pc += 1;
+            }
+            Instr::LoadInput(dst, input) => {
+                if dst < max_regs {
+                    regs[dst] = load_input(input, ctx);
+                }
+                pc += 1;
+            }
+            Instr::Copy(dst, src) => {
+                if dst < max_regs && src < max_regs {
+                    regs[dst] = regs[src];
+                }
+                pc += 1;
+            }
+            Instr::UnOp(dst, op, src) => {
+                if dst < max_regs && src < max_regs {
+                    regs[dst] = eval_unary(op, regs[src]);
+                }
+                pc += 1;
+            }
+            Instr::BinOp(dst, op, lhs, rhs) => {
+                if dst < max_regs && lhs < max_regs && rhs < max_regs {
+                    regs[dst] = eval_binary(op, regs[lhs], regs[rhs]);
+                }
+                pc += 1;
+            }
+            Instr::Call1(dst, b, a) => {
+                if dst < max_regs && a < max_regs {
+                    regs[dst] = eval_builtin1(b, regs[a]);
+                }
+                pc += 1;
+            }
+            Instr::Call2(dst, b, a, b_reg) => {
+                if dst < max_regs && a < max_regs && b_reg < max_regs {
+                    regs[dst] = eval_builtin2(b, regs[a], regs[b_reg]);
+                }
+                pc += 1;
+            }
+            Instr::Call3(dst, b, a, b_reg, c) => {
+                if dst < max_regs && a < max_regs && b_reg < max_regs && c < max_regs {
+                    regs[dst] = eval_builtin3(b, regs[a], regs[b_reg], regs[c]);
+                }
+                pc += 1;
+            }
+            Instr::Call4(dst, b, a, b_reg, c, d) => {
+                if dst < max_regs
+                    && a < max_regs
+                    && b_reg < max_regs
+                    && c < max_regs
+                    && d < max_regs
+                {
+                    regs[dst] = eval_builtin4(b, regs[a], regs[b_reg], regs[c], regs[d]);
+                }
+                pc += 1;
+            }
+            Instr::Swizzle(dst, src, comp) => {
+                if dst < max_regs && src < max_regs {
+                    regs[dst] = eval_swizzle(regs[src], comp);
+                }
+                pc += 1;
+            }
+            Instr::JumpIfFalse(cond, target) => {
+                if cond < max_regs && !as_bool(regs[cond]) && target > pc {
+                    pc = target;
+                } else {
+                    pc += 1;
+                }
+            }
+            Instr::Jump(target) => {
+                if target > pc {
+                    pc = target;
+                } else {
+                    pc += 1;
+                }
+            }
+            Instr::Return(src) => {
+                if src < max_regs {
+                    let (r, g, b) = as_vec3(regs[src]);
+                    return sanitize_rgb(r, g, b);
+                } else {
+                    return Rgb {
+                        r: 0.0,
+                        g: 0.0,
+                        b: 0.0,
+                    };
+                }
+            }
+        }
+    }
+
+    Rgb {
+        r: 0.0,
+        g: 0.0,
+        b: 0.0,
+    }
+}

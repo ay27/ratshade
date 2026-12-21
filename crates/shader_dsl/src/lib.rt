@@ -8,81 +8,37 @@
 
 #![targets("x86_64-linux")]
 
-pub struct Rgb {
-    pub r: f32,
-    pub g: f32,
-    pub b: f32,
+pub mod ast;
+pub mod bytecode;
+pub mod eval_ast;
+pub mod eval_vm;
+pub mod lexer;
+pub mod parser;
+pub mod typecheck;
+pub mod types;
+
+#[cfg(test)]
+mod tests;
+
+pub use ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES};
+pub use bytecode::{Instr, Program, compile};
+pub use eval_ast::eval_ast;
+pub use eval_vm::eval_vm;
+pub use parser::parse;
+pub use typecheck::{TypedAst, TypedKind, TypedNode, typecheck};
+pub use types::{
+    BinaryOp, Builtin1, Builtin2, Builtin3, Builtin4, Comp, CompileError, FragCtx, InputKind, Rgb,
+    Ty, UnaryOp, Value,
+};
+
+/// Lex, parse, and statically type-check a `.rsl` shader source buffer.
+pub fn parse_and_typecheck(source: &[u8]) -> Result<TypedAst, CompileError> {
+    let ast = parse(source)?;
+    typecheck(&ast)
 }
 
-pub struct FragCtx {
-    pub pos_x: f32,
-    pub pos_y: f32,
-    pub pos_z: f32,
-    pub normal_x: f32,
-    pub normal_y: f32,
-    pub normal_z: f32,
-    pub face_normal_x: f32,
-    pub face_normal_y: f32,
-    pub face_normal_z: f32,
-    pub view_dir_x: f32,
-    pub view_dir_y: f32,
-    pub view_dir_z: f32,
-    pub uv_x: f32,
-    pub uv_y: f32,
-    pub bary_x: f32,
-    pub bary_y: f32,
-    pub bary_z: f32,
-    pub depth: f32,
-    pub front_facing: bool,
-    pub face_id: f32,
-    pub tri_quality: f32,
-}
-
-pub enum Value {
-    Float(f32),
-    Vec2(f32, f32),
-    Vec3(f32, f32, f32),
-    Vec4(f32, f32, f32, f32),
-    Bool(bool),
-}
-
-pub enum Expr {
-    LitFloat(f32),
-    LitBool(bool),
-    LitVec3(f32, f32, f32),
-}
-
-pub enum Instr {
-    LoadConst(usize, Value),
-    Return(usize),
-}
-
-pub struct Program {
-    pub max_regs: usize,
-    pub code: Vec<Instr>,
-}
-
-pub enum CompileError {
-    LexError,
-    ParseError,
-    TypeError,
-}
-
-pub fn eval_ast(_expr: &Expr, _ctx: &FragCtx) -> Rgb {
-    Rgb { r: 0.0, g: 0.0, b: 0.0 }
-}
-
-pub fn compile(_expr: &Expr) -> Program {
-    Program {
-        max_regs: 1,
-        code: Vec::new(),
-    }
-}
-
-pub fn eval_vm(_program: &Program, _ctx: &FragCtx) -> Rgb {
-    Rgb { r: 0.0, g: 0.0, b: 0.0 }
-}
-
-pub fn parse_and_compile(_source: &[u8]) -> Result<Program, CompileError> {
-    Err(CompileError::ParseError)
+/// Lex, parse, type-check, and compile a `.rsl` shader source buffer to flat bytecode.
+pub fn parse_and_compile(source: &[u8]) -> Result<Program, CompileError> {
+    let typed = parse_and_typecheck(source)?;
+    Ok(compile(&typed))
 }

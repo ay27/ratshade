@@ -1,0 +1,148 @@
+//! Mesh topology diagnostics and axis-aligned bounding box computation.
+
+use core::cmp::Ordering;
+
+use crate::types::{
+    Mesh, MeshStats, Vec3, is_finite_vec3, vec3_to_f64, vec3_zero, vec3f64_cross, vec3f64_len,
+    vec3f64_sub,
+};
+
+const DEGENERATE_AREA2_EPS: f64 = 1.0e-12;
+
+#[derive(Clone, Copy, Drop)]
+struct Edge {
+    a: usize,
+    b: usize,
+}
+
+fn make_edge(u: usize, v: usize) -> Edge {
+    if u < v {
+        Edge { a: u, b: v }
+    } else {
+        Edge { a: v, b: u }
+    }
+}
+
+fn cmp_edge(x: &Edge, y: &Edge) -> Ordering {
+    if x.a < y.a {
+        Ordering::Less
+    } else if x.a > y.a {
+        Ordering::Greater
+    } else if x.b < y.b {
+        Ordering::Less
+    } else if x.b > y.b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+fn is_degenerate_area(p0: Vec3, p1: Vec3, p2: Vec3) -> bool {
+    if !is_finite_vec3(p0) || !is_finite_vec3(p1) || !is_finite_vec3(p2) {
+        return true;
+    }
+    let d0 = vec3_to_f64(p0);
+    let d1 = vec3_to_f64(p1);
+    let d2 = vec3_to_f64(p2);
+    let e1 = match vec3f64_sub(d1, d0) {
+        Some(v) => v,
+        None => return true,
+    };
+    let e2 = match vec3f64_sub(d2, d0) {
+        Some(v) => v,
+        None => return true,
+    };
+    let cross = match vec3f64_cross(e1, e2) {
+        Some(v) => v,
+        None => return true,
+    };
+    let area2 = match vec3f64_len(cross) {
+        Some(len) => len,
+        None => return true,
+    };
+    !(area2 > DEGENERATE_AREA2_EPS)
+}
+
+pub fn compute_stats(mesh: &Mesh) -> MeshStats {
+    let positions = &mesh.positions;
+    let triangles = &mesh.triangles;
+    let vlen = positions.len();
+    let tlen = triangles.len();
+
+    let mut bbox_min = vec3_zero();
+    let mut bbox_max = vec3_zero();
+    let mut has_finite = false;
+    let mut vi: usize = 0;
+    while vi < vlen {
+        let p = positions[vi];
+        if is_finite_vec3(p) {
+            if !has_finite {
+                bbox_min = p;
+                bbox_max = p;
+                has_finite = true;
+            } else {
+                bbox_min = Vec3 {
+                    x: bbox_min.x.min(p.x),
+                    y: bbox_min.y.min(p.y),
+                    z: bbox_min.z.min(p.z),
+                };
+                bbox_max = Vec3 {
+                    x: bbox_max.x.max(p.x),
+                    y: bbox_max.y.max(p.y),
+                    z: bbox_max.z.max(p.z),
+                };
+            }
+        }
+        vi += 1;
+    }
+
+    let mut degenerate_triangles: usize = 0;
+    let mut edges: Vec<Edge> = Vec::with_capacity(tlen.saturating_mul(3));
+    let mut ti: usize = 0;
+    while ti < tlen {
+        let tri = triangles[ti];
+        if tri.i0 >= vlen || tri.i1 >= vlen || tri.i2 >= vlen {
+            degenerate_triangles += 1;
+        } else if tri.i0 == tri.i1 || tri.i1 == tri.i2 || tri.i0 == tri.i2 {
+            degenerate_triangles += 1;
+        } else {
+            if is_degenerate_area(positions[tri.i0], positions[tri.i1], positions[tri.i2]) {
+                degenerate_triangles += 1;
+            }
+            edges.push(make_edge(tri.i0, tri.i1));
+            edges.push(make_edge(tri.i1, tri.i2));
+            edges.push(make_edge(tri.i2, tri.i0));
+        }
+        ti += 1;
+    }
+
+    edges.as_mut_slice().sort_unstable_by(|a, b| cmp_edge(a, b));
+
+    let mut boundary_edges: usize = 0;
+    let mut non_manifold_edges: usize = 0;
+    let mut ei: usize = 0;
+    while ei < edges.len() {
+        let cur = edges[ei];
+        let mut count: usize = 1;
+        ei += 1;
+        while ei < edges.len() && edges[ei].a == cur.a && edges[ei].b == cur.b {
+            count += 1;
+            ei += 1;
+        }
+        if count == 1 {
+            boundary_edges += 1;
+        } else if count > 2 {
+            non_manifold_edges += 1;
+        }
+    }
+
+    MeshStats {
+        vertex_count: vlen,
+        triangle_count: tlen,
+        degenerate_triangles,
+        boundary_edges,
+        non_manifold_edges,
+        bbox_min,
+        bbox_max,
+    }
+}

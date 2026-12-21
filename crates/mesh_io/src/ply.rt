@@ -1,0 +1,1044 @@
+//! Pure byte-slice PLY parser supporting `ascii 1.0` and `binary_little_endian 1.0`.
+//!
+//! Supports `element vertex` (`float`/`double` `x, y, z`, optional `s, t` or `u, v`,
+//! optional `nx, ny, nz`, skipping unknown properties), `element face`
+//! (`property list <count_ty> <idx_ty> vertex_indices` or `vertex_index` with fan
+//! triangulation), and skipping unknown elements. Enforces strict EOF, bounds, and
+//! finite-float checks; guarantees every emitted triangle index is `< positions.len()`.
+
+use crate::types::{
+    Mesh, ParseError, Triangle, Vec2, Vec3, compute_smooth_normals, eq_bytes, f64_to_finite_f32,
+    is_finite_f32, next_line, next_token, parse_ascii_f32, parse_ascii_f64_to_f32, parse_ascii_i64,
+    parse_ascii_u64, parse_ascii_usize, trim_ascii_ws, vec2_zero, vec3_default_up,
+    vec3_normalize_or,
+};
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum PlyFormat {
+    Ascii,
+    BinaryLe,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum PlyScalar {
+    Char,
+    UChar,
+    Short,
+    UShort,
+    Int,
+    UInt,
+    Float,
+    Double,
+}
+
+impl PlyScalar {
+    fn from_bytes(tok: &[u8]) -> Option<PlyScalar> {
+        if eq_bytes(tok, b"char") || eq_bytes(tok, b"int8") {
+            Some(PlyScalar::Char)
+        } else if eq_bytes(tok, b"uchar") || eq_bytes(tok, b"uint8") {
+            Some(PlyScalar::UChar)
+        } else if eq_bytes(tok, b"short") || eq_bytes(tok, b"int16") {
+            Some(PlyScalar::Short)
+        } else if eq_bytes(tok, b"ushort") || eq_bytes(tok, b"uint16") {
+            Some(PlyScalar::UShort)
+        } else if eq_bytes(tok, b"int") || eq_bytes(tok, b"int32") {
+            Some(PlyScalar::Int)
+        } else if eq_bytes(tok, b"uint") || eq_bytes(tok, b"uint32") {
+            Some(PlyScalar::UInt)
+        } else if eq_bytes(tok, b"float") || eq_bytes(tok, b"float32") {
+            Some(PlyScalar::Float)
+        } else if eq_bytes(tok, b"double") || eq_bytes(tok, b"float64") {
+            Some(PlyScalar::Double)
+        } else {
+            None
+        }
+    }
+
+    fn is_integer(self) -> bool {
+        !matches!(self, PlyScalar::Float | PlyScalar::Double)
+    }
+
+    fn is_float(self) -> bool {
+        matches!(self, PlyScalar::Float | PlyScalar::Double)
+    }
+
+    fn byte_size(self) -> usize {
+        match self {
+            PlyScalar::Char | PlyScalar::UChar => 1,
+            PlyScalar::Short | PlyScalar::UShort => 2,
+            PlyScalar::Int | PlyScalar::UInt | PlyScalar::Float => 4,
+            PlyScalar::Double => 8,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum ElementKind {
+    Vertex,
+    Face,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum PropRole {
+    Skip,
+    X,
+    Y,
+    Z,
+    U,
+    V,
+    Nx,
+    Ny,
+    Nz,
+    FaceIndices,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct PlyProp {
+    is_list: bool,
+    count_ty: PlyScalar,
+    item_ty: PlyScalar,
+    role: PropRole,
+}
+
+#[derive(Drop)]
+struct PlyElement {
+    kind: ElementKind,
+    count: usize,
+    props: Vec<PlyProp>,
+}
+
+#[derive(Drop)]
+struct PlyHeader {
+    format: PlyFormat,
+    elements: Vec<PlyElement>,
+    payload_offset: usize,
+    has_vertex_uv: bool,
+    has_vertex_normal: bool,
+}
+
+fn classify_vertex_prop(name: &[u8], is_list: bool, item_ty: PlyScalar) -> PropRole {
+    if is_list || !item_ty.is_float() {
+        return PropRole::Skip;
+    }
+    if eq_bytes(name, b"x") {
+        PropRole::X
+    } else if eq_bytes(name, b"y") {
+        PropRole::Y
+    } else if eq_bytes(name, b"z") {
+        PropRole::Z
+    } else if eq_bytes(name, b"s") || eq_bytes(name, b"u") {
+        PropRole::U
+    } else if eq_bytes(name, b"t") || eq_bytes(name, b"v") {
+        PropRole::V
+    } else if eq_bytes(name, b"nx") {
+        PropRole::Nx
+    } else if eq_bytes(name, b"ny") {
+        PropRole::Ny
+    } else if eq_bytes(name, b"nz") {
+        PropRole::Nz
+    } else {
+        PropRole::Skip
+    }
+}
+
+fn classify_face_prop(name: &[u8], is_list: bool, item_ty: PlyScalar) -> PropRole {
+    if is_list && item_ty.is_integer() && (eq_bytes(name, b"vertex_indices") || eq_bytes(name, b"vertex_index")) {
+        PropRole::FaceIndices
+    } else {
+        PropRole::Skip
+    }
+}
+
+fn parse_header(bytes: &[u8]) -> Result<PlyHeader, ParseError> {
+    let mut cursor: usize = 0;
+    let first = match next_line(bytes, &mut cursor) {
+        Some(line) => trim_ascii_ws(line),
+        None => return Err(ParseError::EmptyInput),
+    };
+    if !eq_bytes(first, b"ply") {
+        return Err(ParseError::InvalidHeader);
+    }
+
+    let mut format: Option<PlyFormat> = None;
+    let mut elements: Vec<PlyElement> = Vec::new();
+    let mut saw_vertex = false;
+    let mut saw_face = false;
+    let mut ended = false;
+
+    while let Some(raw_line) = next_line(bytes, &mut cursor) {
+        let line = trim_ascii_ws(raw_line);
+        if line.len() == 0 {
+            continue;
+        }
+        let mut lpos: usize = 0;
+        let kw = match next_token(line, &mut lpos) {
+            Some(t) => t,
+            None => continue,
+        };
+
+        if eq_bytes(kw, b"comment") || eq_bytes(kw, b"obj_info") {
+            continue;
+        } else if eq_bytes(kw, b"format") {
+            if format.is_some() {
+                return Err(ParseError::InvalidHeader);
+            }
+            let fmt_tok = match next_token(line, &mut lpos) {
+                Some(t) => t,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            let ver_tok = match next_token(line, &mut lpos) {
+                Some(t) => t,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            if next_token(line, &mut lpos).is_some() {
+                return Err(ParseError::InvalidHeader);
+            }
+            if !eq_bytes(ver_tok, b"1.0") {
+                return Err(ParseError::UnsupportedFormat);
+            }
+            if eq_bytes(fmt_tok, b"ascii") {
+                format = Some(PlyFormat::Ascii);
+            } else if eq_bytes(fmt_tok, b"binary_little_endian") {
+                format = Some(PlyFormat::BinaryLe);
+            } else {
+                return Err(ParseError::UnsupportedFormat);
+            }
+        } else if eq_bytes(kw, b"element") {
+            let name = match next_token(line, &mut lpos) {
+                Some(t) => t,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            let count_tok = match next_token(line, &mut lpos) {
+                Some(t) => t,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            if next_token(line, &mut lpos).is_some() {
+                return Err(ParseError::InvalidHeader);
+            }
+            let count = match parse_ascii_usize(count_tok) {
+                Some(c) => c,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            let kind = if eq_bytes(name, b"vertex") {
+                if saw_vertex {
+                    return Err(ParseError::InvalidHeader);
+                }
+                saw_vertex = true;
+                ElementKind::Vertex
+            } else if eq_bytes(name, b"face") {
+                if saw_face {
+                    return Err(ParseError::InvalidHeader);
+                }
+                saw_face = true;
+                ElementKind::Face
+            } else {
+                ElementKind::Other
+            };
+            elements.push(PlyElement {
+                kind,
+                count,
+                props: Vec::new(),
+            });
+        } else if eq_bytes(kw, b"property") {
+            if elements.len() == 0 {
+                return Err(ParseError::InvalidHeader);
+            }
+            let elem_idx = elements.len() - 1;
+            let elem_kind = elements[elem_idx].kind;
+            let first_ty = match next_token(line, &mut lpos) {
+                Some(t) => t,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            let prop = if eq_bytes(first_ty, b"list") {
+                let c_tok = match next_token(line, &mut lpos) {
+                    Some(t) => t,
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                let i_tok = match next_token(line, &mut lpos) {
+                    Some(t) => t,
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                let name = match next_token(line, &mut lpos) {
+                    Some(t) => t,
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                if next_token(line, &mut lpos).is_some() {
+                    return Err(ParseError::InvalidHeader);
+                }
+                let count_ty = match PlyScalar::from_bytes(c_tok) {
+                    Some(t) => {
+                        if t.is_integer() {
+                            t
+                        } else {
+                            return Err(ParseError::InvalidHeader);
+                        }
+                    }
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                let item_ty = match PlyScalar::from_bytes(i_tok) {
+                    Some(t) => t,
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                let role = match elem_kind {
+                    ElementKind::Vertex => classify_vertex_prop(name, true, item_ty),
+                    ElementKind::Face => classify_face_prop(name, true, item_ty),
+                    ElementKind::Other => PropRole::Skip,
+                };
+                PlyProp {
+                    is_list: true,
+                    count_ty,
+                    item_ty,
+                    role,
+                }
+            } else {
+                let name = match next_token(line, &mut lpos) {
+                    Some(t) => t,
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                if next_token(line, &mut lpos).is_some() {
+                    return Err(ParseError::InvalidHeader);
+                }
+                let item_ty = match PlyScalar::from_bytes(first_ty) {
+                    Some(t) => t,
+                    None => return Err(ParseError::InvalidHeader),
+                };
+                let role = match elem_kind {
+                    ElementKind::Vertex => classify_vertex_prop(name, false, item_ty),
+                    ElementKind::Face => classify_face_prop(name, false, item_ty),
+                    ElementKind::Other => PropRole::Skip,
+                };
+                PlyProp {
+                    is_list: false,
+                    count_ty: PlyScalar::UChar,
+                    item_ty,
+                    role,
+                }
+            };
+            elements[elem_idx].props.push(prop);
+        } else if eq_bytes(kw, b"end_header") {
+            if next_token(line, &mut lpos).is_some() {
+                return Err(ParseError::InvalidHeader);
+            }
+            ended = true;
+            break;
+        } else {
+            return Err(ParseError::InvalidHeader);
+        }
+    }
+
+    if !ended || !saw_vertex {
+        return Err(ParseError::InvalidHeader);
+    }
+    let fmt = match format {
+        Some(f) => f,
+        None => return Err(ParseError::InvalidHeader),
+    };
+
+    let mut has_vertex_uv = false;
+    let mut has_vertex_normal = false;
+    let mut ei: usize = 0;
+    while ei < elements.len() {
+        let elem = &elements[ei];
+        if elem.kind == ElementKind::Vertex {
+            let mut has_x = false;
+            let mut has_y = false;
+            let mut has_z = false;
+            let mut has_u = false;
+            let mut has_v = false;
+            let mut has_nx = false;
+            let mut has_ny = false;
+            let mut has_nz = false;
+            let mut pi: usize = 0;
+            while pi < elem.props.len() {
+                match elem.props[pi].role {
+                    PropRole::X => has_x = true,
+                    PropRole::Y => has_y = true,
+                    PropRole::Z => has_z = true,
+                    PropRole::U => has_u = true,
+                    PropRole::V => has_v = true,
+                    PropRole::Nx => has_nx = true,
+                    PropRole::Ny => has_ny = true,
+                    PropRole::Nz => has_nz = true,
+                    _ => {}
+                }
+                pi += 1;
+            }
+            if !has_x || !has_y || !has_z {
+                return Err(ParseError::InvalidHeader);
+            }
+            has_vertex_uv = has_u || has_v;
+            has_vertex_normal = has_nx && has_ny && has_nz;
+        } else if elem.kind == ElementKind::Face && elem.count > 0 {
+            let mut has_indices = false;
+            let mut pi: usize = 0;
+            while pi < elem.props.len() {
+                if elem.props[pi].role == PropRole::FaceIndices {
+                    has_indices = true;
+                }
+                pi += 1;
+            }
+            if !has_indices {
+                return Err(ParseError::InvalidHeader);
+            }
+        }
+        ei += 1;
+    }
+
+    Ok(PlyHeader {
+        format: fmt,
+        elements,
+        payload_offset: cursor,
+        has_vertex_uv,
+        has_vertex_normal,
+    })
+}
+
+fn take_bytes<'a>(data: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], ParseError> {
+    let end = match pos.checked_add(n) {
+        Some(e) => e,
+        None => return Err(ParseError::MalformedData),
+    };
+    if end > data.len() {
+        return Err(ParseError::MalformedData);
+    }
+    let slice = &data[*pos..end];
+    *pos = end;
+    Ok(slice)
+}
+
+fn read_bin_f32_finite(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<f32, ParseError> {
+    match ty {
+        PlyScalar::Float => {
+            let b = take_bytes(data, pos, 4)?;
+            let val = f32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if is_finite_f32(val) {
+                Ok(val)
+            } else {
+                Err(ParseError::MalformedData)
+            }
+        }
+        PlyScalar::Double => {
+            let b = take_bytes(data, pos, 8)?;
+            let val = f64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+            match f64_to_finite_f32(val) {
+                Some(f) => Ok(f),
+                None => Err(ParseError::MalformedData),
+            }
+        }
+        _ => Err(ParseError::InvalidHeader),
+    }
+}
+
+fn read_bin_uint_as_usize(data: &[u8], pos: &mut usize, ty: PlyScalar) -> Result<usize, ParseError> {
+    let val_u64: u64 = match ty {
+        PlyScalar::Char => {
+            let b = take_bytes(data, pos, 1)?;
+            let v = i8::from_le_bytes([b[0]]);
+            if v < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            v.cast_unsigned() as u64
+        }
+        PlyScalar::UChar => {
+            let b = take_bytes(data, pos, 1)?;
+            u8::from_le_bytes([b[0]]) as u64
+        }
+        PlyScalar::Short => {
+            let b = take_bytes(data, pos, 2)?;
+            let v = i16::from_le_bytes([b[0], b[1]]);
+            if v < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            v.cast_unsigned() as u64
+        }
+        PlyScalar::UShort => {
+            let b = take_bytes(data, pos, 2)?;
+            u16::from_le_bytes([b[0], b[1]]) as u64
+        }
+        PlyScalar::Int => {
+            let b = take_bytes(data, pos, 4)?;
+            let v = i32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+            if v < 0 {
+                return Err(ParseError::MalformedData);
+            }
+            v.cast_unsigned() as u64
+        }
+        PlyScalar::UInt => {
+            let b = take_bytes(data, pos, 4)?;
+            u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as u64
+        }
+        PlyScalar::Float | PlyScalar::Double => return Err(ParseError::InvalidHeader),
+    };
+    if val_u64 > (usize::MAX as u64) {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(val_u64 as usize)
+}
+
+fn skip_bin_prop(data: &[u8], pos: &mut usize, prop: &PlyProp) -> Result<(), ParseError> {
+    if prop.is_list {
+        let count = read_bin_uint_as_usize(data, pos, prop.count_ty)?;
+        let total = match count.checked_mul(prop.item_ty.byte_size()) {
+            Some(n) => n,
+            None => return Err(ParseError::MalformedData),
+        };
+        let _ = take_bytes(data, pos, total)?;
+    } else {
+        let _ = take_bytes(data, pos, prop.item_ty.byte_size())?;
+    }
+    Ok(())
+}
+
+fn parse_ascii_uint_as_usize(tok: &[u8], ty: PlyScalar) -> Result<usize, ParseError> {
+    let val_u64: u64 = match ty {
+        PlyScalar::Char => {
+            let v = match parse_ascii_i64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v < 0 || v > (i8::MAX as i64) {
+                return Err(ParseError::MalformedData);
+            }
+            v.cast_unsigned()
+        }
+        PlyScalar::UChar => {
+            let v = match parse_ascii_u64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v > (u8::MAX as u64) {
+                return Err(ParseError::MalformedData);
+            }
+            v
+        }
+        PlyScalar::Short => {
+            let v = match parse_ascii_i64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v < 0 || v > (i16::MAX as i64) {
+                return Err(ParseError::MalformedData);
+            }
+            v.cast_unsigned()
+        }
+        PlyScalar::UShort => {
+            let v = match parse_ascii_u64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v > (u16::MAX as u64) {
+                return Err(ParseError::MalformedData);
+            }
+            v
+        }
+        PlyScalar::Int => {
+            let v = match parse_ascii_i64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v < 0 || v > (i32::MAX as i64) {
+                return Err(ParseError::MalformedData);
+            }
+            v.cast_unsigned()
+        }
+        PlyScalar::UInt => {
+            let v = match parse_ascii_u64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v > (u32::MAX as u64) {
+                return Err(ParseError::MalformedData);
+            }
+            v
+        }
+        PlyScalar::Float | PlyScalar::Double => return Err(ParseError::InvalidHeader),
+    };
+    if val_u64 > (usize::MAX as u64) {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(val_u64 as usize)
+}
+
+fn parse_ascii_scalar_f32(tok: &[u8], ty: PlyScalar) -> Result<f32, ParseError> {
+    match ty {
+        PlyScalar::Float => match parse_ascii_f32(tok) {
+            Some(v) => Ok(v),
+            None => Err(ParseError::MalformedData),
+        },
+        PlyScalar::Double => match parse_ascii_f64_to_f32(tok) {
+            Some(v) => Ok(v),
+            None => Err(ParseError::MalformedData),
+        },
+        _ => Err(ParseError::InvalidHeader),
+    }
+}
+
+fn skip_ascii_scalar(tok: &[u8], ty: PlyScalar) -> Result<(), ParseError> {
+    match ty {
+        PlyScalar::Char => {
+            let v = match parse_ascii_i64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v < (i8::MIN as i64) || v > (i8::MAX as i64) {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::UChar => {
+            let v = match parse_ascii_u64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v > (u8::MAX as u64) {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::Short => {
+            let v = match parse_ascii_i64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v < (i16::MIN as i64) || v > (i16::MAX as i64) {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::UShort => {
+            let v = match parse_ascii_u64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v > (u16::MAX as u64) {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::Int => {
+            let v = match parse_ascii_i64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v < (i32::MIN as i64) || v > (i32::MAX as i64) {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::UInt => {
+            let v = match parse_ascii_u64(tok) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if v > (u32::MAX as u64) {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::Float => {
+            if parse_ascii_f32(tok).is_none() {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        PlyScalar::Double => {
+            if parse_ascii_f64_to_f32(tok).is_none() {
+                return Err(ParseError::MalformedData);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn next_nonempty_line<'a>(bytes: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], ParseError> {
+    while let Some(raw_line) = next_line(bytes, cursor) {
+        let line = trim_ascii_ws(raw_line);
+        if line.len() > 0 {
+            return Ok(line);
+        }
+    }
+    Err(ParseError::MalformedData)
+}
+
+fn uv_at(uvs: &[Vec2], idx: usize) -> Vec2 {
+    if idx < uvs.len() { uvs[idx] } else { vec2_zero() }
+}
+
+fn emit_tri_checked(
+    triangles: &mut Vec<Triangle>,
+    uvs: &[Vec2],
+    vlen: usize,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+) -> Result<(), ParseError> {
+    if i0 < vlen && i1 < vlen && i2 < vlen {
+        triangles.push(Triangle {
+            i0,
+            i1,
+            i2,
+            uv0: uv_at(uvs, i0),
+            uv1: uv_at(uvs, i1),
+            uv2: uv_at(uvs, i2),
+        });
+        Ok(())
+    } else {
+        Err(ParseError::MalformedData)
+    }
+}
+
+fn fixed_row_stride(props: &[PlyProp]) -> Option<usize> {
+    let mut total: usize = 0;
+    let mut i: usize = 0;
+    while i < props.len() {
+        if props[i].is_list {
+            return None;
+        }
+        total = match total.checked_add(props[i].item_ty.byte_size()) {
+            Some(s) => s,
+            None => return None,
+        };
+        i += 1;
+    }
+    Some(total)
+}
+
+fn parse_binary_le(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError> {
+    let mut pos = header.payload_offset;
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut uvs: Vec<Vec2> = Vec::new();
+    let mut explicit_normals: Vec<Vec3> = Vec::new();
+    let mut triangles: Vec<Triangle> = Vec::new();
+
+    let mut ei: usize = 0;
+    while ei < header.elements.len() {
+        let elem = &header.elements[ei];
+        let remaining = bytes.len() - pos;
+
+        // Pre-validate fixed-stride element size before allocating or looping.
+        if let Some(stride) = fixed_row_stride(&elem.props) {
+            let needed = match elem.count.checked_mul(stride) {
+                Some(n) => n,
+                None => return Err(ParseError::MalformedData),
+            };
+            if needed > remaining {
+                return Err(ParseError::MalformedData);
+            }
+        }
+
+        match elem.kind {
+            ElementKind::Vertex => {
+                if fixed_row_stride(&elem.props).is_some() {
+                    positions.reserve(elem.count);
+                    if header.has_vertex_uv {
+                        uvs.reserve(elem.count);
+                    }
+                    if header.has_vertex_normal {
+                        explicit_normals.reserve(elem.count);
+                    }
+                }
+                let mut vi: usize = 0;
+                while vi < elem.count {
+                    let mut x: f32 = 0.0;
+                    let mut y: f32 = 0.0;
+                    let mut z: f32 = 0.0;
+                    let mut u: f32 = 0.0;
+                    let mut v: f32 = 0.0;
+                    let mut nx: f32 = 0.0;
+                    let mut ny: f32 = 0.0;
+                    let mut nz: f32 = 0.0;
+                    let mut pi: usize = 0;
+                    while pi < elem.props.len() {
+                        let prop = &elem.props[pi];
+                        match prop.role {
+                            PropRole::X => x = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::Y => y = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::Z => z = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::U => u = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::V => v = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::Nx => nx = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::Ny => ny = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            PropRole::Nz => nz = read_bin_f32_finite(bytes, &mut pos, prop.item_ty)?,
+                            _ => skip_bin_prop(bytes, &mut pos, prop)?,
+                        }
+                        pi += 1;
+                    }
+                    positions.push(Vec3 { x, y, z });
+                    if header.has_vertex_uv {
+                        uvs.push(Vec2 { u, v });
+                    }
+                    if header.has_vertex_normal {
+                        explicit_normals.push(vec3_normalize_or(
+                            Vec3 { x: nx, y: ny, z: nz },
+                            vec3_default_up(),
+                        ));
+                    }
+                    vi += 1;
+                }
+            }
+            ElementKind::Face => {
+                let vlen = positions.len();
+                let mut fi: usize = 0;
+                while fi < elem.count {
+                    let mut pi: usize = 0;
+                    while pi < elem.props.len() {
+                        let prop = &elem.props[pi];
+                        if prop.role == PropRole::FaceIndices {
+                            let count = read_bin_uint_as_usize(bytes, &mut pos, prop.count_ty)?;
+                            let list_bytes = match count.checked_mul(prop.item_ty.byte_size()) {
+                                Some(n) => n,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            if list_bytes > bytes.len() - pos || count < 3 {
+                                return Err(ParseError::MalformedData);
+                            }
+                            let i0 = read_bin_uint_as_usize(bytes, &mut pos, prop.item_ty)?;
+                            let mut prev = read_bin_uint_as_usize(bytes, &mut pos, prop.item_ty)?;
+                            if i0 >= vlen || prev >= vlen {
+                                return Err(ParseError::MalformedData);
+                            }
+                            let mut k: usize = 2;
+                            while k < count {
+                                let curr = read_bin_uint_as_usize(bytes, &mut pos, prop.item_ty)?;
+                                emit_tri_checked(&mut triangles, &uvs, vlen, i0, prev, curr)?;
+                                prev = curr;
+                                k += 1;
+                            }
+                        } else {
+                            skip_bin_prop(bytes, &mut pos, prop)?;
+                        }
+                        pi += 1;
+                    }
+                    fi += 1;
+                }
+            }
+            ElementKind::Other => {
+                if let Some(stride) = fixed_row_stride(&elem.props) {
+                    let needed = match elem.count.checked_mul(stride) {
+                        Some(n) => n,
+                        None => return Err(ParseError::MalformedData),
+                    };
+                    let _ = take_bytes(bytes, &mut pos, needed)?;
+                } else {
+                    let mut oi: usize = 0;
+                    while oi < elem.count {
+                        let mut pi: usize = 0;
+                        while pi < elem.props.len() {
+                            skip_bin_prop(bytes, &mut pos, &elem.props[pi])?;
+                            pi += 1;
+                        }
+                        oi += 1;
+                    }
+                }
+            }
+        }
+        ei += 1;
+    }
+
+    let normals = if header.has_vertex_normal && explicit_normals.len() == positions.len() {
+        explicit_normals
+    } else {
+        compute_smooth_normals(&positions, &triangles)
+    };
+    Ok(Mesh {
+        positions,
+        normals,
+        triangles,
+    })
+}
+
+fn parse_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError> {
+    let mut cursor = header.payload_offset;
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut uvs: Vec<Vec2> = Vec::new();
+    let mut explicit_normals: Vec<Vec3> = Vec::new();
+    let mut triangles: Vec<Triangle> = Vec::new();
+
+    let mut ei: usize = 0;
+    while ei < header.elements.len() {
+        let elem = &header.elements[ei];
+        match elem.kind {
+            ElementKind::Vertex => {
+                let mut vi: usize = 0;
+                while vi < elem.count {
+                    let line = next_nonempty_line(bytes, &mut cursor)?;
+                    let mut lpos: usize = 0;
+                    let mut x: f32 = 0.0;
+                    let mut y: f32 = 0.0;
+                    let mut z: f32 = 0.0;
+                    let mut u: f32 = 0.0;
+                    let mut v: f32 = 0.0;
+                    let mut nx: f32 = 0.0;
+                    let mut ny: f32 = 0.0;
+                    let mut nz: f32 = 0.0;
+                    let mut pi: usize = 0;
+                    while pi < elem.props.len() {
+                        let prop = &elem.props[pi];
+                        if prop.is_list {
+                            let c_tok = match next_token(line, &mut lpos) {
+                                Some(t) => t,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            let count = parse_ascii_uint_as_usize(c_tok, prop.count_ty)?;
+                            let mut k: usize = 0;
+                            while k < count {
+                                let it_tok = match next_token(line, &mut lpos) {
+                                    Some(t) => t,
+                                    None => return Err(ParseError::MalformedData),
+                                };
+                                skip_ascii_scalar(it_tok, prop.item_ty)?;
+                                k += 1;
+                            }
+                        } else {
+                            let tok = match next_token(line, &mut lpos) {
+                                Some(t) => t,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            match prop.role {
+                                PropRole::X => x = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::Y => y = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::Z => z = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::U => u = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::V => v = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::Nx => nx = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::Ny => ny = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                PropRole::Nz => nz = parse_ascii_scalar_f32(tok, prop.item_ty)?,
+                                _ => skip_ascii_scalar(tok, prop.item_ty)?,
+                            }
+                        }
+                        pi += 1;
+                    }
+                    positions.push(Vec3 { x, y, z });
+                    if header.has_vertex_uv {
+                        uvs.push(Vec2 { u, v });
+                    }
+                    if header.has_vertex_normal {
+                        explicit_normals.push(vec3_normalize_or(
+                            Vec3 { x: nx, y: ny, z: nz },
+                            vec3_default_up(),
+                        ));
+                    }
+                    vi += 1;
+                }
+            }
+            ElementKind::Face => {
+                let vlen = positions.len();
+                let mut fi: usize = 0;
+                while fi < elem.count {
+                    let line = next_nonempty_line(bytes, &mut cursor)?;
+                    let mut lpos: usize = 0;
+                    let mut pi: usize = 0;
+                    while pi < elem.props.len() {
+                        let prop = &elem.props[pi];
+                        if prop.is_list {
+                            let c_tok = match next_token(line, &mut lpos) {
+                                Some(t) => t,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            let count = parse_ascii_uint_as_usize(c_tok, prop.count_ty)?;
+                            if prop.role == PropRole::FaceIndices {
+                                if count < 3 {
+                                    return Err(ParseError::MalformedData);
+                                }
+                                let t0 = match next_token(line, &mut lpos) {
+                                    Some(t) => t,
+                                    None => return Err(ParseError::MalformedData),
+                                };
+                                let t1 = match next_token(line, &mut lpos) {
+                                    Some(t) => t,
+                                    None => return Err(ParseError::MalformedData),
+                                };
+                                let i0 = parse_ascii_uint_as_usize(t0, prop.item_ty)?;
+                                let mut prev = parse_ascii_uint_as_usize(t1, prop.item_ty)?;
+                                if i0 >= vlen || prev >= vlen {
+                                    return Err(ParseError::MalformedData);
+                                }
+                                let mut k: usize = 2;
+                                while k < count {
+                                    let tk = match next_token(line, &mut lpos) {
+                                        Some(t) => t,
+                                        None => return Err(ParseError::MalformedData),
+                                    };
+                                    let curr = parse_ascii_uint_as_usize(tk, prop.item_ty)?;
+                                    emit_tri_checked(&mut triangles, &uvs, vlen, i0, prev, curr)?;
+                                    prev = curr;
+                                    k += 1;
+                                }
+                            } else {
+                                let mut k: usize = 0;
+                                while k < count {
+                                    let it_tok = match next_token(line, &mut lpos) {
+                                        Some(t) => t,
+                                        None => return Err(ParseError::MalformedData),
+                                    };
+                                    skip_ascii_scalar(it_tok, prop.item_ty)?;
+                                    k += 1;
+                                }
+                            }
+                        } else {
+                            let tok = match next_token(line, &mut lpos) {
+                                Some(t) => t,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            skip_ascii_scalar(tok, prop.item_ty)?;
+                        }
+                        pi += 1;
+                    }
+                    fi += 1;
+                }
+            }
+            ElementKind::Other => {
+                let mut oi: usize = 0;
+                while oi < elem.count {
+                    let line = next_nonempty_line(bytes, &mut cursor)?;
+                    let mut lpos: usize = 0;
+                    let mut pi: usize = 0;
+                    while pi < elem.props.len() {
+                        let prop = &elem.props[pi];
+                        if prop.is_list {
+                            let c_tok = match next_token(line, &mut lpos) {
+                                Some(t) => t,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            let count = parse_ascii_uint_as_usize(c_tok, prop.count_ty)?;
+                            let mut k: usize = 0;
+                            while k < count {
+                                let it_tok = match next_token(line, &mut lpos) {
+                                    Some(t) => t,
+                                    None => return Err(ParseError::MalformedData),
+                                };
+                                skip_ascii_scalar(it_tok, prop.item_ty)?;
+                                k += 1;
+                            }
+                        } else {
+                            let tok = match next_token(line, &mut lpos) {
+                                Some(t) => t,
+                                None => return Err(ParseError::MalformedData),
+                            };
+                            skip_ascii_scalar(tok, prop.item_ty)?;
+                        }
+                        pi += 1;
+                    }
+                    oi += 1;
+                }
+            }
+        }
+        ei += 1;
+    }
+
+    let normals = if header.has_vertex_normal && explicit_normals.len() == positions.len() {
+        explicit_normals
+    } else {
+        compute_smooth_normals(&positions, &triangles)
+    };
+    Ok(Mesh {
+        positions,
+        normals,
+        triangles,
+    })
+}
+
+pub fn parse_ply(bytes: &[u8]) -> Result<Mesh, ParseError> {
+    if bytes.len() == 0 {
+        return Err(ParseError::EmptyInput);
+    }
+    let header = parse_header(bytes)?;
+    match header.format {
+        PlyFormat::Ascii => parse_ascii(bytes, &header),
+        PlyFormat::BinaryLe => parse_binary_le(bytes, &header),
+    }
+}

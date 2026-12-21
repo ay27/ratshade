@@ -1,0 +1,466 @@
+//! Bounded-depth recursive-descent parser for `.rsl`.
+//!
+//! Implements the exact EBNF in `docs/SHADER_DSL.md` Section 2. Top-level and block
+//! `{ let_stmt }` sequences are parsed iteratively so long `let` chains do not consume
+//! recursion depth; expression nesting is bounded by `MAX_DEPTH`.
+
+use crate::ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES};
+use crate::lexer::{Token, TokenKind, tokenize};
+use crate::types::{BinaryOp, Comp, CompileError, UnaryOp, bytes_eq};
+use std::str::from_utf8;
+
+#[derive(Clone, Copy, Drop)]
+struct LetBinding {
+    name_start: usize,
+    name_end: usize,
+    init: usize,
+}
+
+struct Parser<'a> {
+    src: &'a [u8],
+    tokens: Vec<Token>,
+    pos: usize,
+    nodes: Vec<ExprNode>,
+    args: Vec<usize>,
+}
+
+impl<'a> Parser<'a> {
+    fn new(src: &'a [u8], tokens: Vec<Token>) -> Parser<'a> {
+        Parser {
+            src,
+            tokens,
+            pos: 0,
+            nodes: Vec::new(),
+            args: Vec::new(),
+        }
+    }
+
+    fn peek(&self) -> Token {
+        if self.pos < self.tokens.len() {
+            self.tokens[self.pos]
+        } else {
+            Token {
+                kind: TokenKind::Eof,
+                start: self.src.len(),
+                end: self.src.len(),
+            }
+        }
+    }
+
+    fn advance(&mut self) -> Token {
+        let tok = self.peek();
+        if self.pos < self.tokens.len() {
+            self.pos += 1;
+        }
+        tok
+    }
+
+    fn expect(&mut self, kind: TokenKind) -> Result<Token, CompileError> {
+        let tok = self.advance();
+        if tok.kind == kind {
+            Ok(tok)
+        } else {
+            Err(CompileError::ParseError)
+        }
+    }
+
+    fn push_node(&mut self, node: ExprNode) -> Result<usize, CompileError> {
+        if self.nodes.len() >= MAX_NODES {
+            return Err(CompileError::ParseError);
+        }
+        let id = self.nodes.len();
+        self.nodes.push(node);
+        Ok(id)
+    }
+
+    /// `program = { let_stmt } expr ;`
+    fn parse_program(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut bindings: Vec<LetBinding> = Vec::new();
+        while self.peek().kind == TokenKind::Let {
+            self.advance();
+            let name = self.expect(TokenKind::Ident)?;
+            self.expect(TokenKind::Eq)?;
+            let init = self.parse_expr(depth + 1)?;
+            self.expect(TokenKind::Semi)?;
+            bindings.push(LetBinding {
+                name_start: name.start,
+                name_end: name.end,
+                init,
+            });
+        }
+        let mut body = self.parse_expr(depth)?;
+        while let Some(b) = bindings.pop() {
+            body = self.push_node(ExprNode::Let {
+                name_start: b.name_start,
+                name_end: b.name_end,
+                init: b.init,
+                body,
+            })?;
+        }
+        Ok(body)
+    }
+
+    /// `expr = if_expr | logic_or ;`
+    fn parse_expr(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        if self.peek().kind == TokenKind::If {
+            self.parse_if(depth)
+        } else {
+            self.parse_logic_or(depth)
+        }
+    }
+
+    /// `if_expr = "if" expr "{" program "}" "else" "{" program "}" ;`
+    fn parse_if(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        self.expect(TokenKind::If)?;
+        let cond = self.parse_expr(depth + 1)?;
+        self.expect(TokenKind::LBrace)?;
+        let then_br = self.parse_program(depth + 1)?;
+        self.expect(TokenKind::RBrace)?;
+        self.expect(TokenKind::Else)?;
+        self.expect(TokenKind::LBrace)?;
+        let else_br = self.parse_program(depth + 1)?;
+        self.expect(TokenKind::RBrace)?;
+        self.push_node(ExprNode::If {
+            cond,
+            then_br,
+            else_br,
+        })
+    }
+
+    /// `logic_or = logic_and { "||" logic_and } ;`
+    fn parse_logic_or(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut lhs = self.parse_logic_and(depth)?;
+        let mut chain_depth = depth;
+        while self.peek().kind == TokenKind::OrOr {
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let rhs = self.parse_logic_and(chain_depth)?;
+            lhs = self.push_node(ExprNode::Binary {
+                op: BinaryOp::Or,
+                lhs,
+                rhs,
+            })?;
+        }
+        Ok(lhs)
+    }
+
+    /// `logic_and = equality { "&&" equality } ;`
+    fn parse_logic_and(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut lhs = self.parse_equality(depth)?;
+        let mut chain_depth = depth;
+        while self.peek().kind == TokenKind::AndAnd {
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let rhs = self.parse_equality(chain_depth)?;
+            lhs = self.push_node(ExprNode::Binary {
+                op: BinaryOp::And,
+                lhs,
+                rhs,
+            })?;
+        }
+        Ok(lhs)
+    }
+
+    /// `equality = cmp { ( "==" | "!=" ) cmp } ;`
+    fn parse_equality(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut lhs = self.parse_cmp(depth)?;
+        let mut chain_depth = depth;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::EqEq => BinaryOp::Eq,
+                TokenKind::BangEq => BinaryOp::Ne,
+                _ => break,
+            };
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let rhs = self.parse_cmp(chain_depth)?;
+            lhs = self.push_node(ExprNode::Binary { op, lhs, rhs })?;
+        }
+        Ok(lhs)
+    }
+
+    /// `cmp = additive { ( "<" | "<=" | ">" | ">=" ) additive } ;`
+    fn parse_cmp(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut lhs = self.parse_additive(depth)?;
+        let mut chain_depth = depth;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Lt => BinaryOp::Lt,
+                TokenKind::LtEq => BinaryOp::Le,
+                TokenKind::Gt => BinaryOp::Gt,
+                TokenKind::GtEq => BinaryOp::Ge,
+                _ => break,
+            };
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let rhs = self.parse_additive(chain_depth)?;
+            lhs = self.push_node(ExprNode::Binary { op, lhs, rhs })?;
+        }
+        Ok(lhs)
+    }
+
+    /// `additive = mult { ( "+" | "-" ) mult } ;`
+    fn parse_additive(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut lhs = self.parse_mult(depth)?;
+        let mut chain_depth = depth;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Plus => BinaryOp::Add,
+                TokenKind::Minus => BinaryOp::Sub,
+                _ => break,
+            };
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let rhs = self.parse_mult(chain_depth)?;
+            lhs = self.push_node(ExprNode::Binary { op, lhs, rhs })?;
+        }
+        Ok(lhs)
+    }
+
+    /// `mult = unary { ( "*" | "/" ) unary } ;`
+    fn parse_mult(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut lhs = self.parse_unary(depth)?;
+        let mut chain_depth = depth;
+        loop {
+            let op = match self.peek().kind {
+                TokenKind::Star => BinaryOp::Mul,
+                TokenKind::Slash => BinaryOp::Div,
+                _ => break,
+            };
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let rhs = self.parse_unary(chain_depth)?;
+            lhs = self.push_node(ExprNode::Binary { op, lhs, rhs })?;
+        }
+        Ok(lhs)
+    }
+
+    /// `unary = ( "-" | "!" ) unary | postfix ;`
+    fn parse_unary(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        match self.peek().kind {
+            TokenKind::Minus => {
+                self.advance();
+                let operand = self.parse_unary(depth + 1)?;
+                self.push_node(ExprNode::Unary {
+                    op: UnaryOp::Neg,
+                    operand,
+                })
+            }
+            TokenKind::Bang => {
+                self.advance();
+                let operand = self.parse_unary(depth + 1)?;
+                self.push_node(ExprNode::Unary {
+                    op: UnaryOp::Not,
+                    operand,
+                })
+            }
+            _ => self.parse_postfix(depth),
+        }
+    }
+
+    /// `postfix = primary { "." ( "x" | "y" | "z" | "w" ) } ;`
+    fn parse_postfix(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let mut target = self.parse_primary(depth)?;
+        let mut chain_depth = depth;
+        while self.peek().kind == TokenKind::Dot {
+            if chain_depth + 1 >= MAX_DEPTH {
+                return Err(CompileError::ParseError);
+            }
+            chain_depth += 1;
+            self.advance();
+            let field = self.expect(TokenKind::Ident)?;
+            let slice = self.slice_token(field)?;
+            let comp = if bytes_eq(slice, b"x") {
+                Comp::X
+            } else if bytes_eq(slice, b"y") {
+                Comp::Y
+            } else if bytes_eq(slice, b"z") {
+                Comp::Z
+            } else if bytes_eq(slice, b"w") {
+                Comp::W
+            } else {
+                return Err(CompileError::ParseError);
+            };
+            target = self.push_node(ExprNode::Swizzle { target, comp })?;
+        }
+        Ok(target)
+    }
+
+    /// `primary = float_lit | "true" | "false" | ident [ "(" [ expr { "," expr } ] ")" ] | "(" expr ")" ;`
+    fn parse_primary(&mut self, depth: usize) -> Result<usize, CompileError> {
+        if depth >= MAX_DEPTH {
+            return Err(CompileError::ParseError);
+        }
+        let tok = self.advance();
+        match tok.kind {
+            TokenKind::FloatLit => {
+                let bytes = self.slice_token(tok)?;
+                let text = match from_utf8(bytes) {
+                    Ok(s) => s,
+                    Err(_) => return Err(CompileError::LexError),
+                };
+                let value = match text.parse::<f32>() {
+                    Ok(v) => v,
+                    Err(_) => return Err(CompileError::LexError),
+                };
+                self.push_node(ExprNode::LitFloat(value))
+            }
+            TokenKind::True => self.push_node(ExprNode::LitBool(true)),
+            TokenKind::False => self.push_node(ExprNode::LitBool(false)),
+            TokenKind::Ident => {
+                if self.peek().kind == TokenKind::LParen {
+                    self.advance();
+                    // Collect into a local buffer so nested calls inside args never interleave
+                    // inside the shared `self.args` slice.
+                    let mut call_args: Vec<usize> = Vec::new();
+                    if self.peek().kind != TokenKind::RParen {
+                        loop {
+                            let arg = self.parse_expr(depth + 1)?;
+                            call_args.push(arg);
+                            if self.peek().kind == TokenKind::Comma {
+                                self.advance();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    self.expect(TokenKind::RParen)?;
+                    let args_start = self.args.len();
+                    let args_len = call_args.len();
+                    if args_len > MAX_NODES || args_start > MAX_NODES - args_len {
+                        return Err(CompileError::ParseError);
+                    }
+                    let mut k: usize = 0;
+                    while k < args_len {
+                        self.args.push(call_args[k]);
+                        k += 1;
+                    }
+                    self.push_node(ExprNode::Call {
+                        name_start: tok.start,
+                        name_end: tok.end,
+                        args_start,
+                        args_len,
+                    })
+                } else {
+                    self.push_node(ExprNode::Ident {
+                        start: tok.start,
+                        end: tok.end,
+                    })
+                }
+            }
+            TokenKind::LParen => {
+                let inner = self.parse_expr(depth + 1)?;
+                self.expect(TokenKind::RParen)?;
+                Ok(inner)
+            }
+            _ => Err(CompileError::ParseError),
+        }
+    }
+
+    fn slice_token(&self, tok: Token) -> Result<&'a [u8], CompileError> {
+        if tok.start <= tok.end && tok.end <= self.src.len() {
+            Ok(&self.src[tok.start..tok.end])
+        } else {
+            Err(CompileError::ParseError)
+        }
+    }
+}
+
+/// Lex and parse a `.rsl` byte slice into a flat arena `Ast`.
+pub fn parse(source: &[u8]) -> Result<Ast, CompileError> {
+    let tokens = tokenize(source)?;
+    let mut parser = Parser::new(source, tokens);
+    let root = match parser.parse_program(0) {
+        Ok(r) => r,
+        Err(e) => {
+            let Parser {
+                src: _,
+                tokens: _,
+                pos: _,
+                nodes: _,
+                args: _,
+            } = parser;
+            return Err(e);
+        }
+    };
+    if parser.peek().kind != TokenKind::Eof {
+        let Parser {
+            src: _,
+            tokens: _,
+            pos: _,
+            nodes: _,
+            args: _,
+        } = parser;
+        return Err(CompileError::ParseError);
+    }
+    let Parser {
+        src: _,
+        tokens: _,
+        pos: _,
+        nodes,
+        args,
+    } = parser;
+    let mut src_copy: Vec<u8> = Vec::with_capacity(source.len());
+    let mut i: usize = 0;
+    while i < source.len() {
+        src_copy.push(source[i]);
+        i += 1;
+    }
+    Ok(Ast {
+        source: src_copy,
+        nodes,
+        args,
+        root,
+    })
+}

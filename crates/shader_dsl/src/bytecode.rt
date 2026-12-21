@@ -1,0 +1,234 @@
+//! Flat register bytecode ISA and compiler for `.rsl` shaders.
+//!
+//! Matches `docs/SHADER_DSL.md` Section 6, extended with `Call4` for 4-argument
+//! `vec4(f32, f32, f32, f32)`. Every emitted jump target satisfies `target_pc > pc`,
+//! and every register index satisfies `reg < max_regs`.
+
+use crate::ast::MAX_DEPTH;
+use crate::typecheck::{TypedAst, TypedKind};
+use crate::types::{
+    BinaryOp, Builtin1, Builtin2, Builtin3, Builtin4, Comp, InputKind, UnaryOp, Value,
+};
+
+/// Single flat register bytecode instruction.
+#[derive(Clone, Copy, Drop)]
+pub enum Instr {
+    LoadConst(usize, Value),
+    LoadInput(usize, InputKind),
+    Copy(usize, usize),
+    UnOp(usize, UnaryOp, usize),
+    BinOp(usize, BinaryOp, usize, usize),
+    Call1(usize, Builtin1, usize),
+    Call2(usize, Builtin2, usize, usize),
+    Call3(usize, Builtin3, usize, usize, usize),
+    Call4(usize, Builtin4, usize, usize, usize, usize),
+    Swizzle(usize, usize, Comp),
+    /// Jump strictly forward (`target_pc > pc`) if register holds `false`.
+    JumpIfFalse(usize, usize),
+    /// Unconditional jump strictly forward (`target_pc > pc`).
+    Jump(usize),
+    Return(usize),
+}
+
+/// Compiled flat register bytecode program.
+#[derive(Drop)]
+pub struct Program {
+    pub max_regs: usize,
+    pub code: Vec<Instr>,
+}
+
+struct Compiler {
+    code: Vec<Instr>,
+    next_reg: usize,
+    max_regs: usize,
+}
+
+impl Compiler {
+    fn new(max_locals: usize) -> Compiler {
+        Compiler {
+            code: Vec::new(),
+            next_reg: max_locals,
+            max_regs: max_locals,
+        }
+    }
+
+    fn alloc_reg(&mut self) -> usize {
+        let r = self.next_reg;
+        self.next_reg += 1;
+        if self.next_reg > self.max_regs {
+            self.max_regs = self.next_reg;
+        }
+        r
+    }
+
+    fn free_reg(&mut self) {
+        if self.next_reg > 0 {
+            self.next_reg -= 1;
+        }
+    }
+
+    fn emit(&mut self, instr: Instr) -> usize {
+        let pc = self.code.len();
+        self.code.push(instr);
+        pc
+    }
+
+    fn compile_into(&mut self, ast: &TypedAst, mut node_id: usize, dst: usize, depth: usize) {
+        if depth >= MAX_DEPTH {
+            self.emit(Instr::LoadConst(dst, Value::Float(0.0)));
+            return;
+        }
+        loop {
+            if node_id >= ast.nodes.len() {
+                self.emit(Instr::LoadConst(dst, Value::Float(0.0)));
+                return;
+            }
+            let kind = ast.nodes[node_id].kind;
+            match kind {
+                TypedKind::Let { slot, init, body } => {
+                    let tmp = self.alloc_reg();
+                    self.compile_into(ast, init, tmp, depth + 1);
+                    self.emit(Instr::Copy(slot, tmp));
+                    self.free_reg();
+                    node_id = body;
+                }
+                TypedKind::LitConst(v) => {
+                    self.emit(Instr::LoadConst(dst, v));
+                    return;
+                }
+                TypedKind::LoadInput(input) => {
+                    self.emit(Instr::LoadInput(dst, input));
+                    return;
+                }
+                TypedKind::LoadLocal(slot) => {
+                    self.emit(Instr::Copy(dst, slot));
+                    return;
+                }
+                TypedKind::If {
+                    cond,
+                    then_br,
+                    else_br,
+                } => {
+                    let r_cond = self.alloc_reg();
+                    self.compile_into(ast, cond, r_cond, depth + 1);
+                    let jmp_else = self.emit(Instr::JumpIfFalse(r_cond, 0));
+                    self.free_reg();
+                    self.compile_into(ast, then_br, dst, depth + 1);
+                    let jmp_end = self.emit(Instr::Jump(0));
+                    let else_pc = self.code.len();
+                    self.code[jmp_else] = Instr::JumpIfFalse(r_cond, else_pc);
+                    self.compile_into(ast, else_br, dst, depth + 1);
+                    let end_pc = self.code.len();
+                    self.code[jmp_end] = Instr::Jump(end_pc);
+                    return;
+                }
+                TypedKind::Unary { op, operand } => {
+                    let r_a = self.alloc_reg();
+                    self.compile_into(ast, operand, r_a, depth + 1);
+                    self.emit(Instr::UnOp(dst, op, r_a));
+                    self.free_reg();
+                    return;
+                }
+                TypedKind::Binary { op, lhs, rhs } => match op {
+                    BinaryOp::And => {
+                        self.compile_into(ast, lhs, dst, depth + 1);
+                        let jmp_end = self.emit(Instr::JumpIfFalse(dst, 0));
+                        self.compile_into(ast, rhs, dst, depth + 1);
+                        let end_pc = self.code.len();
+                        self.code[jmp_end] = Instr::JumpIfFalse(dst, end_pc);
+                        return;
+                    }
+                    BinaryOp::Or => {
+                        self.compile_into(ast, lhs, dst, depth + 1);
+                        let jmp_rhs = self.emit(Instr::JumpIfFalse(dst, 0));
+                        let jmp_end = self.emit(Instr::Jump(0));
+                        let rhs_pc = self.code.len();
+                        self.code[jmp_rhs] = Instr::JumpIfFalse(dst, rhs_pc);
+                        self.compile_into(ast, rhs, dst, depth + 1);
+                        let end_pc = self.code.len();
+                        self.code[jmp_end] = Instr::Jump(end_pc);
+                        return;
+                    }
+                    _ => {
+                        let r_l = self.alloc_reg();
+                        let r_r = self.alloc_reg();
+                        self.compile_into(ast, lhs, r_l, depth + 1);
+                        self.compile_into(ast, rhs, r_r, depth + 1);
+                        self.emit(Instr::BinOp(dst, op, r_l, r_r));
+                        self.free_reg();
+                        self.free_reg();
+                        return;
+                    }
+                },
+                TypedKind::Swizzle { target, comp } => {
+                    let r_t = self.alloc_reg();
+                    self.compile_into(ast, target, r_t, depth + 1);
+                    self.emit(Instr::Swizzle(dst, r_t, comp));
+                    self.free_reg();
+                    return;
+                }
+                TypedKind::Call1(b, a) => {
+                    let r_a = self.alloc_reg();
+                    self.compile_into(ast, a, r_a, depth + 1);
+                    self.emit(Instr::Call1(dst, b, r_a));
+                    self.free_reg();
+                    return;
+                }
+                TypedKind::Call2(b, a, b_id) => {
+                    let r_a = self.alloc_reg();
+                    let r_b = self.alloc_reg();
+                    self.compile_into(ast, a, r_a, depth + 1);
+                    self.compile_into(ast, b_id, r_b, depth + 1);
+                    self.emit(Instr::Call2(dst, b, r_a, r_b));
+                    self.free_reg();
+                    self.free_reg();
+                    return;
+                }
+                TypedKind::Call3(b, a, b_id, c) => {
+                    let r_a = self.alloc_reg();
+                    let r_b = self.alloc_reg();
+                    let r_c = self.alloc_reg();
+                    self.compile_into(ast, a, r_a, depth + 1);
+                    self.compile_into(ast, b_id, r_b, depth + 1);
+                    self.compile_into(ast, c, r_c, depth + 1);
+                    self.emit(Instr::Call3(dst, b, r_a, r_b, r_c));
+                    self.free_reg();
+                    self.free_reg();
+                    self.free_reg();
+                    return;
+                }
+                TypedKind::Call4(b, a, b_id, c, d) => {
+                    let r_a = self.alloc_reg();
+                    let r_b = self.alloc_reg();
+                    let r_c = self.alloc_reg();
+                    let r_d = self.alloc_reg();
+                    self.compile_into(ast, a, r_a, depth + 1);
+                    self.compile_into(ast, b_id, r_b, depth + 1);
+                    self.compile_into(ast, c, r_c, depth + 1);
+                    self.compile_into(ast, d, r_d, depth + 1);
+                    self.emit(Instr::Call4(dst, b, r_a, r_b, r_c, r_d));
+                    self.free_reg();
+                    self.free_reg();
+                    self.free_reg();
+                    self.free_reg();
+                    return;
+                }
+            }
+        }
+    }
+}
+
+/// Compile a statically typed shader AST to flat register bytecode.
+pub fn compile(ast: &TypedAst) -> Program {
+    let mut compiler = Compiler::new(ast.max_locals);
+    let r_root = compiler.alloc_reg();
+    compiler.compile_into(ast, ast.root, r_root, 0);
+    compiler.emit(Instr::Return(r_root));
+    compiler.free_reg();
+    let Compiler {
+        code,
+        next_reg: _,
+        max_regs,
+    } = compiler;
+    Program { max_regs, code }
+}

@@ -1,0 +1,63 @@
+//! Flat arena AST representation for `.rsl` programs.
+//!
+//! Avoiding recursive `Box<Expr>` keeps every node `Copy`, avoids heap pointer
+//! chasing, and simplifies Phase 2 totality proofs.
+
+use crate::types::{BinaryOp, Comp, UnaryOp};
+
+/// Explicit AST nesting depth limit enforced during parsing so all passes stay bounded.
+pub const MAX_DEPTH: usize = 128;
+
+/// Maximum arena node count accepted from a single shader source.
+pub const MAX_NODES: usize = 16384;
+
+/// Node payload stored in `Ast::nodes`. All child links are indices into `Ast::nodes`
+/// (or into `Ast::args` for `Call`).
+#[derive(Clone, Copy, Drop)]
+pub enum ExprNode {
+    LitFloat(f32),
+    LitBool(bool),
+    Ident {
+        start: usize,
+        end: usize,
+    },
+    Let {
+        name_start: usize,
+        name_end: usize,
+        init: usize,
+        body: usize,
+    },
+    If {
+        cond: usize,
+        then_br: usize,
+        else_br: usize,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: usize,
+    },
+    Binary {
+        op: BinaryOp,
+        lhs: usize,
+        rhs: usize,
+    },
+    Swizzle {
+        target: usize,
+        comp: Comp,
+    },
+    Call {
+        name_start: usize,
+        name_end: usize,
+        args_start: usize,
+        args_len: usize,
+    },
+}
+
+/// Flat arena AST owning a copy of the source bytes for zero-allocation identifier spans.
+#[derive(Drop)]
+pub struct Ast {
+    pub source: Vec<u8>,
+    pub nodes: Vec<ExprNode>,
+    pub args: Vec<usize>,
+    pub root: usize,
+}

@@ -1,0 +1,364 @@
+//! Unit tests for `shader_dsl` covering all 6 `.rsl` presets, bytecode invariants,
+//! `eval_ast == eval_vm` bit-for-bit equivalence, safe float behavior, and error rejection.
+
+use crate::bytecode::{Instr, Program, compile};
+use crate::eval_ast::eval_ast;
+use crate::eval_vm::eval_vm;
+use crate::types::{CompileError, FragCtx, Rgb, safe_div, safe_pow, safe_sqrt, sanitize_rgb, smoothstep};
+use crate::{parse_and_compile, parse_and_typecheck};
+
+const CLAY_RSL: &[u8] = b"\
+// Studio three-point clay diagnostic shader (v0.1 .rsl)
+let key_dir = normalize(vec3(0.55, 0.78, 0.45));
+let fill_dir = normalize(vec3(-0.70, 0.25, 0.55));
+let rim_dir = normalize(vec3(-0.20, 0.45, -0.85));
+
+let n = normalize(normal);
+let v = normalize(view_dir);
+
+let key = clamp(dot(n, key_dir), 0.0, 1.0);
+let fill = clamp(dot(n, fill_dir), 0.0, 1.0);
+let rim = pow(clamp(1.0 - abs(dot(n, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_dir) * 0.5 + 0.5, 0.0, 1.0);
+
+let base = vec3(0.76, 0.77, 0.79);
+let shaded = base * (0.18 + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;
+clamp(shaded, 0.0, 1.0)\n";
+
+const WIREFRAME_RSL: &[u8] = b"\
+// Clay shading with anti-aliased barycentric wireframe overlay (v0.1 .rsl)
+let key_dir = normalize(vec3(0.55, 0.78, 0.45));
+let n = normalize(normal);
+let ndl = clamp(dot(n, key_dir), 0.0, 1.0);
+
+let clay = vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl);
+let edge = wireframe(bary, 1.25);
+let line_color = vec3(0.08, 0.11, 0.16);
+
+mix(clay, line_color, edge * 0.78)\n";
+
+const BACKFACE_RSL: &[u8] = b"\
+// Winding / backface orientation diagnostic shader (v0.1 .rsl)
+let key_dir = normalize(vec3(0.50, 0.75, 0.60));
+let n = normalize(face_normal);
+let ndl = clamp(abs(dot(n, key_dir)), 0.0, 1.0);
+let edge = wireframe(bary, 0.9);
+
+let tone = if front_facing {
+    vec3(0.24, 0.56, 0.86) * (0.35 + 0.65 * ndl)
+} else {
+    vec3(0.92, 0.18, 0.16) * (0.45 + 0.55 * ndl)
+};
+
+mix(tone, vec3(0.05, 0.06, 0.08), edge * 0.35)\n";
+
+const NORMAL_RSL: &[u8] = b"\
+// World/shading normal RGB diagnostic shader (v0.1 .rsl)
+let n = normalize(normal);
+clamp(n * 0.5 + 0.5, 0.0, 1.0)\n";
+
+const UV_CHECKER_RSL: &[u8] = b"\
+// Procedural UV checkerboard with out-of-[0,1] range highlight (v0.1 .rsl)
+let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
+
+let tiles = 16.0;
+let cx = floor(uv.x * tiles);
+let cy = floor(uv.y * tiles);
+let sum = cx + cy;
+let is_even = (sum - floor(sum * 0.5) * 2.0) < 0.5;
+
+let checker = if is_even {
+    vec3(0.86, 0.86, 0.88)
+} else {
+    vec3(0.20, 0.22, 0.26)
+};
+
+let key_dir = normalize(vec3(0.45, 0.70, 0.55));
+let ndl = clamp(dot(normalize(normal), key_dir), 0.0, 1.0);
+let lit = checker * (0.40 + 0.60 * ndl);
+
+if out_of_range {
+    mix(lit, vec3(0.95, 0.48, 0.10), 0.55)
+} else {
+    lit
+}\n";
+
+const DEPTH_RSL: &[u8] = b"\
+// Normalized linear depth diagnostic shader (near bright, far dark) (v0.1 .rsl)
+let d = clamp(1.0 - depth, 0.0, 1.0);
+let edge = wireframe(bary, 0.75);
+let base = vec3(d, d, d);
+mix(base, vec3(0.10, 0.35, 0.65), edge * 0.20)\n";
+
+fn sample_front_ctx() -> FragCtx {
+    FragCtx {
+        pos_x: 0.2,
+        pos_y: 0.5,
+        pos_z: -1.0,
+        normal_x: 0.3,
+        normal_y: 0.8,
+        normal_z: 0.5,
+        face_normal_x: 0.0,
+        face_normal_y: 1.0,
+        face_normal_z: 0.0,
+        view_dir_x: 0.0,
+        view_dir_y: 0.2,
+        view_dir_z: 0.98,
+        uv_x: 0.12,
+        uv_y: 0.34,
+        bary_x: 0.33,
+        bary_y: 0.33,
+        bary_z: 0.34,
+        depth: 0.25,
+        front_facing: true,
+        face_id: 7.0,
+        tri_quality: 0.92,
+    }
+}
+
+fn sample_edge_back_ctx() -> FragCtx {
+    FragCtx {
+        pos_x: -1.0,
+        pos_y: 0.0,
+        pos_z: 2.0,
+        normal_x: -0.6,
+        normal_y: -0.2,
+        normal_z: 0.7,
+        face_normal_x: -0.5,
+        face_normal_y: 0.0,
+        face_normal_z: -0.86,
+        view_dir_x: 0.1,
+        view_dir_y: 0.1,
+        view_dir_z: 0.99,
+        uv_x: 1.25,
+        uv_y: -0.1,
+        bary_x: 0.002,
+        bary_y: 0.498,
+        bary_z: 0.5,
+        depth: 0.8,
+        front_facing: false,
+        face_id: 42.0,
+        tri_quality: 0.15,
+    }
+}
+
+fn sample_degenerate_ctx() -> FragCtx {
+    FragCtx {
+        pos_x: f32::NAN,
+        pos_y: f32::INFINITY,
+        pos_z: f32::NEG_INFINITY,
+        normal_x: 0.0,
+        normal_y: 0.0,
+        normal_z: 0.0,
+        face_normal_x: f32::NAN,
+        face_normal_y: 0.0,
+        face_normal_z: 0.0,
+        view_dir_x: 0.0,
+        view_dir_y: 0.0,
+        view_dir_z: 0.0,
+        uv_x: f32::NAN,
+        uv_y: f32::INFINITY,
+        bary_x: f32::NAN,
+        bary_y: 0.5,
+        bary_z: 0.5,
+        depth: f32::INFINITY,
+        front_facing: true,
+        face_id: 0.0,
+        tri_quality: 0.0,
+    }
+}
+
+fn assert_rgb_clamped(c: Rgb) {
+    assert!(c.r.is_finite() && c.r >= 0.0 && c.r <= 1.0);
+    assert!(c.g.is_finite() && c.g >= 0.0 && c.g <= 1.0);
+    assert!(c.b.is_finite() && c.b >= 0.0 && c.b <= 1.0);
+}
+
+fn assert_rgb_bits_eq(a: Rgb, b: Rgb) {
+    assert_eq!(a.r.to_bits(), b.r.to_bits());
+    assert_eq!(a.g.to_bits(), b.g.to_bits());
+    assert_eq!(a.b.to_bits(), b.b.to_bits());
+}
+
+fn assert_program_invariants(prog: &Program) {
+    let max_regs = prog.max_regs;
+    let code_len = prog.code.len();
+    assert!(code_len > 0);
+    let mut pc: usize = 0;
+    while pc < code_len {
+        match prog.code[pc] {
+            Instr::LoadConst(d, _) | Instr::LoadInput(d, _) | Instr::Return(d) => {
+                assert!(d < max_regs);
+            }
+            Instr::Copy(d, s) | Instr::UnOp(d, _, s) | Instr::Swizzle(d, s, _) => {
+                assert!(d < max_regs && s < max_regs);
+            }
+            Instr::BinOp(d, _, a, b) | Instr::Call2(d, _, a, b) => {
+                assert!(d < max_regs && a < max_regs && b < max_regs);
+            }
+            Instr::Call1(d, _, a) => {
+                assert!(d < max_regs && a < max_regs);
+            }
+            Instr::Call3(d, _, a, b, c) => {
+                assert!(d < max_regs && a < max_regs && b < max_regs && c < max_regs);
+            }
+            Instr::Call4(d, _, a, b, c, e) => {
+                assert!(d < max_regs && a < max_regs && b < max_regs && c < max_regs && e < max_regs);
+            }
+            Instr::JumpIfFalse(c, target) => {
+                assert!(c < max_regs);
+                assert!(target > pc && target < code_len);
+            }
+            Instr::Jump(target) => {
+                assert!(target > pc && target < code_len);
+            }
+        }
+        pc += 1;
+    }
+    assert!(matches!(prog.code[code_len - 1], Instr::Return(_)));
+}
+
+fn verify_shader(src: &[u8]) {
+    let typed = match parse_and_typecheck(src) {
+        Ok(t) => t,
+        Err(_) => panic!("expected shader to compile"),
+    };
+    let prog = compile(&typed);
+    assert_program_invariants(&prog);
+
+    let ctxs = [sample_front_ctx(), sample_edge_back_ctx(), sample_degenerate_ctx()];
+    let mut i: usize = 0;
+    while i < ctxs.len() {
+        let a = eval_ast(&typed, &ctxs[i]);
+        let v = eval_vm(&prog, &ctxs[i]);
+        assert_rgb_clamped(a);
+        assert_rgb_clamped(v);
+        assert_rgb_bits_eq(a, v);
+        i += 1;
+    }
+}
+
+#[test]
+fn presets_compile_and_match_ast_vm() {
+    verify_shader(CLAY_RSL);
+    verify_shader(WIREFRAME_RSL);
+    verify_shader(BACKFACE_RSL);
+    verify_shader(NORMAL_RSL);
+    verify_shader(UV_CHECKER_RSL);
+    verify_shader(DEPTH_RSL);
+}
+
+#[test]
+fn safe_math_and_rgb_clamping() {
+    assert_eq!(safe_div(1.0, 0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_div(1.0, -0.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_div(1.0, f32::INFINITY).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_div(1.0, f32::NAN).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_sqrt(-1.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_sqrt(f32::NAN).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_pow(-2.0, 0.5).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_pow(0.0, -1.0).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(safe_pow(-2.0, 3.0).to_bits(), (-8.0_f32).to_bits());
+    assert_eq!(smoothstep(0.5, 0.5, 0.2).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(smoothstep(0.5, 0.5, 0.5).to_bits(), 1.0_f32.to_bits());
+
+    let clamped = sanitize_rgb(f32::NAN, f32::INFINITY, -0.5);
+    assert_eq!(clamped.r.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(clamped.g.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(clamped.b.to_bits(), 0.0_f32.to_bits());
+
+    let over = sanitize_rgb(2.5, -0.0, 0.25);
+    assert_eq!(over.r.to_bits(), 1.0_f32.to_bits());
+    assert_eq!(over.g.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(over.b.to_bits(), 0.25_f32.to_bits());
+}
+
+#[test]
+fn all_builtins_shadowing_and_short_circuit() {
+    let src = b"
+        let p = pos + 0.5;
+        let q = 1.0 - p;
+        let c = cross(q, face_normal);
+        let l = length(c);
+        let a = abs(vec3(-l, face_id, tri_quality));
+        let lo = min(vec3(0.1), max(vec3(0.0), a));
+        let u = vec2(uv.x, uv.y);
+        let v4 = vec4(u.x, u.y, depth, 1.0);
+        let v4s = vec4(0.5);
+        let ok = (v4.w == 1.0) && !(v4s.z != 0.5) && (false && (1.0 / 0.0 > 0.0) || true);
+        let s = smoothstep(0.0, 1.0, v4.z);
+        let normal = vec3(s);
+        let x = 0.25;
+        let x = (if ok { let x = 0.75; x } else { 0.0 }) + x;
+        let m = mix(0.0, 1.0, x);
+        let hi = max(min(m, 0.9), 0.1);
+        let z = 1.0 / 0.0;
+        let neg = -vec3(z, 0.0, 0.0);
+        let eqv = neg == vec3(0.0);
+        if eqv { normal + lo * hi } else { vec3(0.0) }
+    ";
+    verify_shader(src);
+}
+
+#[test]
+fn rejects_lex_parse_and_type_errors() {
+    assert!(matches!(parse_and_compile(b"vec3(1.0) & vec3(1.0)"), Err(CompileError::LexError)));
+    assert!(matches!(parse_and_compile(b"let x = 1.0;"), Err(CompileError::ParseError)));
+    assert!(matches!(parse_and_compile(b"if true { vec3(1.0) }"), Err(CompileError::ParseError)));
+    assert!(matches!(parse_and_compile(b"vec3(1.0, 2.0, 3.0).w"), Err(CompileError::TypeError)));
+    assert!(matches!(parse_and_compile(b"1.0"), Err(CompileError::TypeError)));
+    assert!(matches!(parse_and_compile(b"vec3(1.0, 2.0)"), Err(CompileError::TypeError)));
+    assert!(matches!(parse_and_compile(b"uv.z; vec3(0.0)"), Err(CompileError::ParseError)));
+    assert!(matches!(parse_and_compile(b"let z = uv.z; vec3(z)"), Err(CompileError::TypeError)));
+    assert!(matches!(
+        parse_and_compile(b"if 1.0 { vec3(0.0) } else { vec3(1.0) }"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"if true { vec3(0.0) } else { 1.0 }"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"let bad = vec2(1.0, 2.0) + vec3(1.0); vec3(0.0)"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"let bad = uv < uv; vec3(0.0)"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"let bad = 1.0 == vec3(1.0); vec3(0.0)"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(parse_and_compile(b"unknown_fn(1.0)"), Err(CompileError::TypeError)));
+    assert!(matches!(
+        parse_and_compile(b"let bad = 1.0; bad + vec2(1.0, 2.0)"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"let bad = !1.0; vec3(0.0)"),
+        Err(CompileError::TypeError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"let bad = -true; vec3(0.0)"),
+        Err(CompileError::TypeError)
+    ));
+}
+
+#[test]
+fn rejects_excessive_nesting_depth() {
+    let mut deep: Vec<u8> = Vec::new();
+    let mut i: usize = 0;
+    while i < 140 {
+        deep.push(b'(');
+        i += 1;
+    }
+    deep.push(b'0');
+    deep.push(b'.');
+    deep.push(b'0');
+    i = 0;
+    while i < 140 {
+        deep.push(b')');
+        i += 1;
+    }
+    assert!(matches!(parse_and_compile(deep.as_slice()), Err(CompileError::ParseError)));
+}
