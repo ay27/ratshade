@@ -1,0 +1,12 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "img_dec",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "img_dec_test",
+    size = "small",
+    crate = ":img_dec",
+)

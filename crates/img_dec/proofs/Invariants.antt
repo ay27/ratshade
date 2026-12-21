@@ -1,0 +1,58 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Rattle.img_dec.crate.given use jpeg-decode_jpeg-given, png-decode_png-given
+from Prim.Native.Nat use suc, zero
+from RattleGenerated.Prelude use
+    Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
+    inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
+    ◌+◌, ◌+ℤ◌, ◌-◌, ◌-ℤ◌, ◌/◌, ◌<◌, ◌<ℤ◌, ◌>◌, ◌^◌, ◌||◌, ◌↔◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌≤ℤ◌, ◌≥◌, ◌⊎◌
+
+abbrev pub png-decode_png {𝓁} : png-decode_png-given {𝓁, _}
+png-decode_png = record {
+  loop-s = λ now. ⊤;
+  loop-pos = λ now. (now.width ≤ 8192) × (now.height ≤ 8192);
+  loop-y = λ now.
+    (now.y ≤ now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ now.y * now.width * 4);
+  loop-x = λ now.
+    (now.x ≤ now.width)
+    × (now.y < now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ (now.y * now.width + now.x) * 4);
+  loop-cp = λ now. ⊤;
+}
+
+abbrev pub jpeg-decode_jpeg {𝓁} : jpeg-decode_jpeg-given {𝓁, _}
+jpeg-decode_jpeg = record {
+  loop-pos = λ now. (now.width ≤ 8192) × (now.height ≤ 8192);
+  loop-pos-2 = λ now. ⊤;
+  loop-p = λ now. ⊤;
+  loop-i = λ now. ⊤;
+  loop-p-then-marker-eq196 = λ now. ⊤;
+  loop-b = λ now. ⊤;
+  loop-i-then-marker-eq194 = λ now. ⊤;
+  loop-i-then-marker-eq194-2 = λ now. ⊤;
+  loop-i-then-marker-eq218 = λ now. ⊤;
+  loop-ci = λ now. ⊤;
+  loop-ci-2 = λ now. ⊤;
+  loop-ci-3 = λ now. ⊤;
+  loop-by = λ now. ⊤;
+  loop-bx = λ now. ⊤;
+  loop-py = λ now. ⊤;
+  loop-px = λ now. ⊤;
+  loop-y = λ now.
+    (now.y ≤ now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ now.y * now.width * 4);
+  loop-x = λ now.
+    (now.x ≤ now.width)
+    × (now.y < now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ (now.y * now.width + now.x) * 4);
+}
