@@ -21,7 +21,9 @@ use shader_dsl::CompileError;
 pub(crate) enum MeshFormat {
     Obj,
     Ply,
+    Stl,
     Glb,
+    Gltf,
     Blend,
 }
 
@@ -85,14 +87,64 @@ fn has_blend_magic(bytes: &[u8]) -> bool {
     false
 }
 
-/// Detects mesh format by case-insensitive `.blend`/`.glb`/`.ply`/`.obj` extension, falling back to magic bytes.
+fn has_stl_magic(bytes: &[u8]) -> bool {
+    // Check binary STL exact file size first so headers starting with "solid " are not misclassified.
+    if bytes.len() >= 84 {
+        let tri_count = (bytes[80] as u32)
+            | ((bytes[81] as u32) << 8)
+            | ((bytes[82] as u32) << 16)
+            | ((bytes[83] as u32) << 24);
+        if let Some(expected) = (tri_count as usize)
+            .checked_mul(50)
+            .and_then(|n| n.checked_add(84))
+        {
+            if expected == bytes.len() {
+                return true;
+            }
+        }
+    }
+    if bytes.len() < 6 {
+        return false;
+    }
+    if bytes[0] != b's'
+        || bytes[1] != b'o'
+        || bytes[2] != b'l'
+        || bytes[3] != b'i'
+        || bytes[4] != b'd'
+    {
+        return false;
+    }
+    let sep = bytes[5];
+    if sep != b' ' && sep != b'\t' && sep != b'\r' && sep != b'\n' {
+        return false;
+    }
+    let mut i: usize = 6;
+    while i < bytes.len() && bytes.len() - i >= 5 {
+        if bytes[i] == b'f'
+            && bytes[i + 1] == b'a'
+            && bytes[i + 2] == b'c'
+            && bytes[i + 3] == b'e'
+            && bytes[i + 4] == b't'
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Detects mesh format by case-insensitive `.blend`/`.glb`/`.gltf`/`.ply`/`.stl`/`.obj` extension, falling back to magic bytes.
 pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
     if has_ext_ignore_ascii_case(path, ".blend") {
         MeshFormat::Blend
     } else if has_ext_ignore_ascii_case(path, ".glb") {
         MeshFormat::Glb
+    } else if has_ext_ignore_ascii_case(path, ".gltf") {
+        MeshFormat::Gltf
     } else if has_ext_ignore_ascii_case(path, ".ply") {
         MeshFormat::Ply
+    } else if has_ext_ignore_ascii_case(path, ".stl") {
+        MeshFormat::Stl
     } else if has_ext_ignore_ascii_case(path, ".obj") {
         MeshFormat::Obj
     } else if has_blend_magic(bytes) {
@@ -101,6 +153,8 @@ pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
         MeshFormat::Glb
     } else if has_ply_magic(bytes) {
         MeshFormat::Ply
+    } else if has_stl_magic(bytes) {
+        MeshFormat::Stl
     } else {
         MeshFormat::Obj
     }
@@ -145,16 +199,44 @@ fn encode_error_msg(err: EncodeError) -> &'static str {
     }
 }
 
-fn parse_mesh(path: &str, bytes: &[u8], threads: usize) -> Result<(Mesh, MeshFormat), String> {
+fn parse_mesh(
+    path: &str,
+    bytes: &[u8],
+    threads: usize,
+    use_blend_camera: bool,
+    aspect: f32,
+) -> Result<(Mesh, MeshFormat, Option<mesh_io::SceneCamera>), String> {
     let fmt = detect_format(path, bytes);
-    let result = match fmt {
-        MeshFormat::Obj => mesh_io::parse_obj(bytes),
-        MeshFormat::Ply => mesh_io::parse_ply(bytes),
-        MeshFormat::Glb => mesh_io::parse_glb_with_threads(bytes, threads),
-        MeshFormat::Blend => mesh_io::parse_blend_with_options(bytes, parent_dir(path), threads),
+    let (result, camera) = match fmt {
+        MeshFormat::Obj => (mesh_io::parse_obj(bytes), None),
+        MeshFormat::Ply => (mesh_io::parse_ply(bytes), None),
+        MeshFormat::Stl => (mesh_io::parse_stl(bytes), None),
+        MeshFormat::Glb => (mesh_io::parse_glb_with_threads(bytes, threads), None),
+        MeshFormat::Gltf => (
+            mesh_io::parse_gltf_with_options(bytes, parent_dir(path), threads),
+            None,
+        ),
+        MeshFormat::Blend => {
+            if use_blend_camera {
+                match mesh_io::parse_blend_scene_with_options(
+                    bytes,
+                    parent_dir(path),
+                    threads,
+                    aspect,
+                ) {
+                    Ok(scene) => (Ok(scene.mesh), scene.camera),
+                    Err(err) => (Err(err), None),
+                }
+            } else {
+                (
+                    mesh_io::parse_blend_with_options(bytes, parent_dir(path), threads),
+                    None,
+                )
+            }
+        }
     };
     match result {
-        Ok(mesh) => Ok((mesh, fmt)),
+        Ok(mesh) => Ok((mesh, fmt, camera)),
         Err(err) => Err(format!("failed to parse mesh '{path}': {}", parse_error_msg(err))),
     }
 }
@@ -195,13 +277,25 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
     };
     let resolved_threads = args::resolve_threads(opts.threads);
-    let (mesh, fmt) = parse_mesh(opts.input.as_str(), mesh_bytes.as_slice(), resolved_threads)?;
+    let aspect = if opts.height > 0 {
+        ((opts.width as f64) / (opts.height as f64)) as f32
+    } else {
+        1.0
+    };
+    let want_blend_camera = opts.use_blend_camera && opts.views == args::ViewMode::Single;
+    let (mesh, fmt, blend_camera) = parse_mesh(
+        opts.input.as_str(),
+        mesh_bytes.as_slice(),
+        resolved_threads,
+        want_blend_camera,
+        aspect,
+    )?;
     let stats = mesh_io::compute_stats(&mesh);
 
     let shader_name = match opts.shader {
         Some(ref s) => s.as_str(),
         None => match fmt {
-            MeshFormat::Glb | MeshFormat::Blend => "pbr",
+            MeshFormat::Glb | MeshFormat::Gltf | MeshFormat::Blend => "pbr",
             _ => args::DEFAULT_SHADER,
         },
     };
@@ -239,6 +333,7 @@ fn run(raw_args: &[String]) -> Result<(), String> {
     };
     config.ssaa = opts.ssaa;
     config.threads = resolved_threads;
+    config.ssao_strength = args::resolve_ssao_strength(shader_name, opts.ssao, opts.no_ssao);
     if let Some(yaw) = opts.yaw_deg {
         config.yaw_deg = yaw;
     }
@@ -249,7 +344,32 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         config.fov_y_deg = fov;
     }
 
-    let fb = rasterizer::render(&mesh, &stats, &program, &config);
+    let fb = if want_blend_camera {
+        match blend_camera {
+            Some(sc) => {
+                let cam = rasterizer::Camera {
+                    eye: sc.eye,
+                    target: sc.target,
+                    up: sc.up,
+                    fov_y_deg: opts.fov_y_deg.unwrap_or(sc.fov_y_deg),
+                    near: sc.near,
+                    far: sc.far,
+                };
+                rasterizer::render_with_camera(&mesh, &program, &cam, &config)
+            }
+            None => {
+                if fmt == MeshFormat::Blend {
+                    eprintln!(
+                        "ratshade: warning: no active camera found in '{}'; falling back to auto-frame",
+                        opts.input
+                    );
+                }
+                rasterizer::render(&mesh, &stats, &program, &config)
+            }
+        }
+    } else {
+        rasterizer::render(&mesh, &stats, &program, &config)
+    };
     if fb.width == 0
         || fb.height == 0
         || fb.width > (u32::MAX as usize)

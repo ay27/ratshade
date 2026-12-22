@@ -2,6 +2,7 @@
 
 use crate::args::{
     CliAction, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_WIDTH, ViewMode, parse_args,
+    resolve_ssao_strength,
 };
 use crate::presets::{PRESET_NAMES, lookup_preset};
 use crate::stats_json::format_stats_json;
@@ -37,6 +38,9 @@ fn parse_defaults_and_flags() {
             assert!(opts.pitch_deg.is_none());
             assert!(opts.fov_y_deg.is_none());
             assert!(opts.stats_json_path.is_none());
+            assert!(!opts.use_blend_camera);
+            assert!(opts.ssao.is_none());
+            assert!(!opts.no_ssao);
         }
         _ => panic!("expected Run with defaults"),
     }
@@ -113,6 +117,26 @@ fn parse_defaults_and_flags() {
         Ok(CliAction::Run(opts)) => assert!(opts.up_axis == Some(UpAxis::PosX)),
         _ => panic!("expected Run with --up +X"),
     }
+
+    let a6 = to_args(&["--use-blend-camera", "--ssao", "0.5", "f.blend"]);
+    match parse_args(a6.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert!(opts.use_blend_camera);
+            assert_eq!(opts.ssao, Some(0.5));
+            assert!(!opts.no_ssao);
+        }
+        _ => panic!("expected Run with --use-blend-camera and --ssao 0.5"),
+    }
+
+    let a7 = to_args(&["--no-ssao", "--ssao=1", "g.glb"]);
+    match parse_args(a7.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert!(!opts.use_blend_camera);
+            assert_eq!(opts.ssao, Some(1.0));
+            assert!(opts.no_ssao);
+        }
+        _ => panic!("expected Run with --no-ssao and --ssao=1"),
+    }
 }
 
 #[test]
@@ -136,7 +160,7 @@ fn parse_help_and_list_presets() {
 
 #[test]
 fn parse_invalid_flags_and_values() {
-    let cases: [&[&str]; 15] = [
+    let cases: [&[&str]; 21] = [
         &[],
         &["--unknown", "a.obj"],
         &["a.obj", "b.obj"],
@@ -152,6 +176,12 @@ fn parse_invalid_flags_and_values() {
         &["--fov", "nan", "a.obj"],
         &["-o"],
         &["--stats-json", "", "a.obj"],
+        &["--use-blend-camera=true", "a.blend"],
+        &["--no-ssao=1", "a.obj"],
+        &["--ssao", "1.5", "a.obj"],
+        &["--ssao", "-0.1", "a.obj"],
+        &["--ssao", "nan", "a.obj"],
+        &["--ssao", "inf", "a.obj"],
     ];
     let mut i: usize = 0;
     while i < cases.len() {
@@ -199,8 +229,43 @@ fn format_detection_cases() {
     assert!(detect_format("scene.dat", b"\x1f\x8b\x08\x00") == MeshFormat::Blend);
     assert!(detect_format("scene.dat", b"\x28\xb5\x2f\xfd") == MeshFormat::Blend);
     assert!(detect_format("scene.dat", b"\x5e\x2a\x4d\x18") == MeshFormat::Blend);
+    assert!(detect_format("part.stl", b"") == MeshFormat::Stl);
+    assert!(detect_format("PART.STL", b"v 0 0 0\n") == MeshFormat::Stl);
+    assert!(detect_format("scene.gltf", b"") == MeshFormat::Gltf);
+    assert!(detect_format("SCENE.GLTF", b"v 0 0 0\n") == MeshFormat::Gltf);
+    // Binary STL whose 80-byte header starts with "solid " must still be detected as STL.
+    let mut bin_stl: Vec<u8> = Vec::new();
+    bin_stl.extend_from_slice(b"solid tricky binary stl");
+    while bin_stl.len() < 80 {
+        bin_stl.push(0);
+    }
+    bin_stl.extend_from_slice(&[1, 0, 0, 0]);
+    while bin_stl.len() < 134 {
+        bin_stl.push(0);
+    }
+    assert!(detect_format("mesh.dat", bin_stl.as_slice()) == MeshFormat::Stl);
+    // ASCII STL magic requires "solid" + whitespace + "facet".
+    assert!(detect_format("mesh.dat", b"solid cube\n  facet normal 0 0 1\n") == MeshFormat::Stl);
+    assert!(detect_format("mesh.dat", b"solid cube\n") == MeshFormat::Obj);
+    assert!(detect_format("mesh.dat", b"solidify facet\n") == MeshFormat::Obj);
     // Multi-byte UTF-8 where len - 4 falls inside a code point must not panic.
     assert!(detect_format("ééa", b"v 0 0 0\n") == MeshFormat::Obj);
+}
+
+#[test]
+fn ssao_strength_resolution() {
+    assert_eq!(resolve_ssao_strength("clay", None, false), 0.35);
+    assert_eq!(resolve_ssao_strength("pbr", None, false), 0.35);
+    assert_eq!(resolve_ssao_strength("wireframe", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("albedo", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("normal", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("depth", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("uv_checker", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("backface", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("wireframe", Some(0.6), false), 0.6);
+    assert_eq!(resolve_ssao_strength("clay", Some(0.0), false), 0.0);
+    assert_eq!(resolve_ssao_strength("clay", None, true), 0.0);
+    assert_eq!(resolve_ssao_strength("pbr", Some(0.8), true), 0.0);
 }
 
 #[test]

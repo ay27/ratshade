@@ -38,6 +38,9 @@ pub struct CliOptions {
     pub pitch_deg: Option<f32>,
     pub fov_y_deg: Option<f32>,
     pub stats_json_path: Option<String>,
+    pub use_blend_camera: bool,
+    pub ssao: Option<f32>,
+    pub no_ssao: bool,
 }
 
 pub enum CliAction {
@@ -47,7 +50,7 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "Usage: ratshade [OPTIONS] <input.obj|input.ply|input.glb|input.blend>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.blend, clay otherwise)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
+    "Usage: ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -139,6 +142,19 @@ pub fn resolve_threads(requested: usize) -> usize {
     }
 }
 
+/// Resolves effective SSAO strength from `--no-ssao`, `--ssao`, and shader preset default.
+pub fn resolve_ssao_strength(shader_name: &str, ssao: Option<f32>, no_ssao: bool) -> f32 {
+    if no_ssao {
+        0.0
+    } else if let Some(s) = ssao {
+        s
+    } else if shader_name == "clay" || shader_name == "pbr" {
+        0.35
+    } else {
+        0.0
+    }
+}
+
 fn take_value<'a>(
     args: &'a [String],
     idx: &mut usize,
@@ -181,6 +197,9 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut pitch_deg: Option<f32> = None;
     let mut fov_y_deg: Option<f32> = None;
     let mut stats_json_path: Option<String> = None;
+    let mut use_blend_camera = false;
+    let mut ssao: Option<f32> = None;
+    let mut no_ssao = false;
     let mut positional_only = false;
 
     let mut i: usize = 0;
@@ -280,6 +299,28 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 fov_y_deg = Some(fov);
             }
+            "--use-blend-camera" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                use_blend_camera = true;
+            }
+            "--ssao" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let strength = parse_finite_f32(val, "--ssao")?;
+                if !strength.is_finite() || !(strength >= 0.0 && strength <= 1.0) {
+                    return Err(format!(
+                        "invalid --ssao '{val}': expected finite value in 0..=1"
+                    ));
+                }
+                ssao = Some(strength);
+            }
+            "--no-ssao" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                no_ssao = true;
+            }
             "--stats-json" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 if val.is_empty() {
@@ -305,7 +346,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
 
     let input_path = match input {
         Some(p) => p,
-        None => return Err(String::from("missing input mesh path (.obj, .ply, .glb, or .blend); try --help")),
+        None => return Err(String::from("missing input mesh path (.obj, .ply, .stl, .glb, .gltf, or .blend); try --help")),
     };
 
     Ok(CliAction::Run(CliOptions {
@@ -322,5 +363,8 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         pitch_deg,
         fov_y_deg,
         stats_json_path,
+        use_blend_camera,
+        ssao,
+        no_ssao,
     }))
 }
