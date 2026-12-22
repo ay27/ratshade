@@ -83,6 +83,10 @@ All 7 crates, all 7 test suites (**113 unit tests**), and `//bench:crate_bench` 
 
 Cold-start wall-clock time (process launch to PNG written on disk), **1 warmup + 3 timed runs (median reported)**:
 
+![Cold-start render time comparison: ratshade vs Headless Blender 3.6.23 Cycles CPU](docs/images/bench_blender_compare.svg)
+
+![Triangle scaling curve, v1.1.0 throughput gains, and standalone proved crate benchmarks](docs/images/bench_scaling_crates.svg)
+
 - **Binary footprint** (verified static PIE ELFs vs Blender `/usr/blender` = `1.3 GiB` / `1,444,908,738` B): `v1.1.0` = **`1.69 MiB` (`1,772,496` B, 815× smaller)**; `v1.0.0` = `1.34 MiB` (`1,404,928` B, 1,028×); `v0.3.0` = `926.4 KiB` (`948,592` B, 1,523×); `v0.2` = `677,832` B (2,132×); `v0.1` = `457,488` B (3,158×).
 - **`v1.1.0` vs `v1.0.0` measured runtime & throughput (`1w+7i` median, AMD EPYC 7K62 32c)**: `DamagedHelmet.glb` PBR `1200×900` (`-t 1`): `3,179.92 → 2,809.52 ms` (**-11.6%, 1.13×**), (`-t 0`): `798.70 → 757.73 ms` (**-5.1%, 1.05×**); `stanford-bunny` clay `1200×900` (`-t 1`): `423.04 → 384.49 ms` (**-9.1%, 1.10×**); `DamagedHelmet_52_zst.blend` PBR (`-t 0`): `825.00 → 787.96 ms` (**-4.5%, 1.05×**); `--serve-jsonl` (20× `bunny` clay `800×600`): `106.20 ms` median vs `119.23 ms` cold subprocess (**-10.4%, 1.12×**); `--batch --jobs 4` vs `--jobs 1` (4 real meshes `800×600`): `778.74 ms` vs `1,072.23 ms` (**-27.4%, 1.38×**). Max pixel delta vs `v1.0.0` across all 8 renders is `1/255` (1-ULP edge-stepping rounding).
 - **Blender mode note**: `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, so headless Blender comparisons use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, 800x600 RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR GLB).
@@ -135,6 +139,7 @@ python3 bench/bench_compare.py \
   --blender-script bench/blender_render.py \
   --fixtures-dir bench/fixtures \
   --out-dir out/bench
+python3 bench/plot_benchmarks.py   # regenerate docs/images/bench_*.svg charts
 ```
 
 ---

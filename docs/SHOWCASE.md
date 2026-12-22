@@ -14,6 +14,8 @@ Every figure and measurement on this page comes directly from repository documen
 
 ## 1. Binary Footprint & Cold-Start Comparison vs Headless Blender 3.6.23
 
+![Cold-start render time comparison: ratshade vs Headless Blender 3.6.23 Cycles CPU](images/bench_blender_compare.svg)
+
 All Blender comparisons measure **cold-start wall-clock time** (process launch to PNG written on disk), **1 warmup + 3 timed runs (median reported)**, on Linux `x86_64` with **AMD EPYC 7K62** (`32` vCPUs / `16` physical cores). Because `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, headless Blender runs use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, `800×600` RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR GLB).
 
 ### Static PIE Binary Footprint vs Headless Blender (`1,444,908,738` B / `1.3 GiB`)
@@ -106,6 +108,8 @@ Why this architecture stays clean as `.rsl` evolves:
 ---
 
 ## 3. Standalone Proved Crate Benchmarks (`//bench:crate_bench`)
+
+![Triangle scaling curve, v1.1.0 throughput gains, and standalone proved crate benchmarks](images/bench_scaling_crates.svg)
 
 Measured in-process with `//bench:crate_bench` (**`426,048` B / `416.1 KiB`**, O3, static `x86_64-linux` ELF) on **`AMD EPYC 7K62 48-Core Processor`**, **`1 warmup + 5 timed runs (median)`**.
 
