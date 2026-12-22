@@ -1,6 +1,5 @@
 //! Mesh topology diagnostics and axis-aligned bounding box computation.
 
-use core::cmp::Ordering;
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
 
@@ -17,11 +16,12 @@ const UV_UNIT_MAX: f64 = 1.0001;
 const INVERTED_NORMAL_DOT_THRESHOLD: f64 = -0.1;
 
 #[derive(Clone, Copy, Drop)]
-struct Edge {
-    a: usize,
-    b: usize,
+pub(crate) struct Edge {
+    pub(crate) a: usize,
+    pub(crate) b: usize,
 }
 
+#[total]
 fn make_edge(u: usize, v: usize) -> Edge {
     if u < v {
         Edge { a: u, b: v }
@@ -30,20 +30,68 @@ fn make_edge(u: usize, v: usize) -> Edge {
     }
 }
 
-fn cmp_edge(x: &Edge, y: &Edge) -> Ordering {
-    if x.a < y.a {
-        Ordering::Less
-    } else if x.a > y.a {
-        Ordering::Greater
-    } else if x.b < y.b {
-        Ordering::Less
-    } else if x.b > y.b {
-        Ordering::Greater
+#[total]
+fn edge_le(x: Edge, y: Edge) -> bool {
+    if x.a != y.a {
+        x.a < y.a
     } else {
-        Ordering::Equal
+        x.b <= y.b
     }
 }
 
+#[total]
+pub(crate) fn sort_edges(edges: &mut Vec<Edge>) {
+    let n = edges.len();
+    if n <= 1 {
+        return;
+    }
+    let mut buf: Vec<Edge> = Vec::with_capacity(n);
+    let mut bi: usize = 0;
+    while bi < n {
+        buf.push(Edge { a: 0, b: 0 });
+        bi += 1;
+    }
+    let mut width: usize = 1;
+    while width < n {
+        let mut left: usize = 0;
+        while left < n {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut li = left;
+            let mut ri = mid;
+            let mut out = left;
+            while li < mid && ri < right && li < edges.len() && ri < edges.len() && out < buf.len() {
+                if edge_le(edges[li], edges[ri]) {
+                    buf[out] = edges[li];
+                    li += 1;
+                } else {
+                    buf[out] = edges[ri];
+                    ri += 1;
+                }
+                out += 1;
+            }
+            while li < mid && li < edges.len() && out < buf.len() {
+                buf[out] = edges[li];
+                li += 1;
+                out += 1;
+            }
+            while ri < right && ri < edges.len() && out < buf.len() {
+                buf[out] = edges[ri];
+                ri += 1;
+                out += 1;
+            }
+            left = right;
+        }
+        let mut ci: usize = 0;
+        while ci < n && ci < buf.len() && ci < edges.len() {
+            edges[ci] = buf[ci];
+            ci += 1;
+        }
+        width = if width > n - width { n } else { width * 2 };
+    }
+}
+
+#[total]
 fn is_degenerate_area(p0: Vec3, p1: Vec3, p2: Vec3) -> bool {
     if !is_finite_vec3(p0) || !is_finite_vec3(p1) || !is_finite_vec3(p2) {
         return true;
@@ -70,6 +118,7 @@ fn is_degenerate_area(p0: Vec3, p1: Vec3, p2: Vec3) -> bool {
     !(area2 > DEGENERATE_AREA2_EPS)
 }
 
+#[total]
 pub fn compute_stats(mesh: &Mesh) -> MeshStats {
     let positions = &mesh.positions;
     let triangles = &mesh.triangles;
@@ -123,7 +172,7 @@ pub fn compute_stats(mesh: &Mesh) -> MeshStats {
         ti += 1;
     }
 
-    edges.as_mut_slice().sort_unstable_by(|a, b| cmp_edge(a, b));
+    sort_edges(&mut edges);
 
     let mut boundary_edges: usize = 0;
     let mut non_manifold_edges: usize = 0;
@@ -155,12 +204,13 @@ pub fn compute_stats(mesh: &Mesh) -> MeshStats {
 }
 
 #[derive(Clone, Copy, Drop)]
-struct DirEdge {
-    a: usize,
-    b: usize,
-    dir: bool,
+pub(crate) struct DirEdge {
+    pub(crate) a: usize,
+    pub(crate) b: usize,
+    pub(crate) dir: bool,
 }
 
+#[total]
 fn make_dir_edge(u: usize, v: usize) -> DirEdge {
     if u < v {
         DirEdge { a: u, b: v, dir: true }
@@ -169,20 +219,68 @@ fn make_dir_edge(u: usize, v: usize) -> DirEdge {
     }
 }
 
-fn cmp_dir_edge(x: &DirEdge, y: &DirEdge) -> Ordering {
-    if x.a < y.a {
-        Ordering::Less
-    } else if x.a > y.a {
-        Ordering::Greater
-    } else if x.b < y.b {
-        Ordering::Less
-    } else if x.b > y.b {
-        Ordering::Greater
+#[total]
+fn dir_edge_le(x: DirEdge, y: DirEdge) -> bool {
+    if x.a != y.a {
+        x.a < y.a
     } else {
-        Ordering::Equal
+        x.b <= y.b
     }
 }
 
+#[total]
+pub(crate) fn sort_dir_edges(edges: &mut Vec<DirEdge>) {
+    let n = edges.len();
+    if n <= 1 {
+        return;
+    }
+    let mut buf: Vec<DirEdge> = Vec::with_capacity(n);
+    let mut bi: usize = 0;
+    while bi < n {
+        buf.push(DirEdge { a: 0, b: 0, dir: false });
+        bi += 1;
+    }
+    let mut width: usize = 1;
+    while width < n {
+        let mut left: usize = 0;
+        while left < n {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut li = left;
+            let mut ri = mid;
+            let mut out = left;
+            while li < mid && ri < right && li < edges.len() && ri < edges.len() && out < buf.len() {
+                if dir_edge_le(edges[li], edges[ri]) {
+                    buf[out] = edges[li];
+                    li += 1;
+                } else {
+                    buf[out] = edges[ri];
+                    ri += 1;
+                }
+                out += 1;
+            }
+            while li < mid && li < edges.len() && out < buf.len() {
+                buf[out] = edges[li];
+                li += 1;
+                out += 1;
+            }
+            while ri < right && ri < edges.len() && out < buf.len() {
+                buf[out] = edges[ri];
+                ri += 1;
+                out += 1;
+            }
+            left = right;
+        }
+        let mut ci: usize = 0;
+        while ci < n && ci < buf.len() && ci < edges.len() {
+            edges[ci] = buf[ci];
+            ci += 1;
+        }
+        width = if width > n - width { n } else { width * 2 };
+    }
+}
+
+#[total]
 fn dsu_find(parent: &mut [usize], start: usize) -> usize {
     if start >= parent.len() {
         return start;
@@ -209,6 +307,7 @@ fn dsu_find(parent: &mut [usize], start: usize) -> usize {
     if x < parent.len() { x } else { start }
 }
 
+#[total]
 fn dsu_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
     let ra = dsu_find(parent, a);
     let rb = dsu_find(parent, b);
@@ -229,6 +328,7 @@ fn dsu_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
     }
 }
 
+#[total]
 fn vec3f64_normalize(v: Vec3f64) -> Option<Vec3f64> {
     if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
         return None;
@@ -251,6 +351,7 @@ fn vec3f64_normalize(v: Vec3f64) -> Option<Vec3f64> {
     Some(Vec3f64 { x: nx, y: ny, z: nz })
 }
 
+#[total]
 fn vec3f64_dot(a: Vec3f64, b: Vec3f64) -> Option<f64> {
     let p0 = MaybeNan::new(a.x) * MaybeNan::new(b.x);
     let p1 = MaybeNan::new(a.y) * MaybeNan::new(b.y);
@@ -258,6 +359,7 @@ fn vec3f64_dot(a: Vec3f64, b: Vec3f64) -> Option<f64> {
     finite_f64_from_maybe(p0 + p1 + p2)
 }
 
+#[total]
 fn is_inverted_normal_tri(p0: Vec3, p1: Vec3, p2: Vec3, n0: Vec3, n1: Vec3, n2: Vec3) -> bool {
     if !is_finite_vec3(p0)
         || !is_finite_vec3(p1)
@@ -305,6 +407,7 @@ fn is_inverted_normal_tri(p0: Vec3, p1: Vec3, p2: Vec3, n0: Vec3, n1: Vec3, n2: 
     }
 }
 
+#[total]
 fn is_zero_uv(uv: Vec2) -> bool {
     if !is_finite_vec2(uv) {
         return false;
@@ -314,6 +417,7 @@ fn is_zero_uv(uv: Vec2) -> bool {
     u.abs() < UV_ZERO_EPS && v.abs() < UV_ZERO_EPS
 }
 
+#[total]
 fn is_uv_out_of_unit_box(uv: Vec2) -> bool {
     if !is_finite_vec2(uv) {
         return false;
@@ -323,6 +427,7 @@ fn is_uv_out_of_unit_box(uv: Vec2) -> bool {
     u < UV_UNIT_MIN || u > UV_UNIT_MAX || v < UV_UNIT_MIN || v > UV_UNIT_MAX
 }
 
+#[total]
 fn update_uv_bounds(uv: Vec2, has_finite_uv: &mut bool, uv_min: &mut Vec2, uv_max: &mut Vec2) {
     if is_finite_vec2(uv) {
         if !*has_finite_uv {
@@ -342,6 +447,7 @@ fn update_uv_bounds(uv: Vec2, has_finite_uv: &mut bool, uv_min: &mut Vec2, uv_ma
     }
 }
 
+#[total]
 fn is_valid_texture(tex: &Texture) -> bool {
     if tex.width == 0 || tex.height == 0 {
         return false;
@@ -355,6 +461,7 @@ fn is_valid_texture(tex: &Texture) -> bool {
     }
 }
 
+#[total]
 fn is_missing_tex_ref(slot: Option<usize>, textures: &[Texture]) -> bool {
     match slot {
         Some(idx) => {
@@ -368,6 +475,7 @@ fn is_missing_tex_ref(slot: Option<usize>, textures: &[Texture]) -> bool {
     }
 }
 
+#[total]
 pub fn compute_diagnostics(mesh: &Mesh) -> MeshDiagnostics {
     let stats = compute_stats(mesh);
     let positions = &mesh.positions;
@@ -456,7 +564,7 @@ pub fn compute_diagnostics(mesh: &Mesh) -> MeshDiagnostics {
         ti += 1;
     }
 
-    dir_edges.as_mut_slice().sort_unstable_by(|a, b| cmp_dir_edge(a, b));
+    sort_dir_edges(&mut dir_edges);
 
     let mut flipped_winding_edges: usize = 0;
     let mut ei: usize = 0;

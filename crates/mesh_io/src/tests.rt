@@ -1,6 +1,8 @@
 //! Unit tests for OBJ/PLY parsing, topology diagnostics, and safety invariants.
 
 use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use crate::stats::{DirEdge, Edge, sort_dir_edges, sort_edges};
 use crate::types::{
     AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode,
     is_finite_vec3,
@@ -1743,4 +1745,213 @@ fn public_parse_json_roundtrip() {
         None => panic!("missing nil"),
     };
     assert!(matches!(doc.val(nil_id), Some(JsonVal::Null)));
+}
+
+fn usize_to_f32_test(v: usize) -> f32 {
+    let m: MaybeNan<f32> = FloatCast::cast(v);
+    if m.is_nan() { 0.0 } else { f32::from_bits(m.to_bits()) }
+}
+
+fn build_strip_mesh(tri_count: usize, order: usize) -> Mesh {
+    let n = if tri_count > 1_000_000 { 1_000_000 } else { tri_count };
+    let z = Vec2 { u: 0.0, v: 0.0 };
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let vlen = if n == 0 { 0 } else { n + 2 };
+    let mut vi: usize = 0;
+    while vi < vlen {
+        let y = if vi % 2 == 0 { 0.0 } else { 1.0 };
+        positions.push(Vec3 { x: usize_to_f32_test(vi), y, z: 0.0 });
+        normals.push(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+        vi += 1;
+    }
+
+    let mut triangles: Vec<Triangle> = Vec::new();
+    let mut k: usize = 0;
+    while k < n {
+        let t = if order == 0 {
+            k
+        } else if order == 1 {
+            n - 1 - k
+        } else if k % 2 == 0 {
+            k / 2
+        } else {
+            n - 1 - (k / 2)
+        };
+        let tri = if t % 2 == 0 {
+            Triangle { i0: t, i1: t + 1, i2: t + 2, uv0: z, uv1: z, uv2: z, material_id: 0 }
+        } else {
+            Triangle { i0: t + 1, i1: t, i2: t + 2, uv0: z, uv1: z, uv2: z, material_id: 0 }
+        };
+        triangles.push(tri);
+        k += 1;
+    }
+
+    Mesh {
+        positions,
+        normals,
+        tangents: Vec::new(),
+        triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
+    }
+}
+
+#[test]
+fn sort_edges_and_dir_edges_boundary_sizes() {
+    let sizes: [usize; 8] = [0, 1, 2, 3, 7, 8, 9, 1000];
+    let mut si: usize = 0;
+    while si < sizes.len() {
+        let n = sizes[si];
+        let mut order: usize = 0;
+        while order < 3 {
+            let mut edges: Vec<Edge> = Vec::with_capacity(n);
+            let mut dir_edges: Vec<DirEdge> = Vec::with_capacity(n);
+            let mut i: usize = 0;
+            while i < n {
+                let k = if order == 0 {
+                    i
+                } else if order == 1 {
+                    n - 1 - i
+                } else if i % 2 == 0 {
+                    n - 1 - (i / 2)
+                } else {
+                    i / 2
+                };
+                edges.push(Edge { a: k / 2, b: k });
+                dir_edges.push(DirEdge { a: k / 2, b: k, dir: k % 2 == 0 });
+                i += 1;
+            }
+            sort_edges(&mut edges);
+            sort_dir_edges(&mut dir_edges);
+            assert!(edges.len() == n);
+            assert!(dir_edges.len() == n);
+            let mut j: usize = 0;
+            while j < n {
+                assert!(edges[j].a == j / 2 && edges[j].b == j);
+                assert!(dir_edges[j].a == j / 2 && dir_edges[j].b == j);
+                assert!(dir_edges[j].dir == (j % 2 == 0));
+                j += 1;
+            }
+            order += 1;
+        }
+        si += 1;
+    }
+
+    // Verify stability on equal (a, b) keys for DirEdge.
+    let mut dup: Vec<DirEdge> = Vec::new();
+    dup.push(DirEdge { a: 2, b: 5, dir: true });
+    dup.push(DirEdge { a: 1, b: 3, dir: false });
+    dup.push(DirEdge { a: 2, b: 5, dir: false });
+    dup.push(DirEdge { a: 1, b: 3, dir: true });
+    sort_dir_edges(&mut dup);
+    assert!(dup.len() == 4);
+    assert!(dup[0].a == 1 && dup[0].b == 3 && !dup[0].dir);
+    assert!(dup[1].a == 1 && dup[1].b == 3 && dup[1].dir);
+    assert!(dup[2].a == 2 && dup[2].b == 5 && dup[2].dir);
+    assert!(dup[3].a == 2 && dup[3].b == 5 && !dup[3].dir);
+}
+
+#[test]
+fn stats_and_diagnostics_boundary_strip_parity() {
+    let sizes: [usize; 8] = [0, 1, 2, 3, 7, 8, 9, 1000];
+    let mut si: usize = 0;
+    while si < sizes.len() {
+        let m = sizes[si];
+        let mut order: usize = 0;
+        while order < 3 {
+            let mesh = build_strip_mesh(m, order);
+            let stats = compute_stats(&mesh);
+            let diag = compute_diagnostics(&mesh);
+            let expected_v = if m == 0 { 0 } else { m + 2 };
+            let expected_b = if m == 0 { 0 } else { m + 2 };
+            let expected_cc = if m == 0 { 0 } else { 1 };
+            assert!(stats.vertex_count == expected_v);
+            assert!(stats.triangle_count == m);
+            assert!(stats.degenerate_triangles == 0);
+            assert!(stats.boundary_edges == expected_b);
+            assert!(stats.non_manifold_edges == 0);
+            assert!(diag.stats.vertex_count == stats.vertex_count);
+            assert!(diag.stats.triangle_count == stats.triangle_count);
+            assert!(diag.stats.boundary_edges == stats.boundary_edges);
+            assert!(diag.stats.non_manifold_edges == stats.non_manifold_edges);
+            assert!(diag.connected_components == expected_cc);
+            assert!(diag.flipped_winding_edges == 0);
+            assert!(diag.inverted_normal_triangles == 0);
+            order += 1;
+        }
+        si += 1;
+    }
+}
+
+#[test]
+fn stats_and_diagnostics_three_four_way_and_flipped_winding() {
+    let z = Vec2 { u: 0.0, v: 0.0 };
+    let mut positions: Vec<Vec3> = Vec::new();
+    // Island 1 (0..5): 3 triangles sharing undirected edge (0, 1).
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: -1.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+    // Island 2 (5..11): 4 triangles sharing undirected edge (5, 6).
+    positions.push(Vec3 { x: 5.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 6.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 5.0, y: 1.0, z: 0.0 });
+    positions.push(Vec3 { x: 5.0, y: -1.0, z: 0.0 });
+    positions.push(Vec3 { x: 5.0, y: 0.0, z: 1.0 });
+    positions.push(Vec3 { x: 5.0, y: 0.0, z: -1.0 });
+    // Island 3 (11..15): 2 triangles sharing edge (11, 12) with same direction 11 -> 12.
+    positions.push(Vec3 { x: 10.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 11.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 10.0, y: 1.0, z: 0.0 });
+    positions.push(Vec3 { x: 10.0, y: -1.0, z: 0.0 });
+
+    let mut base_tris: Vec<Triangle> = Vec::new();
+    // 3-way edge (0, 1)
+    base_tris.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    base_tris.push(Triangle { i0: 1, i1: 0, i2: 3, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    base_tris.push(Triangle { i0: 0, i1: 1, i2: 4, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    // 4-way edge (5, 6)
+    base_tris.push(Triangle { i0: 5, i1: 6, i2: 7, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    base_tris.push(Triangle { i0: 6, i1: 5, i2: 8, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    base_tris.push(Triangle { i0: 5, i1: 6, i2: 9, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    base_tris.push(Triangle { i0: 6, i1: 5, i2: 10, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    // 2-way flipped edge (11, 12)
+    base_tris.push(Triangle { i0: 11, i1: 12, i2: 13, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    base_tris.push(Triangle { i0: 11, i1: 12, i2: 14, uv0: z, uv1: z, uv2: z, material_id: 0 });
+
+    let mut rev: usize = 0;
+    while rev < 2 {
+        let mut p_copy: Vec<Vec3> = Vec::new();
+        let mut pi: usize = 0;
+        while pi < positions.len() {
+            p_copy.push(positions[pi]);
+            pi += 1;
+        }
+        let mut t_copy: Vec<Triangle> = Vec::new();
+        let mut ti: usize = 0;
+        while ti < base_tris.len() {
+            let idx = if rev == 0 { ti } else { base_tris.len() - 1 - ti };
+            t_copy.push(base_tris[idx]);
+            ti += 1;
+        }
+        let mesh = Mesh {
+            positions: p_copy,
+            normals: Vec::new(),
+            tangents: Vec::new(),
+            triangles: t_copy,
+            materials: Vec::new(),
+            textures: Vec::new(),
+        };
+        let d = compute_diagnostics(&mesh);
+        assert!(d.stats.vertex_count == 15);
+        assert!(d.stats.triangle_count == 9);
+        assert!(d.stats.degenerate_triangles == 0);
+        assert!(d.stats.non_manifold_edges == 2);
+        assert!(d.stats.boundary_edges == 18);
+        assert!(d.connected_components == 3);
+        assert!(d.flipped_winding_edges == 1);
+        rev += 1;
+    }
 }

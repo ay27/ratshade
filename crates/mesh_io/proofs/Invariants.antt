@@ -7,7 +7,8 @@ from Rattle.mesh_io.crate.given use
     glb-finish_gltf_mesh-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
     ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
     ply-parse_binary_le-given, ply-parse_header-given, stats-compute_diagnostics-given,
-    stats-compute_stats-given, stats-dsu_find-given,
+    stats-compute_stats-given, stats-dsu_find-given, stats-sort_dir_edges-given,
+    stats-sort_edges-given,
     stl-finish_stl_mesh-given, stl-parse_ascii_stl-given, stl-parse_binary_stl-given,
     types-compute_smooth_normals-given, types-eq_bytes-given, types-next_line-given,
     types-next_token-given, types-trim_ascii_ws-given
@@ -198,29 +199,78 @@ ply-parse_ascii = record {
   loop-k-then-is_list-measure = λ now. now.count - now.k;
 }
 
+abbrev pub stats-sort_edges {𝓁} : stats-sort_edges-given {𝓁, _}
+stats-sort_edges = record {
+  loop-bi = λ now. now.bi ≤ now.n;
+  loop-bi-measure = λ now. now.n - now.bi;
+  loop-width = λ now. (1 ≤ now.width) × (now.width ≤ now.n);
+  loop-width-measure = λ now. now.n - now.width;
+  loop-left = λ now. (1 ≤ now.width) × (now.left ≤ now.n);
+  loop-left-measure = λ now. now.n - now.left;
+  loop-li = λ now. (now.li ≤ now.mid) × (now.ri ≤ now.right);
+  loop-li-measure = λ now. (now.mid - now.li) + (now.right - now.ri);
+  loop-li-2 = λ now. now.li ≤ now.mid;
+  loop-li-2-measure = λ now. now.mid - now.li;
+  loop-ri = λ now. now.ri ≤ now.right;
+  loop-ri-measure = λ now. now.right - now.ri;
+  loop-ci = λ now. now.ci ≤ now.n;
+  loop-ci-measure = λ now. now.n - now.ci;
+}
+
 abbrev pub stats-compute_stats {𝓁} : stats-compute_stats-given {𝓁, _}
 stats-compute_stats = record {
   loop-vi = λ now. now.vi ≤ now.vlen;
+  loop-vi-measure = λ now. now.vlen - now.vi;
   loop-ti = λ now. (now.ti ≤ now.tlen) × (now.degenerate_triangles ≤ now.ti);
-  loop-ei = λ now. (now.boundary_edges ≤ now.ei) × (now.non_manifold_edges ≤ now.ei);
-  loop-ei-2 = λ now. (now.count ≤ now.ei) × (now.boundary_edges + 1 ≤ now.ei) × (now.non_manifold_edges + 1 ≤ now.ei);
+  loop-ti-measure = λ now. now.tlen - now.ti;
+  loop-ei = λ now. (now.ei ≤ length now.edges) × (now.boundary_edges ≤ now.ei) × (now.non_manifold_edges ≤ now.ei);
+  loop-ei-measure = λ now. length now.edges - now.ei;
+  loop-ei-2 = λ now. (now.ei-initial ≤ now.ei) × (now.ei ≤ length now.edges) × (now.count ≤ now.ei) × (now.boundary_edges + 1 ≤ now.ei) × (now.non_manifold_edges + 1 ≤ now.ei);
+  loop-ei-2-measure = λ now. length now.edges - now.ei;
+}
+
+abbrev pub stats-sort_dir_edges {𝓁} : stats-sort_dir_edges-given {𝓁, _}
+stats-sort_dir_edges = record {
+  loop-bi = λ now. now.bi ≤ now.n;
+  loop-bi-measure = λ now. now.n - now.bi;
+  loop-width = λ now. (1 ≤ now.width) × (now.width ≤ now.n);
+  loop-width-measure = λ now. now.n - now.width;
+  loop-left = λ now. (1 ≤ now.width) × (now.left ≤ now.n);
+  loop-left-measure = λ now. now.n - now.left;
+  loop-li = λ now. (now.li ≤ now.mid) × (now.ri ≤ now.right);
+  loop-li-measure = λ now. (now.mid - now.li) + (now.right - now.ri);
+  loop-li-2 = λ now. now.li ≤ now.mid;
+  loop-li-2-measure = λ now. now.mid - now.li;
+  loop-ri = λ now. now.ri ≤ now.right;
+  loop-ri-measure = λ now. now.right - now.ri;
+  loop-ci = λ now. now.ci ≤ now.n;
+  loop-ci-measure = λ now. now.n - now.ci;
 }
 
 abbrev pub stats-dsu_find {𝓁} : stats-dsu_find-given {𝓁, _}
 stats-dsu_find = record {
   loop-steps = λ now. now.steps ≤ length now.parent.old;
+  loop-steps-measure = λ now. length now.parent - now.steps;
 }
 
 abbrev pub stats-compute_diagnostics {𝓁} : stats-compute_diagnostics-given {𝓁, _}
 stats-compute_diagnostics = record {
   loop-vi = λ now. now.vi ≤ now.vlen;
+  loop-vi-measure = λ now. now.vlen - now.vi;
   loop-ti = λ now. now.ti ≤ now.tlen;
+  loop-ti-measure = λ now. now.tlen - now.ti;
   loop-ei = λ now. now.ei ≤ length now.dir_edges;
-  loop-ei-2 = λ now. now.ei ≤ length now.dir_edges;
+  loop-ei-measure = λ now. length now.dir_edges - now.ei;
+  loop-ei-2 = λ now. (now.ei-initial ≤ now.ei) × (now.ei ≤ length now.dir_edges);
+  loop-ei-2-measure = λ now. length now.dir_edges - now.ei;
   loop-ri = λ now. now.ri ≤ now.vlen;
+  loop-ri-measure = λ now. now.vlen - now.ri;
   loop-ci = λ now. now.ci ≤ now.vlen;
+  loop-ci-measure = λ now. now.vlen - now.ci;
   loop-txi = λ now. now.txi ≤ now.texture_count;
+  loop-txi-measure = λ now. now.texture_count - now.txi;
   loop-mi = λ now. now.mi ≤ now.material_count;
+  loop-mi-measure = λ now. now.material_count - now.mi;
 }
 
 abbrev pub glb-finish_gltf_mesh {𝓁} : glb-finish_gltf_mesh-given {𝓁, _}
