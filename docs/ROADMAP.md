@@ -41,15 +41,21 @@
   - `.blend` `--use-blend-camera` (`Scene.camera` active camera transform, sensor fit, FOV, clipping planes), Collection Instance (`dup_group` + `dupli_ofs`), and common shader nodes (`ShaderNodeMapping`, `ShaderNodeHueSaturation`, `ShaderNodeBrightContrast`, `ShaderNodeValToRGB`).
 - **Verification**: All 7 crates `proved = True`, 62/62 tests passing, `ratshade_o3` = `1,120,304` B (1.07 MiB) static-PIE ELF with zero `DT_NEEDED`.
 
+### v0.5 (Completed locally, verified) — CI Quality Gate, Visual Diff & AI Agent Integration
+- **Enhanced `--stats-json` & CI gate (`crates/mesh_io`, `crates/cli`)**:
+  - Added `MeshDiagnostics` & `compute_diagnostics`: connected components/islands (iterative DSU), flipped-winding edges, inverted-normal triangles, UV bounds/missing ratio/out-of-unit-box, and material/texture inventory including missing texture refs (with `0x0` placeholders for unresolved `.blend` / unpacked `.gltf` textures).
+  - Added `--stats-only`, `--stats-json -` (stdout), and repeatable `--fail-on` rules returning exit code `2` on violations (`0` ok, `1` error).
+- **Visual mesh diffing (`crates/rasterizer`, `crates/cli`)**:
+  - Added `render_diff` and `ratshade diff <a> <b> --out diff.png --diff-json <path|-> --fail-on-diff <0..1>` rendering a pixel-locked `[Model A | Model B | Delta Heatmap]` triptych (cyan removed, magenta added, blue→yellow→red depth/RGB delta ramp, dimmed ghost on unchanged geometry).
+- **Batch mode (`crates/cli`)**:
+  - Exported `mesh_io::parse_json` and added `--batch <manifest.json>` single-process runner supporting array or `{defaults, jobs}` manifests and flushed JSONL progress + summary output.
+- **AI Agent / MCP wrapper (`integrations/`)**:
+  - Zero-dependency pure Python 3 stdio MCP server ([`integrations/mcp/README.md`](../integrations/mcp/README.md)) exposing `ratshade_render`, `ratshade_inspect`, `ratshade_diff`, and `ratshade_batch`, plus standalone Agent Skill ([`integrations/skill/SKILL.md`](../integrations/skill/SKILL.md)) and live test suite `integrations/mcp/test_mcp.py`.
+- **Verification**: All 7 crates `proved = True`, 73/73 unit tests + 8/8 live MCP tests passing, `ratshade_o3` = `1,263,120` B (1.20 MiB) static-PIE ELF with zero `DT_NEEDED`.
+
 ---
 
 ## Planned Milestones
-
-### v0.5 — CI Quality Gate, Visual Diff & AI Agent Integration
-- **Enhanced `--stats-json` & CI gate**: connected components/islands, flipped-normal checks, UV bounds/missing ratio, texture inventory/missing refs, and `--fail-on <rule>` exit codes.
-- **Model diffing**: `ratshade diff <a> <b> --out diff.png` with side-by-side comparison and geometry/normal/pixel delta heatmap.
-- **Batch mode**: `--batch <manifest.json>` single-process batch rendering with JSONL progress reporting.
-- **AI Agent / MCP wrapper**: lightweight MCP Server / Agent Skill wrapper around the static binary.
 
 ### v0.6 — AnTT Formal Verification Showcase & Standalone Rattle Crates
 - Formal AnTT proof of `shader_dsl` AST≡VM equivalence (`eval_vm (compile e) ctx ≡ eval_ast e ctx`).
