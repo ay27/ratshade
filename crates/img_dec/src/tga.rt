@@ -1,0 +1,514 @@
+//! Pure Rattle TGA decoder supporting uncompressed (1/2/3) and RLE (9/10/11)
+//! color-mapped, true-color, and grayscale images, orientation bits, RGB555/5551,
+//! and legacy all-zero 32-bit alpha fixup (when `alpha_bits == 0`).
+
+use crate::types::{DecodeError, Image, MAX_IMAGE_DIM};
+
+#[derive(Clone, Copy, Drop)]
+struct TgaHeader {
+    image_type: u8,
+    first_entry: usize,
+    cm_len: usize,
+    cm_entry_bits: u8,
+    pixel_depth: u8,
+    alpha_bits: u8,
+}
+
+fn read_u16_le(data: &[u8], off: usize) -> Result<u16, DecodeError> {
+    if off > data.len() || data.len() - off < 2 {
+        return Err(DecodeError::CorruptData);
+    }
+    Ok((data[off] as u16) | ((data[off + 1] as u16) << 8))
+}
+
+fn cm_entry_bytes_of(bits: u8) -> usize {
+    if bits == 15 || bits == 16 {
+        2
+    } else if bits == 24 {
+        3
+    } else if bits == 32 {
+        4
+    } else {
+        0
+    }
+}
+
+fn pixel_bytes_of(depth: u8) -> usize {
+    if depth == 8 {
+        1
+    } else if depth == 15 || depth == 16 {
+        2
+    } else if depth == 24 {
+        3
+    } else if depth == 32 {
+        4
+    } else {
+        0
+    }
+}
+
+fn is_valid_image_type(t: u8) -> bool {
+    t == 1 || t == 2 || t == 3 || t == 9 || t == 10 || t == 11
+}
+
+fn is_color_mapped(t: u8) -> bool {
+    t == 1 || t == 9
+}
+
+fn is_true_color(t: u8) -> bool {
+    t == 2 || t == 10
+}
+
+fn is_rle(t: u8) -> bool {
+    t == 9 || t == 10 || t == 11
+}
+
+/// Strict TGA header plausibility check used by `decode_image` before dispatching to `decode_tga`.
+pub(crate) fn looks_like_tga(bytes: &[u8]) -> bool {
+    if bytes.len() < 18 {
+        return false;
+    }
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    if color_map_type > 1 || !is_valid_image_type(image_type) {
+        return false;
+    }
+    let cm_len = ((bytes[5] as u16) | ((bytes[6] as u16) << 8)) as usize;
+    let cm_entry_bits = bytes[7];
+    let width = ((bytes[12] as u16) | ((bytes[13] as u16) << 8)) as usize;
+    let height = ((bytes[14] as u16) | ((bytes[15] as u16) << 8)) as usize;
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return false;
+    }
+    let pixel_depth = bytes[16];
+    let descriptor = bytes[17];
+    if (descriptor & 0xc0) != 0 {
+        return false;
+    }
+    let alpha_bits = descriptor & 0x0f;
+
+    if is_color_mapped(image_type) {
+        if color_map_type != 1 || cm_len == 0 || cm_entry_bytes_of(cm_entry_bits) == 0 {
+            return false;
+        }
+        if pixel_depth != 8 && pixel_depth != 16 {
+            return false;
+        }
+        let max_alpha = if cm_entry_bits == 32 {
+            8
+        } else if cm_entry_bits == 16 {
+            1
+        } else {
+            0
+        };
+        if alpha_bits > max_alpha {
+            return false;
+        }
+    } else if is_true_color(image_type) {
+        if color_map_type != 0 || cm_len != 0 {
+            return false;
+        }
+        if pixel_depth != 15 && pixel_depth != 16 && pixel_depth != 24 && pixel_depth != 32 {
+            return false;
+        }
+        if pixel_depth == 32 {
+            if alpha_bits > 8 {
+                return false;
+            }
+        } else if pixel_depth == 16 {
+            if alpha_bits > 1 {
+                return false;
+            }
+        } else if alpha_bits != 0 {
+            return false;
+        }
+    } else {
+        if color_map_type != 0 || cm_len != 0 {
+            return false;
+        }
+        if pixel_depth != 8 && pixel_depth != 16 {
+            return false;
+        }
+        if pixel_depth == 16 {
+            if alpha_bits > 8 {
+                return false;
+            }
+        } else if alpha_bits != 0 {
+            return false;
+        }
+    }
+
+    let cm_bytes = if color_map_type == 1 {
+        match cm_len.checked_mul(cm_entry_bytes_of(cm_entry_bits)) {
+            Some(v) => v,
+            None => return false,
+        }
+    } else {
+        0
+    };
+    let data_off = match 18_usize.checked_add(id_len).and_then(|o| o.checked_add(cm_bytes)) {
+        Some(v) => v,
+        None => return false,
+    };
+    let bpp = pixel_bytes_of(pixel_depth);
+    if bpp == 0 {
+        return false;
+    }
+    let min_payload = if is_rle(image_type) {
+        match bpp.checked_add(1) {
+            Some(v) => v,
+            None => return false,
+        }
+    } else {
+        bpp
+    };
+    if data_off > bytes.len() || bytes.len() - data_off < min_payload {
+        return false;
+    }
+    true
+}
+
+fn expand_5bit(v: u8) -> u8 {
+    let c = v & 0x1f;
+    (c << 3) | (c >> 2)
+}
+
+fn decode_truecolor_pixel(
+    data: &[u8],
+    off: usize,
+    bits: u8,
+    alpha_bits: u8,
+) -> Result<(u8, u8, u8, u8), DecodeError> {
+    if bits == 15 || bits == 16 {
+        let v = read_u16_le(data, off)?;
+        let b = expand_5bit((v & 0x001f) as u8);
+        let g = expand_5bit(((v >> 5) & 0x001f) as u8);
+        let r = expand_5bit(((v >> 10) & 0x001f) as u8);
+        let a = if bits == 16 && alpha_bits == 1 {
+            if (v & 0x8000) != 0 { 255 } else { 0 }
+        } else {
+            255
+        };
+        Ok((r, g, b, a))
+    } else if bits == 24 {
+        if off > data.len() || data.len() - off < 3 {
+            return Err(DecodeError::CorruptData);
+        }
+        Ok((data[off + 2], data[off + 1], data[off], 255))
+    } else if bits == 32 {
+        if off > data.len() || data.len() - off < 4 {
+            return Err(DecodeError::CorruptData);
+        }
+        Ok((data[off + 2], data[off + 1], data[off], data[off + 3]))
+    } else {
+        Err(DecodeError::UnsupportedFormat)
+    }
+}
+
+fn decode_tga_pixel(
+    bytes: &[u8],
+    pos: usize,
+    hdr: TgaHeader,
+    cm_off: usize,
+    cm_entry_bytes: usize,
+) -> Result<(u8, u8, u8, u8), DecodeError> {
+    if is_color_mapped(hdr.image_type) {
+        let raw_idx: usize = if hdr.pixel_depth == 8 {
+            if pos >= bytes.len() {
+                return Err(DecodeError::CorruptData);
+            }
+            bytes[pos] as usize
+        } else if hdr.pixel_depth == 16 {
+            read_u16_le(bytes, pos)? as usize
+        } else {
+            return Err(DecodeError::UnsupportedFormat);
+        };
+        if raw_idx < hdr.first_entry {
+            return Err(DecodeError::CorruptData);
+        }
+        let cm_idx = raw_idx - hdr.first_entry;
+        if cm_idx >= hdr.cm_len {
+            return Err(DecodeError::CorruptData);
+        }
+        let entry_off = match cm_idx.checked_mul(cm_entry_bytes).and_then(|o| cm_off.checked_add(o)) {
+            Some(v) => v,
+            None => return Err(DecodeError::CorruptData),
+        };
+        let cm_alpha_bits = if hdr.cm_entry_bits == 16 && hdr.alpha_bits == 1 {
+            1
+        } else {
+            0
+        };
+        decode_truecolor_pixel(bytes, entry_off, hdr.cm_entry_bits, cm_alpha_bits)
+    } else if is_true_color(hdr.image_type) {
+        decode_truecolor_pixel(bytes, pos, hdr.pixel_depth, hdr.alpha_bits)
+    } else if hdr.pixel_depth == 8 {
+        if pos >= bytes.len() {
+            return Err(DecodeError::CorruptData);
+        }
+        let v = bytes[pos];
+        Ok((v, v, v, 255))
+    } else if hdr.pixel_depth == 16 {
+        if pos > bytes.len() || bytes.len() - pos < 2 {
+            return Err(DecodeError::CorruptData);
+        }
+        let v = bytes[pos];
+        let a = bytes[pos + 1];
+        Ok((v, v, v, a))
+    } else {
+        Err(DecodeError::UnsupportedFormat)
+    }
+}
+
+fn decode_tga_stream(
+    bytes: &[u8],
+    hdr: TgaHeader,
+    cm_off: usize,
+    data_off: usize,
+    pixel_count: usize,
+    out_bytes: usize,
+) -> Result<Vec<u8>, DecodeError> {
+    let bpp = pixel_bytes_of(hdr.pixel_depth);
+    let cm_entry_bytes = cm_entry_bytes_of(hdr.cm_entry_bits);
+    if bpp == 0 {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+
+    let mut raw: Vec<u8> = Vec::with_capacity(out_bytes);
+    let mut pos = data_off;
+
+    if !is_rle(hdr.image_type) {
+        let expected_data = match pixel_count.checked_mul(bpp) {
+            Some(v) => v,
+            None => return Err(DecodeError::ImageTooLarge),
+        };
+        if pos > bytes.len() || bytes.len() - pos < expected_data {
+            return Err(DecodeError::CorruptData);
+        }
+        let mut i: usize = 0;
+        while i < pixel_count {
+            let (r, g, b, a) = decode_tga_pixel(bytes, pos, hdr, cm_off, cm_entry_bytes)?;
+            raw.push(r);
+            raw.push(g);
+            raw.push(b);
+            raw.push(a);
+            pos = match pos.checked_add(bpp) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            i += 1;
+        }
+    } else {
+        let mut decoded: usize = 0;
+        while decoded < pixel_count {
+            if pos >= bytes.len() {
+                return Err(DecodeError::CorruptData);
+            }
+            let pkt = bytes[pos];
+            pos += 1;
+            let run_len = ((pkt & 0x7f) as usize) + 1;
+            let remaining = pixel_count - decoded;
+            let count = if run_len > remaining { remaining } else { run_len };
+            if (pkt & 0x80) != 0 {
+                if pos > bytes.len() || bytes.len() - pos < bpp {
+                    return Err(DecodeError::CorruptData);
+                }
+                let (r, g, b, a) = decode_tga_pixel(bytes, pos, hdr, cm_off, cm_entry_bytes)?;
+                pos += bpp;
+                let mut k: usize = 0;
+                while k < count {
+                    raw.push(r);
+                    raw.push(g);
+                    raw.push(b);
+                    raw.push(a);
+                    k += 1;
+                }
+            } else {
+                let pkt_bytes = match count.checked_mul(bpp) {
+                    Some(v) => v,
+                    None => return Err(DecodeError::CorruptData),
+                };
+                if pos > bytes.len() || bytes.len() - pos < pkt_bytes {
+                    return Err(DecodeError::CorruptData);
+                }
+                let mut k: usize = 0;
+                while k < count {
+                    let (r, g, b, a) = decode_tga_pixel(bytes, pos, hdr, cm_off, cm_entry_bytes)?;
+                    raw.push(r);
+                    raw.push(g);
+                    raw.push(b);
+                    raw.push(a);
+                    pos = match pos.checked_add(bpp) {
+                        Some(v) => v,
+                        None => return Err(DecodeError::CorruptData),
+                    };
+                    k += 1;
+                }
+            }
+            decoded += count;
+        }
+    }
+
+    Ok(raw)
+}
+
+fn all_rgba_alphas_zero(rgba: &[u8], pixel_count: usize) -> bool {
+    let mut i: usize = 0;
+    while i < pixel_count {
+        let a_off = match i.checked_mul(4).and_then(|o| o.checked_add(3)) {
+            Some(v) => v,
+            None => return false,
+        };
+        if a_off < rgba.len() && rgba[a_off] != 0 {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+/// Decodes a TGA byte slice into tightly packed RGBA8 pixels (row 0 = top).
+pub fn decode_tga(bytes: &[u8]) -> Result<Image, DecodeError>
+    ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
+{
+    if bytes.len() < 18 {
+        return Err(DecodeError::InvalidFormat);
+    }
+
+    let id_len = bytes[0] as usize;
+    let color_map_type = bytes[1];
+    let image_type = bytes[2];
+    if color_map_type > 1 {
+        return Err(DecodeError::InvalidFormat);
+    }
+    if !is_valid_image_type(image_type) {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+
+    let first_entry = read_u16_le(bytes, 3)? as usize;
+    let cm_len = read_u16_le(bytes, 5)? as usize;
+    let cm_entry_bits = bytes[7];
+    let width = read_u16_le(bytes, 12)? as usize;
+    let height = read_u16_le(bytes, 14)? as usize;
+    let pixel_depth = bytes[16];
+    let descriptor = bytes[17];
+
+    if width == 0 || height == 0 {
+        return Err(DecodeError::CorruptData);
+    }
+    if width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return Err(DecodeError::ImageTooLarge);
+    }
+    if (descriptor & 0xc0) != 0 {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+
+    let alpha_bits = descriptor & 0x0f;
+    let right_to_left = (descriptor & 0x10) != 0;
+    let top_down = (descriptor & 0x20) != 0;
+
+    if is_color_mapped(image_type) {
+        if color_map_type != 1 || cm_len == 0 || cm_entry_bytes_of(cm_entry_bits) == 0 {
+            return Err(DecodeError::CorruptData);
+        }
+        if pixel_depth != 8 && pixel_depth != 16 {
+            return Err(DecodeError::UnsupportedFormat);
+        }
+    } else if is_true_color(image_type) {
+        if pixel_depth != 15 && pixel_depth != 16 && pixel_depth != 24 && pixel_depth != 32 {
+            return Err(DecodeError::UnsupportedFormat);
+        }
+    } else if pixel_depth != 8 && pixel_depth != 16 {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+
+    let cm_bytes = if color_map_type == 1 {
+        let entry_bytes = cm_entry_bytes_of(cm_entry_bits);
+        if entry_bytes == 0 {
+            return Err(DecodeError::CorruptData);
+        }
+        match cm_len.checked_mul(entry_bytes) {
+            Some(v) => v,
+            None => return Err(DecodeError::CorruptData),
+        }
+    } else {
+        0
+    };
+
+    let cm_off = match 18_usize.checked_add(id_len) {
+        Some(v) => v,
+        None => return Err(DecodeError::CorruptData),
+    };
+    let data_off = match cm_off.checked_add(cm_bytes) {
+        Some(v) => v,
+        None => return Err(DecodeError::CorruptData),
+    };
+    if data_off > bytes.len() {
+        return Err(DecodeError::CorruptData);
+    }
+
+    let pixel_count = match width.checked_mul(height) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+    let out_bytes = match pixel_count.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+
+    let hdr = TgaHeader {
+        image_type,
+        first_entry,
+        cm_len,
+        cm_entry_bits,
+        pixel_depth,
+        alpha_bits,
+    };
+
+    let raw_rgba = decode_tga_stream(bytes, hdr, cm_off, data_off, pixel_count, out_bytes)?;
+    if raw_rgba.len() != out_bytes {
+        return Err(DecodeError::CorruptData);
+    }
+
+    let force_opaque = hdr.pixel_depth == 32
+        && hdr.alpha_bits == 0
+        && all_rgba_alphas_zero(raw_rgba.as_slice(), pixel_count);
+
+    let mut pixels: Vec<u8> = Vec::with_capacity(out_bytes);
+    let mut y: usize = 0;
+    while y < height {
+        let src_y = if top_down { y } else { height - 1 - y };
+        let mut x: usize = 0;
+        while x < width {
+            let src_x = if right_to_left { width - 1 - x } else { x };
+            let off = match src_y
+                .checked_mul(width)
+                .and_then(|r| r.checked_add(src_x))
+                .and_then(|p| p.checked_mul(4))
+            {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if off > raw_rgba.len() || raw_rgba.len() - off < 4 {
+                return Err(DecodeError::CorruptData);
+            }
+            let r = raw_rgba[off];
+            let g = raw_rgba[off + 1];
+            let b = raw_rgba[off + 2];
+            let a = if force_opaque { 255 } else { raw_rgba[off + 3] };
+            pixels.push(r);
+            pixels.push(g);
+            pixels.push(b);
+            pixels.push(a);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    Ok(Image {
+        width,
+        height,
+        pixels,
+    })
+}

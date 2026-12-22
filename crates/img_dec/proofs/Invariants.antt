@@ -1,7 +1,8 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.img_dec.crate.given use jpeg-decode_jpeg-given, png-decode_png-given
+from Rattle.img_dec.crate.given use
+    bmp-decode_bmp-given, jpeg-decode_jpeg-given, png-decode_png-given, tga-decode_tga-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -44,6 +45,36 @@ jpeg-decode_jpeg = record {
   loop-bx = λ now. ⊤;
   loop-py = λ now. ⊤;
   loop-px = λ now. ⊤;
+  loop-y = λ now.
+    (now.y ≤ now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ now.y * now.width * 4);
+  loop-x = λ now.
+    (now.x ≤ now.width)
+    × (now.y < now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ (now.y * now.width + now.x) * 4);
+}
+
+abbrev pub bmp-decode_bmp {𝓁} : bmp-decode_bmp-given {𝓁, _}
+bmp-decode_bmp = record {
+  loop-y = λ now.
+    (now.y ≤ now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ now.y * now.width * 4);
+  loop-x = λ now.
+    (now.x ≤ now.width)
+    × (now.y < now.height)
+    × (now.width ≤ 8192)
+    × (now.height ≤ 8192)
+    × (length now.pixels ≡ (now.y * now.width + now.x) * 4);
+}
+
+abbrev pub tga-decode_tga {𝓁} : tga-decode_tga-given {𝓁, _}
+tga-decode_tga = record {
   loop-y = λ now.
     (now.y ≤ now.height)
     × (now.width ≤ 8192)

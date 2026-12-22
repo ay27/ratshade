@@ -1,0 +1,389 @@
+//! Pure Rattle BMP decoder supporting BITMAPINFOHEADER / V4 / V5 (dib_size >= 40),
+//! BI_RGB (8-bit paletted, 24-bit, 32-bit) and BI_BITFIELDS (16-bit, 32-bit),
+//! bottom-up and top-down orientations, and legacy all-zero 32-bit alpha fixup.
+
+use crate::types::{DecodeError, Image, MAX_IMAGE_DIM};
+
+const BI_RGB: u32 = 0;
+const BI_BITFIELDS: u32 = 3;
+
+#[derive(Clone, Copy, Drop)]
+struct BmpMasks {
+    r_mask: u32,
+    r_shift: u32,
+    r_max: u32,
+    g_mask: u32,
+    g_shift: u32,
+    g_max: u32,
+    b_mask: u32,
+    b_shift: u32,
+    b_max: u32,
+    a_mask: u32,
+    a_shift: u32,
+    a_max: u32,
+}
+
+fn read_u16_le(data: &[u8], off: usize) -> Result<u16, DecodeError> {
+    if off > data.len() || data.len() - off < 2 {
+        return Err(DecodeError::CorruptData);
+    }
+    Ok((data[off] as u16) | ((data[off + 1] as u16) << 8))
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Result<u32, DecodeError> {
+    if off > data.len() || data.len() - off < 4 {
+        return Err(DecodeError::CorruptData);
+    }
+    Ok((data[off] as u32)
+        | ((data[off + 1] as u32) << 8)
+        | ((data[off + 2] as u32) << 16)
+        | ((data[off + 3] as u32) << 24))
+}
+
+fn mask_shift_and_max(mask: u32) -> (u32, u32) {
+    if mask == 0 {
+        return (0, 0);
+    }
+    let mut m = mask;
+    let mut shift: u32 = 0;
+    while shift < 32 && (m & 1) == 0 {
+        m >>= 1;
+        shift += 1;
+    }
+    (shift, m)
+}
+
+fn build_masks(r_mask: u32, g_mask: u32, b_mask: u32, a_mask: u32) -> BmpMasks {
+    let (r_shift, r_max) = mask_shift_and_max(r_mask);
+    let (g_shift, g_max) = mask_shift_and_max(g_mask);
+    let (b_shift, b_max) = mask_shift_and_max(b_mask);
+    let (a_shift, a_max) = mask_shift_and_max(a_mask);
+    BmpMasks {
+        r_mask,
+        r_shift,
+        r_max,
+        g_mask,
+        g_shift,
+        g_max,
+        b_mask,
+        b_shift,
+        b_max,
+        a_mask,
+        a_shift,
+        a_max,
+    }
+}
+
+fn extract_masked_channel(px: u32, mask: u32, shift: u32, max_val: u32) -> u8 {
+    if mask == 0 || max_val == 0 || shift >= 32 {
+        return 0;
+    }
+    let v = (px & mask) >> shift;
+    if v >= max_val {
+        return 255;
+    }
+    let num = (v as u64)
+        .saturating_mul(255)
+        .saturating_add((max_val as u64) / 2);
+    let scaled = num / (max_val as u64);
+    if scaled > 255 { 255 } else { scaled as u8 }
+}
+
+fn all_bmp_alphas_zero(
+    bytes: &[u8],
+    pixel_offset: usize,
+    stride: usize,
+    width: usize,
+    height: usize,
+) -> bool {
+    let mut y: usize = 0;
+    while y < height {
+        let row_off = match y.checked_mul(stride).and_then(|o| pixel_offset.checked_add(o)) {
+            Some(v) => v,
+            None => return false,
+        };
+        let mut x: usize = 0;
+        while x < width {
+            let a_off = match x.checked_mul(4).and_then(|o| o.checked_add(3)).and_then(|o| row_off.checked_add(o)) {
+                Some(v) => v,
+                None => return false,
+            };
+            if a_off < bytes.len() && bytes[a_off] != 0 {
+                return false;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    true
+}
+
+fn decode_bmp_pixel(
+    bytes: &[u8],
+    row_off: usize,
+    x: usize,
+    compression: u32,
+    bit_count: u16,
+    pal_off: usize,
+    num_colors: usize,
+    masks: BmpMasks,
+    force_opaque: bool,
+) -> Result<(u8, u8, u8, u8), DecodeError> {
+    if compression == BI_RGB {
+        if bit_count == 8 {
+            let idx_off = match row_off.checked_add(x) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if idx_off >= bytes.len() {
+                return Err(DecodeError::CorruptData);
+            }
+            let idx = bytes[idx_off] as usize;
+            if idx >= num_colors {
+                return Err(DecodeError::CorruptData);
+            }
+            let e = match idx.checked_mul(4).and_then(|o| pal_off.checked_add(o)) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if e > bytes.len() || bytes.len() - e < 3 {
+                return Err(DecodeError::CorruptData);
+            }
+            Ok((bytes[e + 2], bytes[e + 1], bytes[e], 255))
+        } else if bit_count == 24 {
+            let px_off = match x.checked_mul(3).and_then(|o| row_off.checked_add(o)) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if px_off > bytes.len() || bytes.len() - px_off < 3 {
+                return Err(DecodeError::CorruptData);
+            }
+            Ok((bytes[px_off + 2], bytes[px_off + 1], bytes[px_off], 255))
+        } else if bit_count == 32 {
+            let px_off = match x.checked_mul(4).and_then(|o| row_off.checked_add(o)) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if px_off > bytes.len() || bytes.len() - px_off < 4 {
+                return Err(DecodeError::CorruptData);
+            }
+            let a = if force_opaque { 255 } else { bytes[px_off + 3] };
+            Ok((bytes[px_off + 2], bytes[px_off + 1], bytes[px_off], a))
+        } else {
+            Err(DecodeError::UnsupportedFormat)
+        }
+    } else if compression == BI_BITFIELDS {
+        let px: u32 = if bit_count == 16 {
+            let px_off = match x.checked_mul(2).and_then(|o| row_off.checked_add(o)) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            read_u16_le(bytes, px_off)? as u32
+        } else if bit_count == 32 {
+            let px_off = match x.checked_mul(4).and_then(|o| row_off.checked_add(o)) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            read_u32_le(bytes, px_off)?
+        } else {
+            return Err(DecodeError::UnsupportedFormat);
+        };
+        let r = extract_masked_channel(px, masks.r_mask, masks.r_shift, masks.r_max);
+        let g = extract_masked_channel(px, masks.g_mask, masks.g_shift, masks.g_max);
+        let b = extract_masked_channel(px, masks.b_mask, masks.b_shift, masks.b_max);
+        let a = if masks.a_mask == 0 {
+            255
+        } else {
+            extract_masked_channel(px, masks.a_mask, masks.a_shift, masks.a_max)
+        };
+        Ok((r, g, b, a))
+    } else {
+        Err(DecodeError::UnsupportedFormat)
+    }
+}
+
+/// Decodes a BMP byte slice into tightly packed RGBA8 pixels (row 0 = top).
+pub fn decode_bmp(bytes: &[u8]) -> Result<Image, DecodeError>
+    ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
+{
+    if bytes.len() < 2 || bytes[0] != b'B' || bytes[1] != b'M' {
+        return Err(DecodeError::InvalidFormat);
+    }
+    if bytes.len() < 54 {
+        return Err(DecodeError::CorruptData);
+    }
+
+    let file_size = read_u32_le(bytes, 2)? as usize;
+    if file_size != 0 && file_size > bytes.len() {
+        return Err(DecodeError::CorruptData);
+    }
+    let pixel_offset = read_u32_le(bytes, 10)? as usize;
+    let dib_size = read_u32_le(bytes, 14)? as usize;
+    if dib_size < 12 {
+        return Err(DecodeError::CorruptData);
+    }
+    if dib_size < 40 {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+    let header_end = match 14_usize.checked_add(dib_size) {
+        Some(v) => v,
+        None => return Err(DecodeError::CorruptData),
+    };
+    if header_end > bytes.len() || pixel_offset < header_end || pixel_offset > bytes.len() {
+        return Err(DecodeError::CorruptData);
+    }
+
+    let raw_w = read_u32_le(bytes, 18)?.cast_signed();
+    let raw_h = read_u32_le(bytes, 22)?.cast_signed();
+    if raw_w <= 0 || raw_h == 0 || raw_h == i32::MIN {
+        return Err(DecodeError::CorruptData);
+    }
+    let top_down = raw_h < 0;
+    let abs_h = if top_down { 0_i32.wrapping_sub(raw_h) } else { raw_h };
+    let width = raw_w.cast_unsigned() as usize;
+    let height = abs_h.cast_unsigned() as usize;
+    if width == 0 || height == 0 || width > MAX_IMAGE_DIM || height > MAX_IMAGE_DIM {
+        return Err(DecodeError::ImageTooLarge);
+    }
+
+    let planes = read_u16_le(bytes, 26)?;
+    if planes != 1 {
+        return Err(DecodeError::CorruptData);
+    }
+    let bit_count = read_u16_le(bytes, 28)?;
+    let compression = read_u32_le(bytes, 30)?;
+    let colors_used = read_u32_le(bytes, 46)? as usize;
+
+    let mut masks = build_masks(0, 0, 0, 0);
+    let mut num_colors: usize = 0;
+    let pal_off = header_end;
+
+    if compression == BI_RGB {
+        if bit_count == 8 {
+            num_colors = if colors_used == 0 { 256 } else { colors_used };
+            if num_colors > 256 {
+                return Err(DecodeError::CorruptData);
+            }
+            let pal_bytes = match num_colors.checked_mul(4) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            let pal_end = match pal_off.checked_add(pal_bytes) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if pal_end > pixel_offset || pal_end > bytes.len() {
+                return Err(DecodeError::CorruptData);
+            }
+        } else if bit_count != 24 && bit_count != 32 {
+            return Err(DecodeError::UnsupportedFormat);
+        }
+    } else if compression == BI_BITFIELDS {
+        if bit_count != 16 && bit_count != 32 {
+            return Err(DecodeError::UnsupportedFormat);
+        }
+        let (r_mask, g_mask, b_mask, a_mask) = if dib_size >= 56 {
+            (
+                read_u32_le(bytes, 54)?,
+                read_u32_le(bytes, 58)?,
+                read_u32_le(bytes, 62)?,
+                read_u32_le(bytes, 66)?,
+            )
+        } else if dib_size >= 52 {
+            (
+                read_u32_le(bytes, 54)?,
+                read_u32_le(bytes, 58)?,
+                read_u32_le(bytes, 62)?,
+                0,
+            )
+        } else {
+            let masks_end = match header_end.checked_add(12) {
+                Some(v) => v,
+                None => return Err(DecodeError::CorruptData),
+            };
+            if masks_end > bytes.len() || pixel_offset < masks_end {
+                return Err(DecodeError::CorruptData);
+            }
+            (
+                read_u32_le(bytes, header_end)?,
+                read_u32_le(bytes, header_end + 4)?,
+                read_u32_le(bytes, header_end + 8)?,
+                0,
+            )
+        };
+        if r_mask == 0 && g_mask == 0 && b_mask == 0 {
+            return Err(DecodeError::CorruptData);
+        }
+        masks = build_masks(r_mask, g_mask, b_mask, a_mask);
+    } else {
+        return Err(DecodeError::UnsupportedFormat);
+    }
+
+    let bits_per_row = match width.checked_mul(bit_count as usize) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+    let stride = match bits_per_row.checked_add(31).and_then(|v| (v / 32).checked_mul(4)) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+    let data_bytes = match height.checked_mul(stride) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+    if bytes.len() - pixel_offset < data_bytes {
+        return Err(DecodeError::CorruptData);
+    }
+
+    let pixel_count = match width.checked_mul(height) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+    let out_bytes = match pixel_count.checked_mul(4) {
+        Some(v) => v,
+        None => return Err(DecodeError::ImageTooLarge),
+    };
+
+    let force_opaque = compression == BI_RGB
+        && bit_count == 32
+        && all_bmp_alphas_zero(bytes, pixel_offset, stride, width, height);
+
+    let mut pixels: Vec<u8> = Vec::with_capacity(out_bytes);
+    let mut y: usize = 0;
+    while y < height {
+        let src_y = if top_down { y } else { height - 1 - y };
+        let row_off = match src_y.checked_mul(stride).and_then(|o| pixel_offset.checked_add(o)) {
+            Some(v) => v,
+            None => return Err(DecodeError::CorruptData),
+        };
+        if row_off > bytes.len() || bytes.len() - row_off < stride {
+            return Err(DecodeError::CorruptData);
+        }
+        let mut x: usize = 0;
+        while x < width {
+            let (r, g, b, a) = decode_bmp_pixel(
+                bytes,
+                row_off,
+                x,
+                compression,
+                bit_count,
+                pal_off,
+                num_colors,
+                masks,
+                force_opaque,
+            )?;
+            pixels.push(r);
+            pixels.push(g);
+            pixels.push(b);
+            pixels.push(a);
+            x += 1;
+        }
+        y += 1;
+    }
+
+    Ok(Image {
+        width,
+        height,
+        pixels,
+    })
+}

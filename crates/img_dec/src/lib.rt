@@ -1,22 +1,26 @@
-//! Pure Rattle zero-dependency PNG and JPEG (SOF0 baseline + SOF2 progressive) decoder.
+//! Pure Rattle zero-dependency PNG, JPEG (SOF0 baseline + SOF2 progressive), BMP, and TGA decoder.
 
 #![targets("x86_64-linux")]
 #![total(derives)]
 
+mod bmp;
 mod inflate;
 mod jpeg;
 mod png;
+mod tga;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
+pub use bmp::decode_bmp;
 pub use inflate::decompress_gzip;
 pub use jpeg::decode_jpeg;
 pub use png::decode_png;
+pub use tga::decode_tga;
 pub use types::{DecodeError, Image, MAX_IMAGE_DIM};
 
-/// Decodes a PNG or JPEG byte slice into tightly packed RGBA8 pixels (row 0 = top).
+/// Decodes a PNG, JPEG, BMP, or TGA byte slice into tightly packed RGBA8 pixels (row 0 = top).
 pub fn decode_image(bytes: &[u8]) -> Result<Image, DecodeError>
     ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
 {
@@ -33,6 +37,10 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, DecodeError>
         decode_png(bytes)
     } else if bytes.len() >= 2 && bytes[0] == 0xff && bytes[1] == 0xd8 {
         decode_jpeg(bytes)
+    } else if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
+        decode_bmp(bytes)
+    } else if tga::looks_like_tga(bytes) {
+        decode_tga(bytes)
     } else {
         Err(DecodeError::InvalidFormat)
     }

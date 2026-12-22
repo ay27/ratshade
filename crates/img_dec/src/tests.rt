@@ -1,6 +1,6 @@
-//! Unit tests for PNG (RGB, RGBA, Gray, Indexed PLTE+tRNS) and JPEG (SOF0, SOF2, Gray) decoding.
+//! Unit tests for PNG (RGB, RGBA, Gray, Indexed PLTE+tRNS), JPEG (SOF0, SOF2, Gray), BMP, and TGA decoding.
 
-use crate::{DecodeError, decode_image, decode_jpeg, decode_png, decompress_gzip};
+use crate::{DecodeError, decode_bmp, decode_image, decode_jpeg, decode_png, decode_tga, decompress_gzip};
 
 const TEST_PNG_RGB: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x30, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x2d, 0xc6, 0x41, 0x0d, 0x00, 0x20, 0x10, 0x03, 0xc1, 0x7d, 0x20, 0xa6, 0x72, 0x2a, 0x01, 0x69, 0x27, 0xa7, 0x72, 0x2a, 0x81, 0x40, 0xf8, 0x4c, 0x06, 0x88, 0xd1, 0x90, 0xa2, 0x85, 0x37, 0x0c, 0x5c, 0x17, 0xfe, 0x7b, 0x56, 0x6e, 0xa6, 0x6a, 0x73, 0x00, 0x4a, 0x57, 0x0f, 0xe9, 0x97, 0xdc, 0xe3, 0x7a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
 
@@ -123,4 +123,354 @@ fn decompresses_gzip_roundtrip() {
     assert!(out[0] == b'r' && out[1] == b'a' && out[7] == b'e');
     assert!(decompress_gzip(gz, 100).is_err());
     assert!(decompress_gzip(b"not gzip at all!!", 4096).is_err());
+}
+
+fn push_u16_le(out: &mut Vec<u8>, v: u16) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+}
+
+fn push_u32_le(out: &mut Vec<u8>, v: u32) {
+    out.push((v & 0xff) as u8);
+    out.push(((v >> 8) & 0xff) as u8);
+    out.push(((v >> 16) & 0xff) as u8);
+    out.push(((v >> 24) & 0xff) as u8);
+}
+
+fn make_bmp_header(
+    dib_size: u32,
+    width: i32,
+    height: i32,
+    bit_count: u16,
+    compression: u32,
+    colors_used: u32,
+    pixel_offset: u32,
+    file_size: u32,
+) -> Vec<u8> {
+    let mut b: Vec<u8> = Vec::new();
+    b.push(b'B');
+    b.push(b'M');
+    push_u32_le(&mut b, file_size);
+    push_u32_le(&mut b, 0);
+    push_u32_le(&mut b, pixel_offset);
+    push_u32_le(&mut b, dib_size);
+    push_u32_le(&mut b, width.cast_unsigned());
+    push_u32_le(&mut b, height.cast_unsigned());
+    push_u16_le(&mut b, 1);
+    push_u16_le(&mut b, bit_count);
+    push_u32_le(&mut b, compression);
+    push_u32_le(&mut b, 0);
+    push_u32_le(&mut b, 2835);
+    push_u32_le(&mut b, 2835);
+    push_u32_le(&mut b, colors_used);
+    push_u32_le(&mut b, 0);
+    while b.len() < (14_usize + dib_size as usize) {
+        b.push(0);
+    }
+    b
+}
+
+fn make_tga_header(
+    id_len: u8,
+    color_map_type: u8,
+    image_type: u8,
+    first_entry: u16,
+    cm_len: u16,
+    cm_entry_bits: u8,
+    width: u16,
+    height: u16,
+    pixel_depth: u8,
+    descriptor: u8,
+) -> Vec<u8> {
+    let mut t: Vec<u8> = Vec::new();
+    t.push(id_len);
+    t.push(color_map_type);
+    t.push(image_type);
+    push_u16_le(&mut t, first_entry);
+    push_u16_le(&mut t, cm_len);
+    t.push(cm_entry_bits);
+    push_u16_le(&mut t, 0);
+    push_u16_le(&mut t, 0);
+    push_u16_le(&mut t, width);
+    push_u16_le(&mut t, height);
+    t.push(pixel_depth);
+    t.push(descriptor);
+    t
+}
+
+#[test]
+fn decodes_bmp_variants_and_rejects_invalid() {
+    // 1. 24-bit bottom-up 3x2 with 3-byte row padding.
+    let mut bmp24 = make_bmp_header(40, 3, 2, 24, 0, 0, 54, 78);
+    // Bottom row (y = 1): BGR pixels + non-zero padding bytes.
+    bmp24.extend_from_slice(&[10, 20, 30, 40, 50, 60, 70, 80, 90, 0xaa, 0xbb, 0xcc]);
+    // Top row (y = 0): red, green, blue + padding.
+    bmp24.extend_from_slice(&[0, 0, 255, 0, 255, 0, 255, 0, 0, 0x11, 0x22, 0x33]);
+    let img24 = match decode_image(bmp24.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("24-bit bmp failed"),
+    };
+    assert!(img24.width == 3 && img24.height == 2 && img24.pixels.len() == 24);
+    assert!(img24.pixels[0] == 255 && img24.pixels[1] == 0 && img24.pixels[2] == 0 && img24.pixels[3] == 255);
+    assert!(img24.pixels[4] == 0 && img24.pixels[5] == 255 && img24.pixels[6] == 0 && img24.pixels[7] == 255);
+    assert!(img24.pixels[8] == 0 && img24.pixels[9] == 0 && img24.pixels[10] == 255 && img24.pixels[11] == 255);
+    assert!(img24.pixels[12] == 30 && img24.pixels[13] == 20 && img24.pixels[14] == 10 && img24.pixels[15] == 255);
+    assert!(img24.pixels[20] == 90 && img24.pixels[21] == 80 && img24.pixels[22] == 70 && img24.pixels[23] == 255);
+
+    // 2. 32-bit top-down 2x2 with real alpha (0 preserved when another pixel is non-zero).
+    let mut bmp32 = make_bmp_header(40, 2, -2, 32, 0, 0, 54, 70);
+    bmp32.extend_from_slice(&[10, 20, 30, 128, 40, 50, 60, 0, 1, 2, 3, 255, 4, 5, 6, 64]);
+    let img32 = match decode_bmp(bmp32.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("32-bit top-down bmp failed"),
+    };
+    assert!(img32.width == 2 && img32.height == 2 && img32.pixels.len() == 16);
+    assert!(img32.pixels[0] == 30 && img32.pixels[1] == 20 && img32.pixels[2] == 10 && img32.pixels[3] == 128);
+    assert!(img32.pixels[4] == 60 && img32.pixels[5] == 50 && img32.pixels[6] == 40 && img32.pixels[7] == 0);
+    assert!(img32.pixels[8] == 3 && img32.pixels[11] == 255 && img32.pixels[15] == 64);
+
+    // 3. 32-bit BI_RGB all-zero alpha -> upgraded to 255.
+    let mut bmp32z = make_bmp_header(40, 2, 1, 32, 0, 0, 54, 62);
+    bmp32z.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+    let img32z = match decode_bmp(bmp32z.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("32-bit all-zero alpha bmp failed"),
+    };
+    assert!(img32z.pixels.len() == 8);
+    assert!(img32z.pixels[3] == 255 && img32z.pixels[7] == 255);
+    assert!(img32z.pixels[0] == 30 && img32z.pixels[4] == 60);
+
+    // 4. 8-bit paletted 2x2 with 4 palette entries.
+    let mut bmp8 = make_bmp_header(40, 2, 2, 8, 0, 4, 70, 78);
+    bmp8.extend_from_slice(&[0, 0, 255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 255, 255, 255, 0]);
+    bmp8.extend_from_slice(&[2, 3, 0, 0, 0, 1, 0, 0]);
+    let img8 = match decode_bmp(bmp8.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("8-bit paletted bmp failed"),
+    };
+    assert!(img8.width == 2 && img8.height == 2 && img8.pixels.len() == 16);
+    assert!(img8.pixels[0] == 255 && img8.pixels[1] == 0 && img8.pixels[2] == 0 && img8.pixels[3] == 255);
+    assert!(img8.pixels[4] == 0 && img8.pixels[5] == 255 && img8.pixels[6] == 0 && img8.pixels[7] == 255);
+    assert!(img8.pixels[8] == 0 && img8.pixels[9] == 0 && img8.pixels[10] == 255 && img8.pixels[11] == 255);
+    assert!(img8.pixels[12] == 255 && img8.pixels[13] == 255 && img8.pixels[14] == 255 && img8.pixels[15] == 255);
+
+    // 5. BI_BITFIELDS 16-bit RGB565 (3x1, padded to 8-byte stride).
+    let mut bmp16 = make_bmp_header(40, 3, 1, 16, 3, 0, 66, 74);
+    push_u32_le(&mut bmp16, 0xf800);
+    push_u32_le(&mut bmp16, 0x07e0);
+    push_u32_le(&mut bmp16, 0x001f);
+    push_u16_le(&mut bmp16, 0xf800);
+    push_u16_le(&mut bmp16, 0x07e0);
+    push_u16_le(&mut bmp16, 0x001f);
+    push_u16_le(&mut bmp16, 0);
+    let img16 = match decode_bmp(bmp16.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("16-bit bitfields bmp failed"),
+    };
+    assert!(img16.width == 3 && img16.height == 1 && img16.pixels.len() == 12);
+    assert!(img16.pixels[0] == 255 && img16.pixels[1] == 0 && img16.pixels[2] == 0 && img16.pixels[3] == 255);
+    assert!(img16.pixels[4] == 0 && img16.pixels[5] == 255 && img16.pixels[6] == 0 && img16.pixels[7] == 255);
+    assert!(img16.pixels[8] == 0 && img16.pixels[9] == 0 && img16.pixels[10] == 255 && img16.pixels[11] == 255);
+
+    // 6. BI_BITFIELDS 32-bit V4 header (RGBA masks inside DIB header).
+    let mut bmp_bf32 = make_bmp_header(108, 2, 1, 32, 3, 0, 122, 130);
+    assert!(bmp_bf32.len() >= 70);
+    bmp_bf32[54] = 0xff;
+    bmp_bf32[55] = 0x00;
+    bmp_bf32[56] = 0x00;
+    bmp_bf32[57] = 0x00;
+    bmp_bf32[58] = 0x00;
+    bmp_bf32[59] = 0xff;
+    bmp_bf32[60] = 0x00;
+    bmp_bf32[61] = 0x00;
+    bmp_bf32[62] = 0x00;
+    bmp_bf32[63] = 0x00;
+    bmp_bf32[64] = 0xff;
+    bmp_bf32[65] = 0x00;
+    bmp_bf32[66] = 0x00;
+    bmp_bf32[67] = 0x00;
+    bmp_bf32[68] = 0x00;
+    bmp_bf32[69] = 0xff;
+    push_u32_le(&mut bmp_bf32, 0x8033_2211);
+    push_u32_le(&mut bmp_bf32, 0xff66_5544);
+    let img_bf32 = match decode_bmp(bmp_bf32.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("32-bit v4 bitfields bmp failed"),
+    };
+    assert!(img_bf32.pixels.len() == 8);
+    assert!(img_bf32.pixels[0] == 0x11 && img_bf32.pixels[1] == 0x22 && img_bf32.pixels[2] == 0x33 && img_bf32.pixels[3] == 0x80);
+    assert!(img_bf32.pixels[4] == 0x44 && img_bf32.pixels[5] == 0x55 && img_bf32.pixels[6] == 0x66 && img_bf32.pixels[7] == 0xff);
+
+    // 7. BI_BITFIELDS 32-bit DIB40 (alpha_mask == 0 -> opaque 255).
+    let mut bmp_bf32_na = make_bmp_header(40, 1, 1, 32, 3, 0, 66, 70);
+    push_u32_le(&mut bmp_bf32_na, 0x00ff_0000);
+    push_u32_le(&mut bmp_bf32_na, 0x0000_ff00);
+    push_u32_le(&mut bmp_bf32_na, 0x0000_00ff);
+    push_u32_le(&mut bmp_bf32_na, 0x0012_3456);
+    let img_bf32_na = match decode_bmp(bmp_bf32_na.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("32-bit dib40 bitfields bmp failed"),
+    };
+    assert!(img_bf32_na.pixels.len() == 4);
+    assert!(img_bf32_na.pixels[0] == 0x12 && img_bf32_na.pixels[1] == 0x34 && img_bf32_na.pixels[2] == 0x56 && img_bf32_na.pixels[3] == 255);
+
+    // 8. Rejections: bad magic, truncated, oversized, i32::MIN height.
+    assert!(matches!(decode_bmp(b"NOPE"), Err(DecodeError::InvalidFormat)));
+    assert!(bmp24.len() >= 60);
+    assert!(decode_bmp(&bmp24.as_slice()[0..60]).is_err());
+    let bmp_big = make_bmp_header(40, 8193, 1, 24, 0, 0, 54, 54);
+    assert!(matches!(decode_bmp(bmp_big.as_slice()), Err(DecodeError::ImageTooLarge)));
+    let bmp_min_h = make_bmp_header(40, 1, i32::MIN, 24, 0, 0, 54, 58);
+    assert!(matches!(decode_bmp(bmp_min_h.as_slice()), Err(DecodeError::CorruptData)));
+}
+
+#[test]
+fn decodes_tga_variants_and_rejects_invalid() {
+    // 1. Uncompressed 24-bit bottom-left 2x2 dispatched via decode_image.
+    let mut tga24 = make_tga_header(0, 0, 2, 0, 0, 0, 2, 2, 24, 0x00);
+    tga24.extend_from_slice(&[0, 0, 255, 0, 255, 0, 255, 0, 0, 0, 255, 255]);
+    let img24 = match decode_image(tga24.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("24-bit tga failed"),
+    };
+    assert!(img24.width == 2 && img24.height == 2 && img24.pixels.len() == 16);
+    assert!(img24.pixels[0] == 0 && img24.pixels[1] == 0 && img24.pixels[2] == 255 && img24.pixels[3] == 255);
+    assert!(img24.pixels[4] == 255 && img24.pixels[5] == 255 && img24.pixels[6] == 0 && img24.pixels[7] == 255);
+    assert!(img24.pixels[8] == 255 && img24.pixels[9] == 0 && img24.pixels[10] == 0 && img24.pixels[11] == 255);
+    assert!(img24.pixels[12] == 0 && img24.pixels[13] == 255 && img24.pixels[14] == 0 && img24.pixels[15] == 255);
+
+    // 2. Top-left 32-bit with alpha_bits = 8 keeps all-zero alpha.
+    let mut tga32_a = make_tga_header(0, 0, 2, 0, 0, 0, 2, 1, 32, 0x28);
+    tga32_a.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+    let img32_a = match decode_tga(tga32_a.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("32-bit alpha_bits=8 tga failed"),
+    };
+    assert!(img32_a.pixels.len() == 8);
+    assert!(img32_a.pixels[0] == 30 && img32_a.pixels[3] == 0 && img32_a.pixels[7] == 0);
+
+    // 3. Top-left 32-bit with alpha_bits = 0 and all-zero alphas -> 255.
+    let mut tga32_z = make_tga_header(0, 0, 2, 0, 0, 0, 2, 1, 32, 0x20);
+    tga32_z.extend_from_slice(&[10, 20, 30, 0, 40, 50, 60, 0]);
+    let img32_z = match decode_tga(tga32_z.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("32-bit alpha_bits=0 all-zero tga failed"),
+    };
+    assert!(img32_z.pixels.len() == 8);
+    assert!(img32_z.pixels[3] == 255 && img32_z.pixels[7] == 255);
+
+    // 4. RLE 24-bit top-left 2x2 dispatched via decode_image.
+    let mut rle24 = make_tga_header(0, 0, 10, 0, 0, 0, 2, 2, 24, 0x20);
+    rle24.extend_from_slice(&[0x81, 0, 0, 255, 0x01, 0, 255, 0, 255, 0, 0]);
+    let img_rle24 = match decode_image(rle24.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("rle 24-bit tga failed"),
+    };
+    assert!(img_rle24.pixels.len() == 16);
+    assert!(img_rle24.pixels[0] == 255 && img_rle24.pixels[4] == 255);
+    assert!(img_rle24.pixels[8] == 0 && img_rle24.pixels[9] == 255 && img_rle24.pixels[10] == 0);
+    assert!(img_rle24.pixels[12] == 0 && img_rle24.pixels[13] == 0 && img_rle24.pixels[14] == 255);
+
+    // 5. RLE 32-bit top-left 2x2 with alpha_bits = 8.
+    let mut rle32 = make_tga_header(0, 0, 10, 0, 0, 0, 2, 2, 32, 0x28);
+    rle32.extend_from_slice(&[0x82, 20, 40, 200, 128, 0x00, 255, 0, 0, 255]);
+    let img_rle32 = match decode_tga(rle32.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("rle 32-bit tga failed"),
+    };
+    assert!(img_rle32.pixels.len() == 16);
+    assert!(img_rle32.pixels[0] == 200 && img_rle32.pixels[1] == 40 && img_rle32.pixels[2] == 20 && img_rle32.pixels[3] == 128);
+    assert!(img_rle32.pixels[8] == 200 && img_rle32.pixels[11] == 128);
+    assert!(img_rle32.pixels[12] == 0 && img_rle32.pixels[13] == 0 && img_rle32.pixels[14] == 255 && img_rle32.pixels[15] == 255);
+
+    // 6. 16-bit RGB555 (opaque when alpha_bits=0, 1-bit alpha when alpha_bits=1).
+    let mut tga16 = make_tga_header(0, 0, 2, 0, 0, 0, 4, 1, 16, 0x20);
+    push_u16_le(&mut tga16, 0x7c00);
+    push_u16_le(&mut tga16, 0x03e0);
+    push_u16_le(&mut tga16, 0x001f);
+    push_u16_le(&mut tga16, 0xffff);
+    let img16 = match decode_tga(tga16.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("16-bit rgb555 tga failed"),
+    };
+    assert!(img16.pixels.len() == 16);
+    assert!(img16.pixels[0] == 255 && img16.pixels[1] == 0 && img16.pixels[2] == 0 && img16.pixels[3] == 255);
+    assert!(img16.pixels[5] == 255 && img16.pixels[10] == 255 && img16.pixels[15] == 255);
+
+    let mut tga16a = make_tga_header(0, 0, 2, 0, 0, 0, 2, 1, 16, 0x21);
+    push_u16_le(&mut tga16a, 0x7c00);
+    push_u16_le(&mut tga16a, 0xffff);
+    let img16a = match decode_tga(tga16a.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("16-bit rgb5551 tga failed"),
+    };
+    assert!(img16a.pixels.len() == 8);
+    assert!(img16a.pixels[3] == 0 && img16a.pixels[7] == 255);
+
+    // 7. 8-bit grayscale and 8-bit color-mapped (with non-zero first_entry).
+    let mut tga_gray = make_tga_header(0, 0, 3, 0, 0, 0, 3, 1, 8, 0x20);
+    tga_gray.extend_from_slice(&[0, 128, 255]);
+    let img_g = match decode_image(tga_gray.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("8-bit gray tga failed"),
+    };
+    assert!(img_g.pixels.len() == 12);
+    assert!(img_g.pixels[0] == 0 && img_g.pixels[4] == 128 && img_g.pixels[5] == 128 && img_g.pixels[8] == 255);
+
+    let mut tga_cm = make_tga_header(0, 1, 1, 1, 3, 24, 3, 1, 8, 0x20);
+    tga_cm.extend_from_slice(&[0, 0, 255, 0, 255, 0, 255, 0, 0]);
+    tga_cm.extend_from_slice(&[3, 1, 2]);
+    let img_cm = match decode_image(tga_cm.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("color-mapped tga failed"),
+    };
+    assert!(img_cm.pixels.len() == 12);
+    assert!(img_cm.pixels[0] == 0 && img_cm.pixels[1] == 0 && img_cm.pixels[2] == 255);
+    assert!(img_cm.pixels[4] == 255 && img_cm.pixels[5] == 0 && img_cm.pixels[6] == 0);
+    assert!(img_cm.pixels[8] == 0 && img_cm.pixels[9] == 255 && img_cm.pixels[10] == 0);
+
+    // 8. Right-to-left orientation (0x30 = top-right).
+    let mut tga_rtl = make_tga_header(0, 0, 2, 0, 0, 0, 2, 1, 24, 0x30);
+    tga_rtl.extend_from_slice(&[0, 0, 255, 255, 0, 0]);
+    let img_rtl = match decode_tga(tga_rtl.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("rtl tga failed"),
+    };
+    assert!(img_rtl.pixels.len() == 8);
+    assert!(img_rtl.pixels[0] == 0 && img_rtl.pixels[1] == 0 && img_rtl.pixels[2] == 255);
+    assert!(img_rtl.pixels[4] == 255 && img_rtl.pixels[5] == 0 && img_rtl.pixels[6] == 0);
+
+    // 9. Truncated/malformed RLE rejections and oversized run cap.
+    let mut bad_rle_trunc = make_tga_header(0, 0, 10, 0, 0, 0, 2, 2, 24, 0x20);
+    bad_rle_trunc.extend_from_slice(&[0x81, 0]);
+    assert!(decode_tga(bad_rle_trunc.as_slice()).is_err());
+
+    let mut bad_rle_raw = make_tga_header(0, 0, 10, 0, 0, 0, 2, 2, 24, 0x20);
+    bad_rle_raw.extend_from_slice(&[0x03, 0, 0, 255, 0, 255, 0]);
+    assert!(decode_tga(bad_rle_raw.as_slice()).is_err());
+
+    let mut bad_rle_short = make_tga_header(0, 0, 10, 0, 0, 0, 2, 2, 24, 0x20);
+    bad_rle_short.extend_from_slice(&[0x81, 0, 0, 255]);
+    assert!(decode_tga(bad_rle_short.as_slice()).is_err());
+
+    let mut over_rle = make_tga_header(0, 0, 10, 0, 0, 0, 2, 2, 24, 0x20);
+    over_rle.extend_from_slice(&[0xff, 10, 20, 30]);
+    let img_over = match decode_tga(over_rle.as_slice()) {
+        Ok(img) => img,
+        Err(_) => panic!("oversized rle cap failed"),
+    };
+    assert!(img_over.width == 2 && img_over.height == 2 && img_over.pixels.len() == 16);
+    assert!(img_over.pixels[0] == 30 && img_over.pixels[12] == 30);
+
+    // 10. Plausibility guard must reject random junk and header-only/invalid headers as InvalidFormat.
+    let garbage = b"this is definitely not a valid image file header at all 1234567890";
+    assert!(matches!(decode_image(garbage), Err(DecodeError::InvalidFormat)));
+    let header_only = make_tga_header(0, 0, 2, 0, 0, 0, 2, 2, 24, 0x20);
+    assert!(matches!(decode_image(header_only.as_slice()), Err(DecodeError::InvalidFormat)));
+    let mut bad_desc = make_tga_header(0, 0, 2, 0, 0, 0, 2, 2, 24, 0x40);
+    bad_desc.extend_from_slice(&[0, 0, 255]);
+    assert!(matches!(decode_image(bad_desc.as_slice()), Err(DecodeError::InvalidFormat)));
+    let mut bad_cm = make_tga_header(0, 1, 2, 0, 0, 0, 2, 2, 24, 0x20);
+    bad_cm.extend_from_slice(&[0, 0, 255]);
+    assert!(matches!(decode_image(bad_cm.as_slice()), Err(DecodeError::InvalidFormat)));
 }
