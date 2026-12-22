@@ -35,9 +35,9 @@ Part of [`ratshade`](../../README.md), usable standalone as a Bazel library targ
 
 ## Explicit Limits
 
-- **Dimension cap**: `MAX_IMAGE_DIM = 8192` (`width` and `height` must be in `1..=8192`; otherwise `Err(DecodeError::ImageTooLarge)` or `Err(DecodeError::CorruptData)` for 0x0 TGA).
+- **Dimension cap**: `MAX_IMAGE_DIM = 16384` (`width` and `height` must be in `1..=16384`; otherwise `Err(DecodeError::ImageTooLarge)` or `Err(DecodeError::CorruptData)` for 0x0 TGA).
 - **PNG**: No Adam7 interlacing (`interlace != 0` returns `UnsupportedFormat`), no preset zlib dictionary (`FDICT`), no APNG animation chunks, and 16-bit samples are truncated to their high 8 bits after exact 16-bit `tRNS` key matching.
-- **JPEG**: No arithmetic coding, lossless/12-bit SOF modes (`SOF1`, `SOF3..=SOF15` except `DHT`/`JPG`/`DAC`), 4-component CMYK/YCCK, or progressive interleaved AC scans (`ss != 0 || se != 0`). Total DCT coefficient buffer is capped at `MAX_TOTAL_COEFFS = 64_000_000`.
+- **JPEG**: No arithmetic coding, lossless/12-bit SOF modes (`SOF1`, `SOF3..=SOF15` except `DHT`/`JPG`/`DAC`), 4-component CMYK/YCCK, or progressive interleaved AC scans (`ss != 0 || se != 0`). Total DCT coefficient buffer is capped at `MAX_TOTAL_COEFFS = 512_000_000`.
 - **BMP**: No OS/2 `BITMAPCOREHEADER` (`dib_size < 40`), no RLE4/RLE8/JPEG/PNG compression, no 1-bit/4-bit/16-bit `BI_RGB`.
 - **TGA**: Rejects nonzero descriptor bits `0xc0` (interleaving flags) and unsupported depths/image types.
 - **Gzip**: Single member only; `FHCRC` header CRC bytes are skipped rather than verified; output capped by `max_out` (`Err(DecodeError::ImageTooLarge)`).
@@ -64,7 +64,7 @@ rattle_binary(
 Re-exported from `crates/img_dec/src/lib.rt`:
 
 ```rust
-pub const MAX_IMAGE_DIM: usize = 8192;
+pub const MAX_IMAGE_DIM: usize = 16384;
 
 #[derive(Drop)]
 pub struct Image {
@@ -107,8 +107,8 @@ pub fn decompress_gzip(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeEr
 
 - **`valid_image` (`specs/Lib.antt`)**: On `Ok(img)`, all five image entry points (`decode_image`, `decode_png`, `decode_jpeg`, `decode_bmp`, `decode_tga`) prove:
   - `length img.pixels ≡ img.width * img.height * 4`
-  - `img.width ≤ 8192`
-  - `img.height ≤ 8192`
+  - `img.width ≤ 16384`
+  - `img.height ≤ 16384`
 - `#![total(derives)]` proves termination of derived `Clone`, `Copy`, `PartialEq`, and `Eq` implementations.
 - Machine-checked absence of out-of-bounds indexing and unchecked integer overflow across PNG/zlib/DEFLATE/Adler-32, JPEG bitstream/Huffman/IDCT, BMP masks/strides, TGA RLE/palette/orientation, and Gzip/CRC-32 decoding (with loop invariants in `proofs/Invariants.antt`).
 - **Scope note**: Decoder functions are not annotated `#[total]`, and AnTT proves `valid_image` plus memory/arithmetic safety rather than full codec specification equivalence.

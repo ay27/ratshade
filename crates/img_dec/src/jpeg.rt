@@ -3,7 +3,7 @@
 
 use crate::types::{DecodeError, Image, MAX_IMAGE_DIM};
 
-const MAX_TOTAL_COEFFS: usize = 64_000_000;
+const MAX_TOTAL_COEFFS: usize = 512_000_000;
 
 const ZIGZAG: [u8; 64] = [
     0, 1, 8, 16, 9, 2, 3, 10,

@@ -318,7 +318,7 @@ fn decodes_bmp_variants_and_rejects_invalid() {
     assert!(matches!(decode_bmp(b"NOPE"), Err(DecodeError::InvalidFormat)));
     assert!(bmp24.len() >= 60);
     assert!(decode_bmp(&bmp24.as_slice()[0..60]).is_err());
-    let bmp_big = make_bmp_header(40, 8193, 1, 24, 0, 0, 54, 54);
+    let bmp_big = make_bmp_header(40, 16385, 1, 24, 0, 0, 54, 54);
     assert!(matches!(decode_bmp(bmp_big.as_slice()), Err(DecodeError::ImageTooLarge)));
     let bmp_min_h = make_bmp_header(40, 1, i32::MIN, 24, 0, 0, 54, 58);
     assert!(matches!(decode_bmp(bmp_min_h.as_slice()), Err(DecodeError::CorruptData)));
@@ -473,4 +473,29 @@ fn decodes_tga_variants_and_rejects_invalid() {
     let mut bad_cm = make_tga_header(0, 1, 2, 0, 0, 0, 2, 2, 24, 0x20);
     bad_cm.extend_from_slice(&[0, 0, 255]);
     assert!(matches!(decode_image(bad_cm.as_slice()), Err(DecodeError::InvalidFormat)));
+}
+
+#[test]
+fn decodes_high_res_over_8192_and_rejects_over_16384() {
+    // 8912 x 1 RLE 24-bit TGA: 69 * 128 + 80 = 8912 pixels of BGR (30, 60, 200).
+    let mut tga_8912 = make_tga_header(0, 0, 10, 0, 0, 0, 8912, 1, 24, 0x20);
+    let mut pkt: usize = 0;
+    while pkt < 69 {
+        tga_8912.extend_from_slice(&[0xff, 30, 60, 200]);
+        pkt += 1;
+    }
+    tga_8912.extend_from_slice(&[0xcf, 30, 60, 200]);
+    let img = match decode_image(tga_8912.as_slice()) {
+        Ok(i) => i,
+        Err(_) => panic!("8912x1 RLE TGA should decode with MAX_IMAGE_DIM=16384"),
+    };
+    assert!(img.width == 8912 && img.height == 1 && img.pixels.len() == 8912 * 4);
+    assert!(img.pixels[0] == 200 && img.pixels[1] == 60 && img.pixels[2] == 30 && img.pixels[3] == 255);
+    let last = (8912 - 1) * 4;
+    assert!(img.pixels[last] == 200 && img.pixels[last + 1] == 60 && img.pixels[last + 2] == 30 && img.pixels[last + 3] == 255);
+
+    // 16385 x 1 TGA must fail with ImageTooLarge.
+    let mut tga_too_big = make_tga_header(0, 0, 10, 0, 0, 0, 16385, 1, 24, 0x20);
+    tga_too_big.extend_from_slice(&[0xff, 0, 0, 0]);
+    assert!(matches!(decode_tga(tga_too_big.as_slice()), Err(DecodeError::ImageTooLarge)));
 }

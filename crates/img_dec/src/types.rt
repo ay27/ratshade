@@ -1,6 +1,6 @@
 //! Shared decoded image and error types for `img_dec`.
 
-pub const MAX_IMAGE_DIM: usize = 8192;
+pub const MAX_IMAGE_DIM: usize = 16384;
 
 #[derive(Drop)]
 pub struct Image {
