@@ -1,18 +1,21 @@
-//! Pure Rattle glTF 2.0 binary (`.glb`) loader with embedded textures and PBR materials.
+//! Pure Rattle glTF 2.0 loader for binary (`.glb`) and unpacked JSON (`.gltf`) assets.
 //!
-//! Supports static meshes, scene/node TRS & matrix hierarchies, indexed & non-indexed
-//! triangle primitives, `POSITION`/`NORMAL`/`TEXCOORD_0`/`TANGENT`, interleaved bufferViews,
-//! PNG & Baseline/Progressive JPEG textures via `img_dec`, and `OPAQUE`/`MASK` material metadata.
+//! Supports static meshes, scene/node TRS & matrix hierarchies, multiple `buffers[]`,
+//! `data:...;base64,...` and external relative `.bin`/image URIs (with `%XX` decoding),
+//! indexed & non-indexed triangle primitives, `POSITION`/`NORMAL`/`TEXCOORD_0`/`TANGENT`,
+//! interleaved bufferViews, PNG/JPEG (and BMP/TGA via `img_dec`) textures decoded in parallel,
+//! and `OPAQUE`/`MASK`/`BLEND` material metadata.
 
 use core::num::MaybeNan;
 use img_dec::decode_image;
+use std::fs;
 use std::thread;
 
 use crate::json::{JsonDoc, JsonVal};
 use crate::types::{
     AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode,
-    compute_smooth_normals, default_material, f64_to_finite_f32, vec2_zero, vec3_default_up,
-    vec3f64_normalize_or, vec3_to_f64, vec4_zero,
+    compute_smooth_normals, default_material, eq_bytes, f64_to_finite_f32, vec2_zero,
+    vec3_default_up, vec3f64_normalize_or, vec3_to_f64, vec4_zero,
 };
 
 const GLB_MAGIC: u32 = 0x4654_6c67; // "glTF"
@@ -33,8 +36,22 @@ struct NodeTask {
     world: Mat4,
 }
 
+#[derive(Drop)]
+enum BufferSlice<'a> {
+    Borrowed(&'a [u8]),
+}
+
+impl<'a> BufferSlice<'a> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            BufferSlice::Borrowed(s) => s,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Drop)]
 struct BufferView {
+    buffer: usize,
     offset: usize,
     length: usize,
     stride: Option<usize>,
@@ -275,8 +292,8 @@ fn accessor_elem_base(
     bvs: &[BufferView],
     acc: &Accessor,
     idx: usize,
-    bin: &[u8],
-) -> Result<usize, ParseError> {
+    buffers: &[BufferSlice<'_>],
+) -> Result<(usize, usize), ParseError> {
     let bv_idx = match acc.buffer_view {
         Some(i) => i,
         None => return Err(ParseError::UnsupportedFormat),
@@ -285,6 +302,10 @@ fn accessor_elem_base(
         return Err(ParseError::MalformedData);
     }
     let bv = bvs[bv_idx];
+    if bv.buffer >= buffers.len() {
+        return Err(ParseError::MalformedData);
+    }
+    let bin = buffers[bv.buffer].as_slice();
     let csize = component_byte_size(acc.component_type)?;
     let elem_size = match acc.elem_count.checked_mul(csize) {
         Some(v) => v,
@@ -313,11 +334,20 @@ fn accessor_elem_base(
     if abs_off > bin.len() || bin.len() - abs_off < elem_size {
         return Err(ParseError::MalformedData);
     }
-    Ok(abs_off)
+    Ok((bv.buffer, abs_off))
 }
 
-fn read_index_at(bvs: &[BufferView], acc: &Accessor, idx: usize, bin: &[u8]) -> Result<usize, ParseError> {
-    let off = accessor_elem_base(bvs, acc, idx, bin)?;
+fn read_index_at(
+    bvs: &[BufferView],
+    acc: &Accessor,
+    idx: usize,
+    buffers: &[BufferSlice<'_>],
+) -> Result<usize, ParseError> {
+    let (buf_idx, off) = accessor_elem_base(bvs, acc, idx, buffers)?;
+    if buf_idx >= buffers.len() {
+        return Err(ParseError::MalformedData);
+    }
+    let bin = buffers[buf_idx].as_slice();
     match acc.component_type {
         5121 => {
             if off >= bin.len() {
@@ -351,7 +381,10 @@ fn read_uv_comp(acc: &Accessor, bin: &[u8], off: usize) -> Result<f32, ParseErro
     }
 }
 
-fn parse_buffer_views(doc: &JsonDoc<'_>, bin_len: usize) -> Result<Vec<BufferView>, ParseError> {
+fn parse_buffer_views(
+    doc: &JsonDoc<'_>,
+    buffers: &[BufferSlice<'_>],
+) -> Result<Vec<BufferView>, ParseError> {
     let mut out: Vec<BufferView> = Vec::new();
     let arr_id = match doc.obj_get(doc.root, b"bufferViews") {
         Some(id) => id,
@@ -364,6 +397,14 @@ fn parse_buffer_views(doc: &JsonDoc<'_>, bin_len: usize) -> Result<Vec<BufferVie
             Some(id) => id,
             None => return Err(ParseError::InvalidHeader),
         };
+        let buffer = match doc.obj_get(bv_id, b"buffer") {
+            Some(id) => doc.as_usize(id).ok_or(ParseError::InvalidHeader)?,
+            None => 0,
+        };
+        if buffer >= buffers.len() {
+            return Err(ParseError::MalformedData);
+        }
+        let bin_len = buffers[buffer].as_slice().len();
         let offset = match doc.obj_get(bv_id, b"byteOffset") {
             Some(id) => doc.as_usize(id).ok_or(ParseError::InvalidHeader)?,
             None => 0,
@@ -380,6 +421,7 @@ fn parse_buffer_views(doc: &JsonDoc<'_>, bin_len: usize) -> Result<Vec<BufferVie
             return Err(ParseError::MalformedData);
         }
         out.push(BufferView {
+            buffer,
             offset,
             length,
             stride,
@@ -513,12 +555,333 @@ fn decode_image_range(
     Ok(left)
 }
 
-fn parse_textures(
+fn is_b64_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn base64_val(b: u8) -> Option<u8> {
+    if b >= b'A' && b <= b'Z' {
+        Some(b - b'A')
+    } else if b >= b'a' && b <= b'z' {
+        Some(b - b'a' + 26)
+    } else if b >= b'0' && b <= b'9' {
+        Some(b - b'0' + 52)
+    } else if b == b'+' {
+        Some(62)
+    } else if b == b'/' {
+        Some(63)
+    } else {
+        None
+    }
+}
+
+fn decode_base64(input: &[u8]) -> Result<Vec<u8>, ParseError> {
+    let mut out: Vec<u8> = Vec::with_capacity((input.len() / 4).saturating_mul(3).saturating_add(3));
+    let mut q = [0_u8; 4];
+    let mut qlen: usize = 0;
+    let mut finished = false;
+
+    let mut i: usize = 0;
+    while i < input.len() {
+        let b = input[i];
+        i += 1;
+        if is_b64_ws(b) {
+            continue;
+        }
+        if finished {
+            return Err(ParseError::MalformedData);
+        }
+        if qlen >= 4 {
+            return Err(ParseError::MalformedData);
+        }
+        q[qlen] = b;
+        qlen += 1;
+        if qlen == 4 {
+            if q[0] == b'=' || q[1] == b'=' {
+                return Err(ParseError::MalformedData);
+            }
+            let v0 = base64_val(q[0]).ok_or(ParseError::MalformedData)?;
+            let v1 = base64_val(q[1]).ok_or(ParseError::MalformedData)?;
+            out.push((v0 << 2) | (v1 >> 4));
+            if q[2] == b'=' {
+                if q[3] != b'=' {
+                    return Err(ParseError::MalformedData);
+                }
+                finished = true;
+            } else {
+                let v2 = base64_val(q[2]).ok_or(ParseError::MalformedData)?;
+                out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+                if q[3] == b'=' {
+                    finished = true;
+                } else {
+                    let v3 = base64_val(q[3]).ok_or(ParseError::MalformedData)?;
+                    out.push(((v2 & 0x03) << 6) | v3);
+                }
+            }
+            qlen = 0;
+        }
+    }
+
+    if qlen == 1 {
+        return Err(ParseError::MalformedData);
+    } else if qlen == 2 {
+        if q[0] == b'=' || q[1] == b'=' {
+            return Err(ParseError::MalformedData);
+        }
+        let v0 = base64_val(q[0]).ok_or(ParseError::MalformedData)?;
+        let v1 = base64_val(q[1]).ok_or(ParseError::MalformedData)?;
+        out.push((v0 << 2) | (v1 >> 4));
+    } else if qlen == 3 {
+        if q[0] == b'=' || q[1] == b'=' || q[2] == b'=' {
+            return Err(ParseError::MalformedData);
+        }
+        let v0 = base64_val(q[0]).ok_or(ParseError::MalformedData)?;
+        let v1 = base64_val(q[1]).ok_or(ParseError::MalformedData)?;
+        let v2 = base64_val(q[2]).ok_or(ParseError::MalformedData)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        out.push(((v1 & 0x0f) << 4) | (v2 >> 2));
+    }
+    Ok(out)
+}
+
+fn parse_data_uri(uri: &[u8]) -> Option<Result<Vec<u8>, ParseError>> {
+    if uri.len() < 5 || !eq_bytes(&uri[0..5], b"data:") {
+        return None;
+    }
+    let mut comma: Option<usize> = None;
+    let mut i: usize = 5;
+    while i < uri.len() {
+        if uri[i] == b',' {
+            comma = Some(i);
+            break;
+        }
+        i += 1;
+    }
+    let comma_idx = match comma {
+        Some(c) => c,
+        None => return Some(Err(ParseError::MalformedData)),
+    };
+    if comma_idx < 5 || comma_idx >= uri.len() {
+        return Some(Err(ParseError::MalformedData));
+    }
+    let meta = &uri[5..comma_idx];
+    if meta.len() < 7 || !eq_bytes(&meta[(meta.len() - 7)..], b";base64") {
+        return Some(Err(ParseError::UnsupportedFormat));
+    }
+    Some(decode_base64(&uri[(comma_idx + 1)..]))
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+fn percent_decode_utf8(uri: &[u8]) -> Result<String, ParseError> {
+    if uri.is_empty() {
+        return Err(ParseError::MalformedData);
+    }
+    let mut out: Vec<u8> = Vec::with_capacity(uri.len());
+    let mut i: usize = 0;
+    while i < uri.len() {
+        let b = uri[i];
+        if b == b'%' {
+            if uri.len() - i < 3 {
+                return Err(ParseError::MalformedData);
+            }
+            let hi = hex_nibble(uri[i + 1]).ok_or(ParseError::MalformedData)?;
+            let lo = hex_nibble(uri[i + 2]).ok_or(ParseError::MalformedData)?;
+            let decoded = (hi << 4) | lo;
+            if decoded == 0 {
+                return Err(ParseError::MalformedData);
+            }
+            out.push(decoded);
+            i += 3;
+        } else {
+            if b == 0 {
+                return Err(ParseError::MalformedData);
+            }
+            out.push(b);
+            i += 1;
+        }
+    }
+    if out.is_empty() {
+        return Err(ParseError::MalformedData);
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(s) => Ok(String::from(s)),
+        Err(_) => Err(ParseError::MalformedData),
+    }
+}
+
+fn join_dir_rel(dir: &str, rel: &str) -> String {
+    if dir.is_empty() || dir == "." {
+        String::from(rel)
+    } else if dir.ends_with('/') {
+        let mut s = String::from(dir);
+        s.push_str(rel);
+        s
+    } else {
+        let mut s = String::from(dir);
+        s.push('/');
+        s.push_str(rel);
+        s
+    }
+}
+
+#[unconfined]
+fn load_uri_bytes(uri: &[u8], base_dir: Option<&str>) -> Result<Vec<u8>, ParseError> {
+    if let Some(res) = parse_data_uri(uri) {
+        return res;
+    }
+    let rel = percent_decode_utf8(uri)?;
+    let dir = match base_dir {
+        Some(d) => d,
+        None => return Err(ParseError::UnsupportedFormat),
+    };
+    let full = join_dir_rel(dir, rel.as_str());
+    fs::read(full.as_str()).map_err(|_| ParseError::MalformedData)
+}
+
+#[unconfined]
+fn load_gltf_buffers(doc: &JsonDoc<'_>, base_dir: Option<&str>) -> Result<Vec<Vec<u8>>, ParseError> {
+    let mut out: Vec<Vec<u8>> = Vec::new();
+    let arr_id = match doc.obj_get(doc.root, b"buffers") {
+        Some(id) => id,
+        None => return Ok(out),
+    };
+    let n = doc.arr_len(arr_id);
+    let mut i: usize = 0;
+    while i < n {
+        let buf_id = match doc.arr_get(arr_id, i) {
+            Some(id) => id,
+            None => return Err(ParseError::InvalidHeader),
+        };
+        let decl_len = doc.obj_get(buf_id, b"byteLength").and_then(|v| doc.as_usize(v));
+        let uri_id = doc.obj_get(buf_id, b"uri").ok_or(ParseError::MalformedData)?;
+        let uri_bytes = doc.as_str_unescaped(uri_id).ok_or(ParseError::InvalidHeader)?;
+        let data = load_uri_bytes(uri_bytes.as_slice(), base_dir)?;
+        if let Some(req_len) = decl_len {
+            if data.len() < req_len {
+                return Err(ParseError::MalformedData);
+            }
+        }
+        out.push(data);
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn wrap_owned_buffers<'a>(owned: &'a [Vec<u8>]) -> Vec<BufferSlice<'a>> {
+    let mut out: Vec<BufferSlice<'a>> = Vec::with_capacity(owned.len());
+    let mut i: usize = 0;
+    while i < owned.len() {
+        out.push(BufferSlice::Borrowed(owned[i].as_slice()));
+        i += 1;
+    }
+    out
+}
+
+#[unconfined]
+fn load_gltf_images(
     doc: &JsonDoc<'_>,
     bvs: &[BufferView],
-    bin: &[u8],
-    threads: usize,
-) -> Result<Vec<Texture>, ParseError> {
+    buffers: &[BufferSlice<'_>],
+    base_dir: Option<&str>,
+) -> Result<Vec<Option<Vec<u8>>>, ParseError> {
+    let mut jobs: Vec<Option<Vec<u8>>> = Vec::new();
+    let img_arr = match doc.obj_get(doc.root, b"images") {
+        Some(id) => id,
+        None => return Ok(jobs),
+    };
+    let imn = doc.arr_len(img_arr);
+    let mut ii: usize = 0;
+    while ii < imn {
+        let img_id = match doc.arr_get(img_arr, ii) {
+            Some(id) => id,
+            None => return Err(ParseError::InvalidHeader),
+        };
+        if let Some(bv_id) = doc.obj_get(img_id, b"bufferView") {
+            let bv_idx = doc.as_usize(bv_id).ok_or(ParseError::InvalidHeader)?;
+            if bv_idx >= bvs.len() {
+                return Err(ParseError::MalformedData);
+            }
+            let bv = bvs[bv_idx];
+            if bv.buffer >= buffers.len() {
+                return Err(ParseError::MalformedData);
+            }
+            let bin = buffers[bv.buffer].as_slice();
+            if bv.offset > bin.len() || bin.len() - bv.offset < bv.length {
+                return Err(ParseError::MalformedData);
+            }
+            jobs.push(Some(clone_u8_vec(&bin[bv.offset..(bv.offset + bv.length)])));
+        } else if let Some(uri_id) = doc.obj_get(img_id, b"uri") {
+            let uri_bytes = doc.as_str_unescaped(uri_id).ok_or(ParseError::InvalidHeader)?;
+            let raw = load_uri_bytes(uri_bytes.as_slice(), base_dir)?;
+            jobs.push(Some(raw));
+        } else {
+            jobs.push(None);
+        }
+        ii += 1;
+    }
+    Ok(jobs)
+}
+
+fn decode_owned_image_range(
+    jobs: &[Option<Vec<u8>>],
+    start: usize,
+    end: usize,
+    workers: usize,
+) -> Result<Vec<Option<img_dec::Image>>, ParseError>
+    requires range_ok { start ≤ end }
+{
+    let count = end.saturating_sub(start);
+    if workers <= 1 || count <= 1 {
+        let mut out: Vec<Option<img_dec::Image>> = Vec::with_capacity(count);
+        let mut i = start;
+        while i < end {
+            if i < jobs.len() {
+                match jobs[i] {
+                    Some(ref raw) => {
+                        let img = match decode_image(raw.as_slice()) {
+                            Ok(d) => d,
+                            Err(_) => return Err(ParseError::MalformedData),
+                        };
+                        out.push(Some(img));
+                    }
+                    None => out.push(None),
+                }
+            } else {
+                out.push(None);
+            }
+            i += 1;
+        }
+        return Ok(out);
+    }
+
+    let mid = start + count / 2;
+    let left_workers = workers / 2;
+    let right_workers = workers - left_workers;
+    let (left_res, right_res) = thread::join(
+        move || decode_owned_image_range(jobs, start, mid, left_workers),
+        move || decode_owned_image_range(jobs, mid, end, right_workers),
+    );
+    let mut left = left_res?;
+    let mut right = right_res?;
+    left.append(&mut right);
+    Ok(left)
+}
+
+fn build_textures_from_decoded(
+    doc: &JsonDoc<'_>,
+    mut decoded_images: Vec<Option<img_dec::Image>>,
+) -> Vec<Texture> {
     let mut wrap_s_list: Vec<WrapMode> = Vec::new();
     let mut wrap_t_list: Vec<WrapMode> = Vec::new();
     if let Some(samp_arr) = doc.obj_get(doc.root, b"samplers") {
@@ -534,42 +897,6 @@ fn parse_textures(
             si += 1;
         }
     }
-
-    let mut jobs: Vec<Option<(usize, usize)>> = Vec::new();
-    if let Some(img_arr) = doc.obj_get(doc.root, b"images") {
-        let imn = doc.arr_len(img_arr);
-        let mut ii: usize = 0;
-        while ii < imn {
-            let img_id = match doc.arr_get(img_arr, ii) {
-                Some(id) => id,
-                None => return Err(ParseError::InvalidHeader),
-            };
-            if let Some(bv_id) = doc.obj_get(img_id, b"bufferView") {
-                let bv_idx = doc.as_usize(bv_id).ok_or(ParseError::InvalidHeader)?;
-                if bv_idx >= bvs.len() {
-                    return Err(ParseError::MalformedData);
-                }
-                let bv = bvs[bv_idx];
-                if bv.offset > bin.len() || bin.len() - bv.offset < bv.length {
-                    return Err(ParseError::MalformedData);
-                }
-                jobs.push(Some((bv.offset, bv.length)));
-            } else if doc.obj_get(img_id, b"uri").is_some() {
-                return Err(ParseError::UnsupportedFormat);
-            } else {
-                jobs.push(None);
-            }
-            ii += 1;
-        }
-    }
-
-    let mut decoded_images: Vec<Option<img_dec::Image>> = if jobs.len() == 0 {
-        Vec::new()
-    } else {
-        let req_workers = if threads < 1 { 1 } else { threads };
-        let workers = if req_workers < jobs.len() { req_workers } else { jobs.len() };
-        decode_image_range(bin, jobs.as_slice(), 0, jobs.len(), workers)?
-    };
 
     // Store raw decoded image index + sampler wraps, moving image bytes once when unshared.
     let mut img_ref_count: Vec<usize> = Vec::with_capacity(decoded_images.len());
@@ -657,7 +984,66 @@ fn parse_textures(
             ti += 1;
         }
     }
-    Ok(textures)
+    textures
+}
+
+fn decode_and_build_textures(
+    doc: &JsonDoc<'_>,
+    jobs: Vec<Option<Vec<u8>>>,
+    threads: usize,
+) -> Result<Vec<Texture>, ParseError> {
+    let decoded_images = if jobs.len() == 0 {
+        Vec::new()
+    } else {
+        let req_workers = if threads < 1 { 1 } else { threads };
+        let workers = if req_workers < jobs.len() { req_workers } else { jobs.len() };
+        decode_owned_image_range(jobs.as_slice(), 0, jobs.len(), workers)?
+    };
+    Ok(build_textures_from_decoded(doc, decoded_images))
+}
+
+fn parse_textures(
+    doc: &JsonDoc<'_>,
+    bvs: &[BufferView],
+    bin: &[u8],
+    threads: usize,
+) -> Result<Vec<Texture>, ParseError> {
+    let mut jobs: Vec<Option<(usize, usize)>> = Vec::new();
+    if let Some(img_arr) = doc.obj_get(doc.root, b"images") {
+        let imn = doc.arr_len(img_arr);
+        let mut ii: usize = 0;
+        while ii < imn {
+            let img_id = match doc.arr_get(img_arr, ii) {
+                Some(id) => id,
+                None => return Err(ParseError::InvalidHeader),
+            };
+            if let Some(bv_id) = doc.obj_get(img_id, b"bufferView") {
+                let bv_idx = doc.as_usize(bv_id).ok_or(ParseError::InvalidHeader)?;
+                if bv_idx >= bvs.len() {
+                    return Err(ParseError::MalformedData);
+                }
+                let bv = bvs[bv_idx];
+                if bv.buffer != 0 || bv.offset > bin.len() || bin.len() - bv.offset < bv.length {
+                    return Err(ParseError::MalformedData);
+                }
+                jobs.push(Some((bv.offset, bv.length)));
+            } else if doc.obj_get(img_id, b"uri").is_some() {
+                return Err(ParseError::UnsupportedFormat);
+            } else {
+                jobs.push(None);
+            }
+            ii += 1;
+        }
+    }
+
+    let decoded_images: Vec<Option<img_dec::Image>> = if jobs.len() == 0 {
+        Vec::new()
+    } else {
+        let req_workers = if threads < 1 { 1 } else { threads };
+        let workers = if req_workers < jobs.len() { req_workers } else { jobs.len() };
+        decode_image_range(bin, jobs.as_slice(), 0, jobs.len(), workers)?
+    };
+    Ok(build_textures_from_decoded(doc, decoded_images))
 }
 
 fn tex_info_index(doc: &JsonDoc<'_>, obj_id: usize, key: &[u8]) -> Option<usize> {
@@ -820,7 +1206,7 @@ fn append_primitive(
     doc: &JsonDoc<'_>,
     bvs: &[BufferView],
     accessors: &[Accessor],
-    bin: &[u8],
+    buffers: &[BufferSlice<'_>],
     prim_id: usize,
     world: &Mat4,
     positions: &mut Vec<Vec3>,
@@ -889,26 +1275,34 @@ fn append_primitive(
 
     let mut vi: usize = 0;
     while vi < vcount {
-        let poff = accessor_elem_base(bvs, &pos_acc, vi, bin)?;
+        let (pbuf, poff) = accessor_elem_base(bvs, &pos_acc, vi, buffers)?;
+        if pbuf >= buffers.len() {
+            return Err(ParseError::MalformedData);
+        }
+        let pbin = buffers[pbuf].as_slice();
         let poff4 = poff.checked_add(4).ok_or(ParseError::MalformedData)?;
         let poff8 = poff.checked_add(8).ok_or(ParseError::MalformedData)?;
         let raw_p = Vec3 {
-            x: read_f32_le_finite(bin, poff)?,
-            y: read_f32_le_finite(bin, poff4)?,
-            z: read_f32_le_finite(bin, poff8)?,
+            x: read_f32_le_finite(pbin, poff)?,
+            y: read_f32_le_finite(pbin, poff4)?,
+            z: read_f32_le_finite(pbin, poff8)?,
         };
         let wp = transform_point(world, raw_p).ok_or(ParseError::MalformedData)?;
         prim_positions.push(wp);
 
         if has_valid_nrm {
             if let Some(na) = nrm_acc_opt {
-                let noff = accessor_elem_base(bvs, &na, vi, bin)?;
+                let (nbuf, noff) = accessor_elem_base(bvs, &na, vi, buffers)?;
+                if nbuf >= buffers.len() {
+                    return Err(ParseError::MalformedData);
+                }
+                let nbin = buffers[nbuf].as_slice();
                 let noff4 = noff.checked_add(4).ok_or(ParseError::MalformedData)?;
                 let noff8 = noff.checked_add(8).ok_or(ParseError::MalformedData)?;
                 let raw_n = Vec3 {
-                    x: read_f32_le_finite(bin, noff)?,
-                    y: read_f32_le_finite(bin, noff4)?,
-                    z: read_f32_le_finite(bin, noff8)?,
+                    x: read_f32_le_finite(nbin, noff)?,
+                    y: read_f32_le_finite(nbin, noff4)?,
+                    z: read_f32_le_finite(nbin, noff8)?,
                 };
                 prim_normals.push(transform_dir_3x3(&nrm_mat, raw_n));
             }
@@ -916,11 +1310,15 @@ fn append_primitive(
 
         let uv = match uv_acc_opt {
             Some(ua) if ua.elem_count == 2 && ua.count == vcount => {
-                let uoff = accessor_elem_base(bvs, &ua, vi, bin)?;
+                let (ubuf, uoff) = accessor_elem_base(bvs, &ua, vi, buffers)?;
+                if ubuf >= buffers.len() {
+                    return Err(ParseError::MalformedData);
+                }
+                let ubin = buffers[ubuf].as_slice();
                 let csize = component_byte_size(ua.component_type)?;
                 let voff = uoff.checked_add(csize).ok_or(ParseError::MalformedData)?;
-                let u = read_uv_comp(&ua, bin, uoff)?;
-                let v = read_uv_comp(&ua, bin, voff)?;
+                let u = read_uv_comp(&ua, ubin, uoff)?;
+                let v = read_uv_comp(&ua, ubin, voff)?;
                 Vec2 { u, v }
             }
             _ => vec2_zero(),
@@ -929,15 +1327,19 @@ fn append_primitive(
 
         let tan = match tan_acc_opt {
             Some(ta) if ta.component_type == 5126 && ta.elem_count == 4 && ta.count == vcount => {
-                let toff = accessor_elem_base(bvs, &ta, vi, bin)?;
+                let (tbuf, toff) = accessor_elem_base(bvs, &ta, vi, buffers)?;
+                if tbuf >= buffers.len() {
+                    return Err(ParseError::MalformedData);
+                }
+                let tbin = buffers[tbuf].as_slice();
                 let toff4 = toff.checked_add(4).ok_or(ParseError::MalformedData)?;
                 let toff8 = toff.checked_add(8).ok_or(ParseError::MalformedData)?;
                 let toff12 = toff.checked_add(12).ok_or(ParseError::MalformedData)?;
                 let raw_t = Vec4 {
-                    x: read_f32_le_finite(bin, toff)?,
-                    y: read_f32_le_finite(bin, toff4)?,
-                    z: read_f32_le_finite(bin, toff8)?,
-                    w: read_f32_le_finite(bin, toff12)?,
+                    x: read_f32_le_finite(tbin, toff)?,
+                    y: read_f32_le_finite(tbin, toff4)?,
+                    z: read_f32_le_finite(tbin, toff8)?,
+                    w: read_f32_le_finite(tbin, toff12)?,
                 };
                 transform_tangent(world, raw_t, neg_det)
             }
@@ -966,9 +1368,9 @@ fn append_primitive(
                     return Err(ParseError::MalformedData);
                 }
                 (
-                    read_index_at(bvs, &ia, base_i, bin)?,
-                    read_index_at(bvs, &ia, base_i + 1, bin)?,
-                    read_index_at(bvs, &ia, base_i + 2, bin)?,
+                    read_index_at(bvs, &ia, base_i, buffers)?,
+                    read_index_at(bvs, &ia, base_i + 1, buffers)?,
+                    read_index_at(bvs, &ia, base_i + 2, buffers)?,
                 )
             }
             None => (base_i, base_i + 1, base_i + 2),
@@ -1047,10 +1449,7 @@ fn append_primitive(
     Ok(())
 }
 
-/// Parses a glTF 2.0 binary (`.glb`) file using up to `threads` workers for image decoding.
-pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, ParseError>
-    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
-{
+fn split_glb_chunks<'a>(bytes: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), ParseError> {
     if bytes.len() < 12 {
         return Err(ParseError::InvalidHeader);
     }
@@ -1097,19 +1496,16 @@ pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, Pars
         Some(j) => j,
         None => return Err(ParseError::InvalidHeader),
     };
-    let doc = crate::json::parse_json(raw_json)?;
+    Ok((raw_json, bin_slice))
+}
 
-    if let Some(ext_req) = doc.obj_get(doc.root, b"extensionsRequired") {
-        if doc.arr_len(ext_req) > 0 {
-            return Err(ParseError::UnsupportedFormat);
-        }
-    }
-
-    let bvs = parse_buffer_views(&doc, bin_slice.len())?;
-    let accessors = parse_accessors(&doc)?;
-    let textures = parse_textures(&doc, bvs.as_slice(), bin_slice, threads)?;
-    let mut materials = parse_materials(&doc);
-
+fn extract_gltf_geometry(
+    doc: &JsonDoc<'_>,
+    bvs: &[BufferView],
+    accessors: &[Accessor],
+    buffers: &[BufferSlice<'_>],
+) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec4>, Vec<Triangle>, Vec<Material>), ParseError> {
+    let mut materials = parse_materials(doc);
     let mut positions: Vec<Vec3> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut tangents: Vec<Vec4> = Vec::new();
@@ -1176,7 +1572,7 @@ pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, Pars
             Some(id) => id,
             None => continue,
         };
-        let local = node_local_matrix(&doc, node_id);
+        let local = node_local_matrix(doc, node_id);
         let world = mat4_mul(&task.world, &local);
 
         if let Some(mi) = doc.obj_get(node_id, b"mesh").and_then(|v| doc.as_usize(v)) {
@@ -1188,10 +1584,10 @@ pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, Pars
                         while pi < pn {
                             if let Some(pid) = doc.arr_get(prims_arr, pi) {
                                 append_primitive(
-                                    &doc,
-                                    bvs.as_slice(),
-                                    accessors.as_slice(),
-                                    bin_slice,
+                                    doc,
+                                    bvs,
+                                    accessors,
+                                    buffers,
                                     pid,
                                     &world,
                                     &mut positions,
@@ -1229,7 +1625,19 @@ pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, Pars
     if positions.len() == 0 {
         return Err(ParseError::EmptyInput);
     }
+    Ok((positions, normals, tangents, triangles, materials))
+}
 
+fn finish_gltf_mesh(
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    tangents: Vec<Vec4>,
+    triangles: Vec<Triangle>,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
     // Re-validate invariant right before returning so `valid_mesh` is trivially discharged.
     if normals.len() != positions.len() {
         return Err(ParseError::MalformedData);
@@ -1261,6 +1669,61 @@ pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, Pars
         materials,
         textures,
     })
+}
+
+/// Parses a glTF 2.0 binary (`.glb`) file using up to `threads` workers for image decoding.
+pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    let (raw_json, bin_slice) = split_glb_chunks(bytes)?;
+    let doc = crate::json::parse_json(raw_json)?;
+
+    if let Some(ext_req) = doc.obj_get(doc.root, b"extensionsRequired") {
+        if doc.arr_len(ext_req) > 0 {
+            return Err(ParseError::UnsupportedFormat);
+        }
+    }
+
+    let mut buffers: Vec<BufferSlice<'_>> = Vec::with_capacity(1);
+    buffers.push(BufferSlice::Borrowed(bin_slice));
+    let bvs = parse_buffer_views(&doc, buffers.as_slice())?;
+    let accessors = parse_accessors(&doc)?;
+    let textures = parse_textures(&doc, bvs.as_slice(), bin_slice, threads)?;
+    let (positions, normals, tangents, triangles, materials) =
+        extract_gltf_geometry(&doc, bvs.as_slice(), accessors.as_slice(), buffers.as_slice())?;
+    finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures)
+}
+
+/// Parses an unpacked glTF 2.0 JSON (`.gltf`) file, resolving `data:...;base64,...` URIs and
+/// external relative `.bin`/image files under `base_dir`, decoding images across `threads` workers.
+#[unconfined]
+pub fn parse_gltf_with_options(
+    bytes: &[u8],
+    base_dir: Option<&str>,
+    threads: usize,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    if bytes.is_empty() {
+        return Err(ParseError::EmptyInput);
+    }
+    let doc = crate::json::parse_json(bytes)?;
+
+    if let Some(ext_req) = doc.obj_get(doc.root, b"extensionsRequired") {
+        if doc.arr_len(ext_req) > 0 {
+            return Err(ParseError::UnsupportedFormat);
+        }
+    }
+
+    let owned_buffers = load_gltf_buffers(&doc, base_dir)?;
+    let buffers = wrap_owned_buffers(owned_buffers.as_slice());
+    let bvs = parse_buffer_views(&doc, buffers.as_slice())?;
+    let accessors = parse_accessors(&doc)?;
+    let img_jobs = load_gltf_images(&doc, bvs.as_slice(), buffers.as_slice(), base_dir)?;
+    let textures = decode_and_build_textures(&doc, img_jobs, threads)?;
+    let (positions, normals, tangents, triangles, materials) =
+        extract_gltf_geometry(&doc, bvs.as_slice(), accessors.as_slice(), buffers.as_slice())?;
+    finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures)
 }
 
 /// Parses a glTF 2.0 binary (`.glb`) file with embedded textures and PBR materials.

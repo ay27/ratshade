@@ -22,6 +22,7 @@ pub(crate) const CODE_ME: [u8; 4] = [b'M', b'E', 0, 0];
 pub(crate) const CODE_MA: [u8; 4] = [b'M', b'A', 0, 0];
 pub(crate) const CODE_IM: [u8; 4] = [b'I', b'M', 0, 0];
 pub(crate) const CODE_NT: [u8; 4] = [b'N', b'T', 0, 0];
+pub(crate) const CODE_CA: [u8; 4] = [b'C', b'A', 0, 0];
 
 #[derive(Drop)]
 pub(crate) enum BlendBuf<'a> {

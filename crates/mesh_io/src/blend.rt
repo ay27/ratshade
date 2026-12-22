@@ -15,22 +15,38 @@ use std::fs;
 use std::thread;
 
 use crate::blend_sdna::{
-    BHeadBlock, BlendFile, CODE_IM, CODE_MA, CODE_ME, CODE_NT, CODE_OB, CODE_SC, decompress_blend,
-    parse_blend_file, read_cstr_slice, slice_eq,
+    BHeadBlock, BlendFile, CODE_CA, CODE_IM, CODE_MA, CODE_ME, CODE_NT, CODE_OB, CODE_SC,
+    decompress_blend, parse_blend_file, read_cstr_slice, slice_eq,
 };
 use crate::types::{
-    AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode,
-    compute_smooth_normals, default_material, f64_to_finite_f32, vec2_zero, vec3_default_up,
-    vec3_to_f64, vec3f64_cross, vec3f64_normalize_or, vec3f64_sub, vec4_zero,
+    AlphaMode, Material, Mesh, ParseError, SceneCamera, Texture, Triangle, Vec2, Vec3, Vec3f64,
+    Vec4, WrapMode, compute_smooth_normals, default_material, f64_to_finite_f32, vec2_zero,
+    vec3_default_up, vec3_to_f64, vec3_zero, vec3f64_cross, vec3f64_normalize_or, vec3f64_sub,
+    vec4_zero,
 };
 
 const MAX_DEPTH: usize = 64;
+const MAX_INSTANCE_DEPTH: usize = 8;
+const MAX_MESH_INSTANCES: usize = 4096;
 const OB_MESH: i64 = 1;
+const OB_DUPLICOLLECTION: i64 = 256;
 const RESTRICT_RENDER: i64 = 4;
 const COLL_HIDE_RENDER: i64 = 8;
 const MA_BM_CLIP: u8 = 3;
 const MA_BM_HASHED: u8 = 4;
 const LINK_MUTED: i64 = 128;
+
+const PI_F64: f64 = 3.14159265358979323846;
+const HALF_PI_F64: f64 = 1.57079632679489661923;
+const FRAC_PI_6_F64: f64 = 0.52359877559829887308;
+const TAN_PI_12_F64: f64 = 0.26794919243112270647;
+const SQRT_3_F64: f64 = 1.73205080756887729353;
+
+#[derive(Drop)]
+pub struct BlendScene {
+    pub mesh: Mesh,
+    pub camera: Option<SceneCamera>,
+}
 
 // CustomDataLayer types (Blender <=4.5)
 const CD_MVERT: i32 = 0;
@@ -112,6 +128,67 @@ fn f64_cos(x: f64) -> f64 {
 
 fn f64_sqrt(x: f64) -> f64 {
     if !x.is_finite() || x <= 0.0 { 0.0 } else { f64_or_zero(mn64(x).sqrt()) }
+}
+
+fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !x.is_finite() || x < lo {
+        lo
+    } else if x > hi {
+        hi
+    } else {
+        x
+    }
+}
+
+fn f64_clamp01(x: f64) -> f64 {
+    f64_clamp(x, 0.0, 1.0)
+}
+
+/// Pure total `atan(x)` via reciprocal + `pi/6` range reduction and degree-11 Taylor polynomial.
+fn f64_atan(x: f64) -> f64 {
+    if !x.is_finite() {
+        return 0.0;
+    }
+    let neg = x < 0.0;
+    let mut v = if neg { -x } else { x };
+    let mut inv = false;
+    if v > 1.0 {
+        v = f64_div(1.0, v);
+        inv = true;
+    }
+    let mut shifted = false;
+    if v > TAN_PI_12_F64 {
+        let num = f64_sub(f64_mul(v, SQRT_3_F64), 1.0);
+        let den = f64_add(SQRT_3_F64, v);
+        v = f64_div(num, den);
+        shifted = true;
+    }
+    let v2 = f64_mul(v, v);
+    let mut poly = f64_div(-1.0, 11.0);
+    poly = f64_add(f64_div(1.0, 9.0), f64_mul(poly, v2));
+    poly = f64_add(f64_div(-1.0, 7.0), f64_mul(poly, v2));
+    poly = f64_add(f64_div(1.0, 5.0), f64_mul(poly, v2));
+    poly = f64_add(f64_div(-1.0, 3.0), f64_mul(poly, v2));
+    poly = f64_add(1.0, f64_mul(poly, v2));
+    let mut ang = f64_mul(v, poly);
+    if shifted {
+        ang = f64_add(FRAC_PI_6_F64, ang);
+    }
+    if inv {
+        ang = f64_sub(HALF_PI_F64, ang);
+    }
+    if neg { -ang } else { ang }
+}
+
+fn mat4_translate(tx: f64, ty: f64, tz: f64) -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            tx,  ty,  tz,  1.0,
+        ],
+    }
 }
 
 fn mat4_identity() -> Mat4 {
@@ -383,20 +460,25 @@ fn collect_collection_objects(
     }
 }
 
-fn collect_scene_objects(bf: &BlendFile<'_>) -> Vec<usize> {
+fn collect_scene_objects_with_scene(bf: &BlendFile<'_>) -> (Vec<usize>, Option<usize>) {
     let mut out_obs: Vec<usize> = Vec::new();
     let mut visited_colls: Vec<u64> = Vec::new();
     let mut visited_obs: Vec<u64> = Vec::new();
+    let mut chosen_scene: Option<usize> = None;
 
     let mut i: usize = 0;
     while i < bf.blocks.len() {
         let blk = bf.blocks[i];
         if blk.code == CODE_SC {
+            if chosen_scene.is_none() {
+                chosen_scene = Some(i);
+            }
             let sb = bf.block_bytes(blk);
             let mc_ptr = bf.field_ptr(sb, 0, blk.sdna_nr, b"master_collection").unwrap_or(0);
             if mc_ptr != 0 {
                 collect_collection_objects(bf, mc_ptr, 0, &mut visited_colls, &mut visited_obs, &mut out_obs);
                 if !out_obs.is_empty() {
+                    chosen_scene = Some(i);
                     break;
                 }
             }
@@ -413,7 +495,128 @@ fn collect_scene_objects(bf: &BlendFile<'_>) -> Vec<usize> {
             i += 1;
         }
     }
-    out_obs
+    (out_obs, chosen_scene)
+}
+
+fn extract_scene_camera(
+    bf: &BlendFile<'_>,
+    preferred_scene: Option<usize>,
+    aspect: f32,
+) -> Option<SceneCamera> {
+    let mut sc_idx_opt: Option<usize> = None;
+    if let Some(si) = preferred_scene {
+        if let Some(blk) = bf.block_at(si) {
+            let sb = bf.block_bytes(blk);
+            if bf.field_ptr(sb, 0, blk.sdna_nr, b"camera").unwrap_or(0) != 0 {
+                sc_idx_opt = Some(si);
+            }
+        }
+    }
+    if sc_idx_opt.is_none() {
+        let mut i: usize = 0;
+        while i < bf.blocks.len() {
+            let blk = bf.blocks[i];
+            if blk.code == CODE_SC {
+                let sb = bf.block_bytes(blk);
+                if bf.field_ptr(sb, 0, blk.sdna_nr, b"camera").unwrap_or(0) != 0 {
+                    sc_idx_opt = Some(i);
+                    break;
+                }
+            }
+            i += 1;
+        }
+    }
+    let sc_idx = sc_idx_opt?;
+    let sc_blk = bf.block_at(sc_idx)?;
+    let sc_bytes = bf.block_bytes(sc_blk);
+    let cam_ptr = bf.field_ptr(sc_bytes, 0, sc_blk.sdna_nr, b"camera").unwrap_or(0);
+    let cam_ob_idx = bf.find_id_block_idx(cam_ptr, CODE_OB)?;
+    let cam_ob_blk = bf.block_at(cam_ob_idx)?;
+    let cam_ob_bytes = bf.block_bytes(cam_ob_blk);
+    let ca_ptr = bf.field_ptr(cam_ob_bytes, 0, cam_ob_blk.sdna_nr, b"data").unwrap_or(0);
+    let ca_idx = bf.find_id_block_idx(ca_ptr, CODE_CA)?;
+    let ca_blk = bf.block_at(ca_idx)?;
+    let cb = bf.block_bytes(ca_blk);
+    let cs = ca_blk.sdna_nr;
+
+    let world = object_world_matrix(bf, cam_ob_idx);
+    let eye_x = world.m[12];
+    let eye_y = world.m[13];
+    let eye_z = world.m[14];
+    let eye = Vec3 {
+        x: f64_to_finite_f32(eye_x)?,
+        y: f64_to_finite_f32(eye_y)?,
+        z: f64_to_finite_f32(eye_z)?,
+    };
+    let forward = vec3f64_normalize_or(
+        Vec3f64 {
+            x: -world.m[8],
+            y: -world.m[9],
+            z: -world.m[10],
+        },
+        Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+    );
+    let up = vec3f64_normalize_or(
+        Vec3f64 {
+            x: world.m[4],
+            y: world.m[5],
+            z: world.m[6],
+        },
+        vec3_default_up(),
+    );
+    let target = Vec3 {
+        x: f64_to_finite_f32(f64_add(eye_x, FloatCast::cast(forward.x)))?,
+        y: f64_to_finite_f32(f64_add(eye_y, FloatCast::cast(forward.y)))?,
+        z: f64_to_finite_f32(f64_add(eye_z, FloatCast::cast(forward.z)))?,
+    };
+
+    let raw_lens: f64 = FloatCast::cast(bf.field_f32(cb, 0, cs, b"lens").unwrap_or(50.0));
+    let lens = if raw_lens > 1.0e-4 && raw_lens.is_finite() { raw_lens } else { 50.0 };
+    let raw_sx: f64 = FloatCast::cast(bf.field_f32(cb, 0, cs, b"sensor_x").unwrap_or(36.0));
+    let sensor_x = if raw_sx > 1.0e-4 && raw_sx.is_finite() { raw_sx } else { 36.0 };
+    let raw_sy: f64 = FloatCast::cast(bf.field_f32(cb, 0, cs, b"sensor_y").unwrap_or(24.0));
+    let sensor_y = if raw_sy > 1.0e-4 && raw_sy.is_finite() { raw_sy } else { 24.0 };
+    let sensor_fit = bf.field_i64(cb, 0, cs, b"sensor_fit").unwrap_or(0);
+    let raw_near: f64 = FloatCast::cast(bf.field_f32(cb, 0, cs, b"clipsta").unwrap_or(0.1));
+    let near_64 = if raw_near > 1.0e-5 && raw_near.is_finite() { raw_near } else { 0.1 };
+    let raw_far: f64 = FloatCast::cast(bf.field_f32(cb, 0, cs, b"clipend").unwrap_or(1000.0));
+    let far_64 = if raw_far > near_64 && raw_far.is_finite() {
+        raw_far
+    } else {
+        f64_add(near_64, 1000.0)
+    };
+
+    let raw_aspect: f64 = FloatCast::cast(aspect);
+    let eff_aspect = if !raw_aspect.is_finite() || raw_aspect <= 0.0 {
+        1.0
+    } else {
+        f64_clamp(raw_aspect, 0.01, 100.0)
+    };
+
+    let two_lens = f64_mul(2.0, lens);
+    let tan_half_y = if sensor_fit == 2 {
+        f64_div(sensor_y, two_lens)
+    } else if sensor_fit == 1 {
+        f64_div(f64_div(sensor_x, two_lens), eff_aspect)
+    } else if eff_aspect >= 1.0 {
+        f64_div(f64_div(sensor_x, two_lens), eff_aspect)
+    } else {
+        f64_div(sensor_x, two_lens)
+    };
+
+    let fov_deg_64 = f64_clamp(
+        f64_mul(f64_mul(2.0, f64_atan(tan_half_y)), f64_div(180.0, PI_F64)),
+        5.0,
+        170.0,
+    );
+    Some(SceneCamera {
+        eye,
+        target,
+        up,
+        fov_y_deg: f64_to_finite_f32(fov_deg_64).unwrap_or(45.0),
+        near: f64_to_finite_f32(near_64).unwrap_or(0.1),
+        far: f64_to_finite_f32(far_64).unwrap_or(1000.0),
+    })
 }
 
 fn object_local_matrix(bf: &BlendFile<'_>, ob_blk: BHeadBlock) -> Mat4 {
@@ -883,6 +1086,73 @@ struct TexBind {
 }
 
 #[derive(Clone, Copy, Drop)]
+struct UvTransform {
+    loc_u: f32,
+    loc_v: f32,
+    rot_z: f32,
+    scale_u: f32,
+    scale_v: f32,
+    /// `0=POINT, 1=TEXTURE, 2=VECTOR, 3=NORMAL`
+    mapping_type: u8,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ColorStop {
+    pos: f32,
+    r: f32,
+    g: f32,
+    b: f32,
+    a: f32,
+}
+
+#[derive(Drop)]
+struct ColorBandData {
+    stops: Vec<ColorStop>,
+}
+
+impl ColorBandData {
+    fn empty() -> ColorBandData {
+        ColorBandData { stops: Vec::new() }
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+enum ColorOp {
+    None,
+    HueSat { hue: f32, sat: f32, val: f32, fac: f32 },
+    BrightContrast { bright: f32, contrast: f32 },
+    ValToRgb { band_idx: usize },
+}
+
+#[derive(Clone, Copy, Drop)]
+struct TraceResult {
+    bind: Option<TexBind>,
+    const_color: Option<Vec4>,
+    uv_transform: Option<UvTransform>,
+    ops: [ColorOp; 4],
+    op_len: usize,
+}
+
+impl TraceResult {
+    fn empty() -> TraceResult {
+        TraceResult {
+            bind: None,
+            const_color: None,
+            uv_transform: None,
+            ops: [ColorOp::None, ColorOp::None, ColorOp::None, ColorOp::None],
+            op_len: 0,
+        }
+    }
+}
+
+fn push_color_op(ops: &mut [ColorOp; 4], op_len: &mut usize, op: ColorOp) {
+    if *op_len < 4 {
+        ops[*op_len] = op;
+        *op_len += 1;
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
 struct BlendMatDesc {
     base_color_factor: Vec4,
     metallic_factor: f32,
@@ -897,6 +1167,9 @@ struct BlendMatDesc {
     occlusion_bind: Option<TexBind>,
     normal_bind: Option<TexBind>,
     emissive_bind: Option<TexBind>,
+    uv_transform: Option<UvTransform>,
+    base_color_ops: [ColorOp; 4],
+    base_color_op_len: usize,
 }
 
 impl BlendMatDesc {
@@ -915,6 +1188,9 @@ impl BlendMatDesc {
             occlusion_bind: None,
             normal_bind: None,
             emissive_bind: None,
+            uv_transform: None,
+            base_color_ops: [ColorOp::None, ColorOp::None, ColorOp::None, ColorOp::None],
+            base_color_op_len: 0,
         }
     }
 }
@@ -924,6 +1200,7 @@ struct BNodeInfo<'a> {
     ptr: u64,
     idname: &'a [u8],
     img_ptr: u64,
+    storage_ptr: u64,
     inputs_first: u64,
     blk_idx: usize,
 }
@@ -1008,6 +1285,25 @@ fn read_socket_rgba(bf: &BlendFile<'_>, ma_idx: usize, node: BNodeInfo<'_>, sock
     })
 }
 
+fn read_socket_vec3(bf: &BlendFile<'_>, ma_idx: usize, node: BNodeInfo<'_>, sock_id: &[u8]) -> Option<Vec3> {
+    let (dvb, _) = find_socket_default_value(bf, ma_idx, node, sock_id)?;
+    let bytes = bf.block_bytes(dvb);
+    if let Some(vs) = bf.find_struct(b"bNodeSocketValueVector") {
+        let s = if dvb.sdna_nr > 0 { dvb.sdna_nr } else { vs };
+        if let Some(v) = bf.field_vec3(bytes, 0, s, b"value") {
+            return Some(v);
+        }
+    }
+    if bytes.len() < 12 {
+        return None;
+    }
+    Some(Vec3 {
+        x: bf.read_f32(bytes, 0)?,
+        y: bf.read_f32(bytes, 4)?,
+        z: bf.read_f32(bytes, 8)?,
+    })
+}
+
 fn read_socket_float(bf: &BlendFile<'_>, ma_idx: usize, node: BNodeInfo<'_>, sock_id: &[u8]) -> Option<f32> {
     let (dvb, _) = find_socket_default_value(bf, ma_idx, node, sock_id)?;
     let bytes = bf.block_bytes(dvb);
@@ -1060,11 +1356,13 @@ fn parse_nodetree_graph<'a>(
         let ns = if nb.sdna_nr > 0 { nb.sdna_nr } else { bn_s };
         let idname = bf.field_cstr(nbytes, 0, ns, b"idname");
         let img_ptr = bf.field_ptr(nbytes, 0, ns, b"id").unwrap_or(0);
+        let storage_ptr = bf.field_ptr(nbytes, 0, ns, b"storage").unwrap_or(0);
         let inputs_first = bf.field_listbase_first(nbytes, 0, ns, b"inputs").unwrap_or(0);
         nodes.push(BNodeInfo {
             ptr: np,
             idname,
             img_ptr,
+            storage_ptr,
             inputs_first,
             blk_idx: owner_idx,
         });
@@ -1104,39 +1402,182 @@ fn parse_nodetree_graph<'a>(
     (nodes, links)
 }
 
-fn trace_tex_input_inner<'a>(
+fn read_mapping_transform(bf: &BlendFile<'_>, node: BNodeInfo<'_>) -> UvTransform {
+    let mut loc = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let mut rot = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let mut scale = Vec3 { x: 1.0, y: 1.0, z: 1.0 };
+    let mut mtype: u8 = 0;
+
+    if node.storage_ptr != 0 {
+        if let Some(sb) = bf.find_data_block_scoped(node.blk_idx, node.storage_ptr) {
+            let sbytes = bf.block_bytes(sb);
+            let tm_opt = if sb.sdna_nr > 0 {
+                Some(sb.sdna_nr)
+            } else {
+                bf.find_struct(b"TexMapping")
+            };
+            if let Some(tm_s) = tm_opt {
+                if let Some(v) = bf.field_vec3(sbytes, 0, tm_s, b"loc") {
+                    loc = v;
+                }
+                if let Some(v) = bf.field_vec3(sbytes, 0, tm_s, b"rot") {
+                    rot = v;
+                }
+                if let Some(v) = bf.field_vec3(sbytes, 0, tm_s, b"size") {
+                    scale = v;
+                }
+                if let Some(t) = bf.field_i64(sbytes, 0, tm_s, b"type") {
+                    if t >= 0 && t <= 3 {
+                        mtype = t as u8;
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(v) = read_socket_vec3(bf, node.blk_idx, node, b"Location") {
+        loc = v;
+    }
+    if let Some(v) = read_socket_vec3(bf, node.blk_idx, node, b"Rotation") {
+        rot = v;
+    }
+    if let Some(v) = read_socket_vec3(bf, node.blk_idx, node, b"Scale") {
+        scale = v;
+    }
+
+    UvTransform {
+        loc_u: loc.x,
+        loc_v: loc.y,
+        rot_z: rot.z,
+        scale_u: scale.x,
+        scale_v: scale.y,
+        mapping_type: mtype,
+    }
+}
+
+fn apply_uv_transform(u_f32: f32, v_bl_f32: f32, tf: UvTransform) -> (f64, f64) {
+    let u: f64 = FloatCast::cast(u_f32);
+    let v: f64 = FloatCast::cast(v_bl_f32);
+    let lu: f64 = FloatCast::cast(tf.loc_u);
+    let lv: f64 = FloatCast::cast(tf.loc_v);
+    let rz: f64 = FloatCast::cast(tf.rot_z);
+    let su: f64 = FloatCast::cast(tf.scale_u);
+    let sv: f64 = FloatCast::cast(tf.scale_v);
+    if tf.mapping_type == 1 {
+        // TEXTURE: inverse translate -> inverse rotate Z -> inverse scale
+        let du = f64_sub(u, lu);
+        let dv = f64_sub(v, lv);
+        let c = f64_cos(-rz);
+        let s = f64_sin(-rz);
+        let ru = f64_sub(f64_mul(du, c), f64_mul(dv, s));
+        let rv = f64_add(f64_mul(du, s), f64_mul(dv, c));
+        let osu = if su.abs() > 1.0e-8 { f64_div(ru, su) } else { ru };
+        let osv = if sv.abs() > 1.0e-8 { f64_div(rv, sv) } else { rv };
+        (osu, osv)
+    } else if tf.mapping_type == 3 {
+        // NORMAL: inverse scale -> rotate Z (no translation)
+        let osu = if su.abs() > 1.0e-8 { f64_div(u, su) } else { u };
+        let osv = if sv.abs() > 1.0e-8 { f64_div(v, sv) } else { v };
+        let c = f64_cos(rz);
+        let s = f64_sin(rz);
+        (
+            f64_sub(f64_mul(osu, c), f64_mul(osv, s)),
+            f64_add(f64_mul(osu, s), f64_mul(osv, c)),
+        )
+    } else {
+        // POINT (0) and VECTOR (2): scale -> rotate Z (-> translate for POINT)
+        let scu = f64_mul(u, su);
+        let scv = f64_mul(v, sv);
+        let c = f64_cos(rz);
+        let s = f64_sin(rz);
+        let ru = f64_sub(f64_mul(scu, c), f64_mul(scv, s));
+        let rv = f64_add(f64_mul(scu, s), f64_mul(scv, c));
+        if tf.mapping_type == 2 {
+            (ru, rv)
+        } else {
+            (f64_add(ru, lu), f64_add(rv, lv))
+        }
+    }
+}
+
+fn read_color_band(bf: &BlendFile<'_>, node: BNodeInfo<'_>) -> ColorBandData {
+    let mut out = ColorBandData::empty();
+    if node.storage_ptr == 0 {
+        return out;
+    }
+    let sb = match bf.find_data_block_scoped(node.blk_idx, node.storage_ptr) {
+        Some(b) => b,
+        None => return out,
+    };
+    let sbytes = bf.block_bytes(sb);
+    let cb_s = if sb.sdna_nr > 0 {
+        sb.sdna_nr
+    } else {
+        match bf.find_struct(b"ColorBand") {
+            Some(s) => s,
+            None => return out,
+        }
+    };
+    let cbd_s = match bf.find_struct(b"CBData") {
+        Some(s) => s,
+        None => return out,
+    };
+    let cbd_sz = bf.struct_size(cbd_s);
+    if cbd_sz == 0 {
+        return out;
+    }
+    let data_f = match bf.field(cb_s, b"data") {
+        Some(f) => f,
+        None => return out,
+    };
+    let tot_i = bf.field_i64(sbytes, 0, cb_s, b"tot").unwrap_or(0);
+    if tot_i <= 0 {
+        return out;
+    }
+    let count = if tot_i > 32 { 32 } else { tot_i as usize };
+    let mut i: usize = 0;
+    while i < count {
+        let base = match i.checked_mul(cbd_sz).and_then(|o| data_f.offset.checked_add(o)) {
+            Some(v) if v <= sbytes.len() && sbytes.len() - v >= cbd_sz => v,
+            _ => break,
+        };
+        let r = bf.field_f32(sbytes, base, cbd_s, b"r").unwrap_or(0.0);
+        let g = bf.field_f32(sbytes, base, cbd_s, b"g").unwrap_or(0.0);
+        let b = bf.field_f32(sbytes, base, cbd_s, b"b").unwrap_or(0.0);
+        let a = bf.field_f32(sbytes, base, cbd_s, b"a").unwrap_or(1.0);
+        let pos = bf.field_f32(sbytes, base, cbd_s, b"pos").unwrap_or(0.0);
+        out.stops.push(ColorStop { pos, r, g, b, a });
+        i += 1;
+    }
+    out
+}
+
+fn trace_uv_transform<'a>(
     bf: &BlendFile<'a>,
     nodes: &[BNodeInfo<'a>],
     links: &[BLinkInfo<'a>],
     from_node_ptr: u64,
     from_sock_id: &[u8],
     outer: Option<(&[BNodeInfo<'a>], &[BLinkInfo<'a>], u64)>,
-    img_ptrs: &mut Vec<u64>,
     depth: usize,
-) -> Option<TexBind> {
-    if depth > 16 || from_node_ptr == 0 {
+) -> Option<UvTransform> {
+    if depth > 8 || from_node_ptr == 0 {
         return None;
     }
     let node = find_node(nodes, from_node_ptr)?;
-    if slice_eq(node.idname, b"ShaderNodeTexImage") {
-        if node.img_ptr != 0 {
-            let id = register_image_ptr(img_ptrs, node.img_ptr);
-            let ch: u8 = if slice_eq(from_sock_id, b"Alpha") { 3 } else { 4 };
-            return Some(TexBind { img_id: id, channel: ch });
-        }
-        return None;
+    if slice_eq(node.idname, b"ShaderNodeMapping") {
+        return Some(read_mapping_transform(bf, node));
     }
     if slice_eq(node.idname, b"NodeGroupInput") {
         if let Some((o_nodes, o_links, g_ptr)) = outer {
             let in_lk = find_link_to(o_links, g_ptr, from_sock_id)?;
-            return trace_tex_input_inner(
+            return trace_uv_transform(
                 bf,
                 o_nodes,
                 o_links,
                 in_lk.from_node,
                 in_lk.from_sock_id,
                 None,
-                img_ptrs,
                 depth + 1,
             );
         }
@@ -1151,7 +1592,94 @@ fn trace_tex_input_inner<'a>(
             let gnd = g_nodes[gi];
             if slice_eq(gnd.idname, b"NodeGroupOutput") {
                 if let Some(olk) = find_link_to(g_links.as_slice(), gnd.ptr, from_sock_id) {
-                    if let Some(tb) = trace_tex_input_inner(
+                    if let Some(tf) = trace_uv_transform(
+                        bf,
+                        g_nodes.as_slice(),
+                        g_links.as_slice(),
+                        olk.from_node,
+                        olk.from_sock_id,
+                        Some((nodes, links, node.ptr)),
+                        depth + 1,
+                    ) {
+                        return Some(tf);
+                    }
+                }
+            }
+            gi += 1;
+        }
+    }
+    None
+}
+
+fn trace_tex_input_full<'a>(
+    bf: &BlendFile<'a>,
+    nodes: &[BNodeInfo<'a>],
+    links: &[BLinkInfo<'a>],
+    from_node_ptr: u64,
+    from_sock_id: &[u8],
+    outer: Option<(&[BNodeInfo<'a>], &[BLinkInfo<'a>], u64)>,
+    img_ptrs: &mut Vec<u64>,
+    color_bands: &mut Vec<ColorBandData>,
+    depth: usize,
+) -> TraceResult {
+    if depth > 16 || from_node_ptr == 0 {
+        return TraceResult::empty();
+    }
+    let node = match find_node(nodes, from_node_ptr) {
+        Some(n) => n,
+        None => return TraceResult::empty(),
+    };
+    if slice_eq(node.idname, b"ShaderNodeTexImage") {
+        let uv_tf = find_link_to(links, node.ptr, b"Vector").and_then(|vlk| {
+            trace_uv_transform(bf, nodes, links, vlk.from_node, vlk.from_sock_id, outer, 0)
+        });
+        if node.img_ptr != 0 {
+            let id = register_image_ptr(img_ptrs, node.img_ptr);
+            let ch: u8 = if slice_eq(from_sock_id, b"Alpha") { 3 } else { 4 };
+            return TraceResult {
+                bind: Some(TexBind { img_id: id, channel: ch }),
+                const_color: None,
+                uv_transform: uv_tf,
+                ops: [ColorOp::None, ColorOp::None, ColorOp::None, ColorOp::None],
+                op_len: 0,
+            };
+        }
+        return TraceResult::empty();
+    }
+    if slice_eq(node.idname, b"NodeGroupInput") {
+        if let Some((o_nodes, o_links, g_ptr)) = outer {
+            if let Some(in_lk) = find_link_to(o_links, g_ptr, from_sock_id) {
+                return trace_tex_input_full(
+                    bf,
+                    o_nodes,
+                    o_links,
+                    in_lk.from_node,
+                    in_lk.from_sock_id,
+                    None,
+                    img_ptrs,
+                    color_bands,
+                    depth + 1,
+                );
+            }
+        }
+        return TraceResult::empty();
+    }
+    if slice_eq(node.idname, b"ShaderNodeGroup") {
+        let nt_idx = match bf.find_id_block_idx(node.img_ptr, CODE_NT) {
+            Some(i) => i,
+            None => return TraceResult::empty(),
+        };
+        let nt_blk = match bf.block_at(nt_idx) {
+            Some(b) => b,
+            None => return TraceResult::empty(),
+        };
+        let (g_nodes, g_links) = parse_nodetree_graph(bf, nt_idx, nt_blk);
+        let mut gi: usize = 0;
+        while gi < g_nodes.len() {
+            let gnd = g_nodes[gi];
+            if slice_eq(gnd.idname, b"NodeGroupOutput") {
+                if let Some(olk) = find_link_to(g_links.as_slice(), gnd.ptr, from_sock_id) {
+                    let res = trace_tex_input_full(
                         bf,
                         g_nodes.as_slice(),
                         g_links.as_slice(),
@@ -1159,15 +1687,103 @@ fn trace_tex_input_inner<'a>(
                         olk.from_sock_id,
                         Some((nodes, links, node.ptr)),
                         img_ptrs,
+                        color_bands,
                         depth + 1,
-                    ) {
-                        return Some(tb);
+                    );
+                    if res.bind.is_some() || res.op_len > 0 {
+                        return res;
                     }
                 }
             }
             gi += 1;
         }
-        return None;
+        return TraceResult::empty();
+    }
+    if slice_eq(node.idname, b"ShaderNodeHueSaturation") {
+        let hue = read_socket_float(bf, node.blk_idx, node, b"Hue").unwrap_or(0.5);
+        let sat = read_socket_float(bf, node.blk_idx, node, b"Saturation").unwrap_or(1.0);
+        let val = read_socket_float(bf, node.blk_idx, node, b"Value").unwrap_or(1.0);
+        let fac = read_socket_float(bf, node.blk_idx, node, b"Fac").unwrap_or(1.0);
+        let op = ColorOp::HueSat { hue, sat, val, fac };
+        if let Some(lk) = find_link_to(links, node.ptr, b"Color") {
+            let mut res = trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
+            if res.bind.is_some() || res.const_color.is_some() {
+                push_color_op(&mut res.ops, &mut res.op_len, op);
+                return res;
+            }
+        }
+        let col = read_socket_rgba(bf, node.blk_idx, node, b"Color")
+            .unwrap_or(Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 });
+        let mut res = TraceResult::empty();
+        res.const_color = Some(col);
+        push_color_op(&mut res.ops, &mut res.op_len, op);
+        return res;
+    }
+    if slice_eq(node.idname, b"ShaderNodeBrightContrast") {
+        let bright = read_socket_float(bf, node.blk_idx, node, b"Bright").unwrap_or(0.0);
+        let contrast = read_socket_float(bf, node.blk_idx, node, b"Contrast").unwrap_or(0.0);
+        let op = ColorOp::BrightContrast { bright, contrast };
+        if let Some(lk) = find_link_to(links, node.ptr, b"Color") {
+            let mut res = trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
+            if res.bind.is_some() || res.const_color.is_some() {
+                push_color_op(&mut res.ops, &mut res.op_len, op);
+                return res;
+            }
+        }
+        let col = read_socket_rgba(bf, node.blk_idx, node, b"Color")
+            .unwrap_or(Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 });
+        let mut res = TraceResult::empty();
+        res.const_color = Some(col);
+        push_color_op(&mut res.ops, &mut res.op_len, op);
+        return res;
+    }
+    if slice_eq(node.idname, b"ShaderNodeValToRGB") {
+        let band = read_color_band(bf, node);
+        let band_idx = color_bands.len();
+        color_bands.push(band);
+        let op = ColorOp::ValToRgb { band_idx };
+        if let Some(lk) = find_link_to(links, node.ptr, b"Fac") {
+            let mut res = trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
+            if res.bind.is_some() || res.const_color.is_some() {
+                push_color_op(&mut res.ops, &mut res.op_len, op);
+                return res;
+            }
+        }
+        let fac = read_socket_float(bf, node.blk_idx, node, b"Fac").unwrap_or(0.5);
+        let mut res = TraceResult::empty();
+        res.const_color = Some(Vec4 { x: fac, y: fac, z: fac, w: 1.0 });
+        push_color_op(&mut res.ops, &mut res.op_len, op);
+        return res;
     }
     if slice_eq(node.idname, b"ShaderNodeSeparateColor") || slice_eq(node.idname, b"ShaderNodeSeparateRGB") {
         let ch: u8 = if slice_eq(from_sock_id, b"Red") || slice_eq(from_sock_id, b"R") {
@@ -1177,40 +1793,104 @@ fn trace_tex_input_inner<'a>(
         } else if slice_eq(from_sock_id, b"Blue") || slice_eq(from_sock_id, b"B") {
             2
         } else {
-            return None;
+            return TraceResult::empty();
         };
-        let in_lk = find_link_to(links, node.ptr, b"Color")
-            .or_else(|| find_link_to(links, node.ptr, b"Image"))?;
-        let base = trace_tex_input_inner(bf, nodes, links, in_lk.from_node, in_lk.from_sock_id, outer, img_ptrs, depth + 1)?;
-        return Some(TexBind { img_id: base.img_id, channel: ch });
+        let in_lk = match find_link_to(links, node.ptr, b"Color")
+            .or_else(|| find_link_to(links, node.ptr, b"Image"))
+        {
+            Some(l) => l,
+            None => return TraceResult::empty(),
+        };
+        let mut res = trace_tex_input_full(
+            bf,
+            nodes,
+            links,
+            in_lk.from_node,
+            in_lk.from_sock_id,
+            outer,
+            img_ptrs,
+            color_bands,
+            depth + 1,
+        );
+        if let Some(b) = res.bind {
+            res.bind = Some(TexBind { img_id: b.img_id, channel: ch });
+        }
+        return res;
     }
     if slice_eq(node.idname, b"ShaderNodeCombineColor") || slice_eq(node.idname, b"ShaderNodeCombineRGB") {
-        let in_lk = find_link_to(links, node.ptr, b"Red")
+        let in_lk = match find_link_to(links, node.ptr, b"Red")
             .or_else(|| find_link_to(links, node.ptr, b"R"))
             .or_else(|| find_link_to(links, node.ptr, b"Green"))
             .or_else(|| find_link_to(links, node.ptr, b"G"))
             .or_else(|| find_link_to(links, node.ptr, b"Blue"))
-            .or_else(|| find_link_to(links, node.ptr, b"B"))?;
-        let base = trace_tex_input_inner(bf, nodes, links, in_lk.from_node, in_lk.from_sock_id, outer, img_ptrs, depth + 1)?;
-        return Some(TexBind { img_id: base.img_id, channel: 4 });
+            .or_else(|| find_link_to(links, node.ptr, b"B"))
+        {
+            Some(l) => l,
+            None => return TraceResult::empty(),
+        };
+        let mut res = trace_tex_input_full(
+            bf,
+            nodes,
+            links,
+            in_lk.from_node,
+            in_lk.from_sock_id,
+            outer,
+            img_ptrs,
+            color_bands,
+            depth + 1,
+        );
+        if let Some(b) = res.bind {
+            res.bind = Some(TexBind { img_id: b.img_id, channel: 4 });
+        }
+        return res;
     }
     if slice_eq(node.idname, b"ShaderNodeNormalMap") {
         if let Some(lk) = find_link_to(links, node.ptr, b"Color") {
-            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
+            return trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
         }
     }
     if slice_eq(node.idname, b"ShaderNodeMix") || slice_eq(node.idname, b"ShaderNodeMixRGB") {
         let a_lk = find_link_to(links, node.ptr, b"A_Color")
             .or_else(|| find_link_to(links, node.ptr, b"Color1"));
         if let Some(lk) = a_lk {
-            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
+            return trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
         }
     }
     if slice_eq(node.idname, b"ShaderNodeVectorMath") {
         if let Some(lk) = find_link_to(links, node.ptr, b"Vector")
             .or_else(|| find_link_to(links, node.ptr, b"Vector_001"))
         {
-            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
+            return trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
         }
     }
     if slice_eq(node.idname, b"ShaderNodeMath") || slice_eq(node.idname, b"ShaderNodeInvert") {
@@ -1218,10 +1898,20 @@ fn trace_tex_input_inner<'a>(
             .or_else(|| find_link_to(links, node.ptr, b"Value_001"))
             .or_else(|| find_link_to(links, node.ptr, b"Color"))
         {
-            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
+            return trace_tex_input_full(
+                bf,
+                nodes,
+                links,
+                lk.from_node,
+                lk.from_sock_id,
+                outer,
+                img_ptrs,
+                color_bands,
+                depth + 1,
+            );
         }
     }
-    None
+    TraceResult::empty()
 }
 
 fn trace_tex_input<'a>(
@@ -1231,15 +1921,264 @@ fn trace_tex_input<'a>(
     from_node_ptr: u64,
     from_sock_id: &[u8],
     img_ptrs: &mut Vec<u64>,
+    color_bands: &mut Vec<ColorBandData>,
     depth: usize,
 ) -> Option<TexBind> {
-    trace_tex_input_inner(bf, nodes, links, from_node_ptr, from_sock_id, None, img_ptrs, depth)
+    trace_tex_input_full(
+        bf,
+        nodes,
+        links,
+        from_node_ptr,
+        from_sock_id,
+        None,
+        img_ptrs,
+        color_bands,
+        depth,
+    )
+    .bind
+}
+
+fn luminance_f64(r: f64, g: f64, b: f64) -> f64 {
+    f64_add(
+        f64_add(f64_mul(r, 0.2126), f64_mul(g, 0.7152)),
+        f64_mul(b, 0.0722),
+    )
+}
+
+fn apply_hue_sat_rgb(
+    r_in: f64,
+    g_in: f64,
+    b_in: f64,
+    hue: f32,
+    sat: f32,
+    val: f32,
+    fac: f32,
+) -> (f64, f64, f64) {
+    let r = f64_clamp01(r_in);
+    let g = f64_clamp01(g_in);
+    let b = f64_clamp01(b_in);
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let delta = f64_sub(max_c, min_c);
+    let mut h: f64 = 0.0;
+    if delta > 1.0e-8 {
+        if max_c == r {
+            h = f64_div(f64_div(f64_sub(g, b), delta), 6.0);
+            if h < 0.0 {
+                h = f64_add(h, 1.0);
+            }
+        } else if max_c == g {
+            h = f64_div(f64_add(2.0, f64_div(f64_sub(b, r), delta)), 6.0);
+        } else {
+            h = f64_div(f64_add(4.0, f64_div(f64_sub(r, g), delta)), 6.0);
+        }
+    }
+    let s = if max_c > 1.0e-8 { f64_div(delta, max_c) } else { 0.0 };
+    let v = max_c;
+
+    let hue_d: f64 = FloatCast::cast(hue);
+    let hue_shift = if hue_d.is_finite() { hue_d } else { 0.5 };
+    let mut h2 = f64_add(h, f64_add(hue_shift, 0.5));
+    let mut guard: usize = 0;
+    while h2 < 0.0 && guard < 16 {
+        h2 = f64_add(h2, 1.0);
+        guard += 1;
+    }
+    guard = 0;
+    while h2 >= 1.0 && guard < 16 {
+        h2 = f64_sub(h2, 1.0);
+        guard += 1;
+    }
+    if h2 < 0.0 || h2 >= 1.0 {
+        h2 = 0.0;
+    }
+    let s2 = f64_clamp01(f64_mul(s, FloatCast::cast(sat)));
+    let v2 = f64_clamp01(f64_mul(v, FloatCast::cast(val)));
+
+    let h6 = f64_mul(h2, 6.0);
+    let (sr, sg, sb) = if h6 < 1.0 {
+        let f = h6;
+        let p = f64_mul(v2, f64_sub(1.0, s2));
+        let t = f64_mul(v2, f64_sub(1.0, f64_mul(f64_sub(1.0, f), s2)));
+        (v2, t, p)
+    } else if h6 < 2.0 {
+        let f = f64_sub(h6, 1.0);
+        let p = f64_mul(v2, f64_sub(1.0, s2));
+        let q = f64_mul(v2, f64_sub(1.0, f64_mul(f, s2)));
+        (q, v2, p)
+    } else if h6 < 3.0 {
+        let f = f64_sub(h6, 2.0);
+        let p = f64_mul(v2, f64_sub(1.0, s2));
+        let t = f64_mul(v2, f64_sub(1.0, f64_mul(f64_sub(1.0, f), s2)));
+        (p, v2, t)
+    } else if h6 < 4.0 {
+        let f = f64_sub(h6, 3.0);
+        let p = f64_mul(v2, f64_sub(1.0, s2));
+        let q = f64_mul(v2, f64_sub(1.0, f64_mul(f, s2)));
+        (p, q, v2)
+    } else if h6 < 5.0 {
+        let f = f64_sub(h6, 4.0);
+        let p = f64_mul(v2, f64_sub(1.0, s2));
+        let t = f64_mul(v2, f64_sub(1.0, f64_mul(f64_sub(1.0, f), s2)));
+        (t, p, v2)
+    } else {
+        let f = f64_sub(h6, 5.0);
+        let p = f64_mul(v2, f64_sub(1.0, s2));
+        let q = f64_mul(v2, f64_sub(1.0, f64_mul(f, s2)));
+        (v2, p, q)
+    };
+
+    let f_mix = f64_clamp01(FloatCast::cast(fac));
+    let inv_f = f64_sub(1.0, f_mix);
+    (
+        f64_clamp01(f64_add(f64_mul(r, inv_f), f64_mul(sr, f_mix))),
+        f64_clamp01(f64_add(f64_mul(g, inv_f), f64_mul(sg, f_mix))),
+        f64_clamp01(f64_add(f64_mul(b, inv_f), f64_mul(sb, f_mix))),
+    )
+}
+
+fn apply_bright_contrast_rgb(
+    r: f64,
+    g: f64,
+    b: f64,
+    bright: f32,
+    contrast: f32,
+) -> (f64, f64, f64) {
+    let br: f64 = FloatCast::cast(bright);
+    let ct: f64 = f64_add(1.0, FloatCast::cast(contrast));
+    let or = f64_clamp01(f64_add(f64_add(f64_mul(f64_sub(r, 0.5), ct), 0.5), br));
+    let og = f64_clamp01(f64_add(f64_add(f64_mul(f64_sub(g, 0.5), ct), 0.5), br));
+    let ob = f64_clamp01(f64_add(f64_add(f64_mul(f64_sub(b, 0.5), ct), 0.5), br));
+    (or, og, ob)
+}
+
+fn eval_color_band(band: &ColorBandData, t_raw: f64) -> (f64, f64, f64, f64) {
+    let t = f64_clamp01(t_raw);
+    if band.stops.is_empty() {
+        return (t, t, t, 1.0);
+    }
+    let count = if band.stops.len() > 32 { 32 } else { band.stops.len() };
+    let mut lo_idx: Option<usize> = None;
+    let mut lo_pos: f64 = -1.0;
+    let mut hi_idx: Option<usize> = None;
+    let mut hi_pos: f64 = 2.0;
+    let mut min_idx: usize = 0;
+    let mut min_pos: f64 = FloatCast::cast(band.stops[0].pos);
+    let mut max_idx: usize = 0;
+    let mut max_pos: f64 = min_pos;
+
+    let mut i: usize = 0;
+    while i < count {
+        let p: f64 = FloatCast::cast(band.stops[i].pos);
+        if p < min_pos {
+            min_pos = p;
+            min_idx = i;
+        }
+        if p > max_pos {
+            max_pos = p;
+            max_idx = i;
+        }
+        if p <= t && (lo_idx.is_none() || p >= lo_pos) {
+            lo_pos = p;
+            lo_idx = Some(i);
+        }
+        if p >= t && (hi_idx.is_none() || p <= hi_pos) {
+            hi_pos = p;
+            hi_idx = Some(i);
+        }
+        i += 1;
+    }
+
+    let (i0, i1) = match (lo_idx, hi_idx) {
+        (Some(a), Some(b)) => (a, b),
+        (None, Some(_)) => (min_idx, min_idx),
+        (Some(_), None) => (max_idx, max_idx),
+        (None, None) => (0, 0),
+    };
+    if i0 >= band.stops.len() || i1 >= band.stops.len() {
+        return (t, t, t, 1.0);
+    }
+    let s0 = band.stops[i0];
+    let s1 = band.stops[i1];
+    let p0: f64 = FloatCast::cast(s0.pos);
+    let p1: f64 = FloatCast::cast(s1.pos);
+    let span = f64_sub(p1, p0);
+    if i0 == i1 || span < 1.0e-8 {
+        return (
+            f64_clamp01(FloatCast::cast(s0.r)),
+            f64_clamp01(FloatCast::cast(s0.g)),
+            f64_clamp01(FloatCast::cast(s0.b)),
+            f64_clamp01(FloatCast::cast(s0.a)),
+        );
+    }
+    let f = f64_clamp01(f64_div(f64_sub(t, p0), span));
+    let inv = f64_sub(1.0, f);
+    (
+        f64_clamp01(f64_add(f64_mul(FloatCast::cast(s0.r), inv), f64_mul(FloatCast::cast(s1.r), f))),
+        f64_clamp01(f64_add(f64_mul(FloatCast::cast(s0.g), inv), f64_mul(FloatCast::cast(s1.g), f))),
+        f64_clamp01(f64_add(f64_mul(FloatCast::cast(s0.b), inv), f64_mul(FloatCast::cast(s1.b), f))),
+        f64_clamp01(f64_add(f64_mul(FloatCast::cast(s0.a), inv), f64_mul(FloatCast::cast(s1.a), f))),
+    )
+}
+
+fn apply_color_ops_rgba(
+    mut r: f64,
+    mut g: f64,
+    mut b: f64,
+    mut a: f64,
+    initial_ch: u8,
+    ops: &[ColorOp; 4],
+    op_len: usize,
+    color_bands: &[ColorBandData],
+) -> (f64, f64, f64, f64) {
+    let limit = if op_len > 4 { 4 } else { op_len };
+    let mut k: usize = 0;
+    while k < limit {
+        match ops[k] {
+            ColorOp::None => {}
+            ColorOp::HueSat { hue, sat, val, fac } => {
+                let (nr, ng, nb) = apply_hue_sat_rgb(r, g, b, hue, sat, val, fac);
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+            ColorOp::BrightContrast { bright, contrast } => {
+                let (nr, ng, nb) = apply_bright_contrast_rgb(r, g, b, bright, contrast);
+                r = nr;
+                g = ng;
+                b = nb;
+            }
+            ColorOp::ValToRgb { band_idx } => {
+                let t = if k == 0 {
+                    match initial_ch {
+                        0 => r,
+                        1 => g,
+                        2 => b,
+                        3 => a,
+                        _ => luminance_f64(r, g, b),
+                    }
+                } else {
+                    luminance_f64(r, g, b)
+                };
+                if band_idx < color_bands.len() {
+                    let (nr, ng, nb, na) = eval_color_band(&color_bands[band_idx], t);
+                    r = nr;
+                    g = ng;
+                    b = nb;
+                    a = na;
+                }
+            }
+        }
+        k += 1;
+    }
+    (r, g, b, a)
 }
 
 fn parse_material_desc<'a>(
     bf: &BlendFile<'a>,
     ma_idx: usize,
     img_ptrs: &mut Vec<u64>,
+    color_bands: &mut Vec<ColorBandData>,
 ) -> BlendMatDesc {
     let mut desc = BlendMatDesc::default_desc();
     let ma_blk = match bf.block_at(ma_idx) {
@@ -1276,7 +2215,16 @@ fn parse_material_desc<'a>(
         let nd = nodes[ni];
         if slice_eq(nd.idname, b"ShaderNodeGroup") {
             if let Some(lk) = find_link_to(links.as_slice(), nd.ptr, b"Occlusion") {
-                desc.occlusion_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+                desc.occlusion_bind = trace_tex_input(
+                    bf,
+                    nodes.as_slice(),
+                    links.as_slice(),
+                    lk.from_node,
+                    lk.from_sock_id,
+                    img_ptrs,
+                    color_bands,
+                    0,
+                );
             }
         }
         ni += 1;
@@ -1342,7 +2290,21 @@ fn parse_material_desc<'a>(
             z: f64_to_finite_f32(f64_mul(FloatCast::cast(col.z), FloatCast::cast(strength))).unwrap_or(0.0),
         };
         if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Color") {
-            desc.emissive_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+            let er = trace_tex_input_full(
+                bf,
+                nodes.as_slice(),
+                links.as_slice(),
+                lk.from_node,
+                lk.from_sock_id,
+                None,
+                img_ptrs,
+                color_bands,
+                0,
+            );
+            desc.emissive_bind = er.bind;
+            if desc.uv_transform.is_none() && er.uv_transform.is_some() {
+                desc.uv_transform = er.uv_transform;
+            }
             if desc.emissive_bind.is_some() {
                 desc.emissive_factor = Vec3 { x: strength, y: strength, z: strength };
             }
@@ -1373,7 +2335,7 @@ fn parse_material_desc<'a>(
         z: f64_to_finite_f32(f64_mul(FloatCast::cast(em_col.z), FloatCast::cast(em_str))).unwrap_or(0.0),
     };
 
-    // Base Color (incl. Mix/MixRGB with AO multiplied in B).
+    // Base Color (incl. Mix/MixRGB with AO multiplied in B, Mapping, HueSat, BrightContrast, ColorRamp).
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Base Color") {
         if let Some(mix_nd) = find_node(nodes.as_slice(), lk.from_node) {
             if slice_eq(mix_nd.idname, b"ShaderNodeMix") || slice_eq(mix_nd.idname, b"ShaderNodeMixRGB") {
@@ -1381,27 +2343,85 @@ fn parse_material_desc<'a>(
                     .or_else(|| find_link_to(links.as_slice(), mix_nd.ptr, b"Color2"))
                 {
                     if desc.occlusion_bind.is_none() {
-                        desc.occlusion_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), b_lk.from_node, b_lk.from_sock_id, img_ptrs, 0);
+                        desc.occlusion_bind = trace_tex_input(
+                            bf,
+                            nodes.as_slice(),
+                            links.as_slice(),
+                            b_lk.from_node,
+                            b_lk.from_sock_id,
+                            img_ptrs,
+                            color_bands,
+                            0,
+                        );
                     }
                 }
             }
         }
-        desc.base_color_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
-        if desc.base_color_bind.is_some() {
+        let bc_res = trace_tex_input_full(
+            bf,
+            nodes.as_slice(),
+            links.as_slice(),
+            lk.from_node,
+            lk.from_sock_id,
+            None,
+            img_ptrs,
+            color_bands,
+            0,
+        );
+        if bc_res.uv_transform.is_some() {
+            desc.uv_transform = bc_res.uv_transform;
+        }
+        if bc_res.bind.is_some() {
+            desc.base_color_bind = bc_res.bind;
+            desc.base_color_ops = bc_res.ops;
+            desc.base_color_op_len = bc_res.op_len;
             desc.base_color_factor.x = 1.0;
             desc.base_color_factor.y = 1.0;
             desc.base_color_factor.z = 1.0;
+        } else if bc_res.op_len > 0 {
+            let seed = bc_res.const_color.unwrap_or(desc.base_color_factor);
+            let (nr, ng, nb, _na) = apply_color_ops_rgba(
+                FloatCast::cast(seed.x),
+                FloatCast::cast(seed.y),
+                FloatCast::cast(seed.z),
+                FloatCast::cast(seed.w),
+                4,
+                &bc_res.ops,
+                bc_res.op_len,
+                color_bands.as_slice(),
+            );
+            desc.base_color_factor.x = f64_to_finite_f32(nr).unwrap_or(desc.base_color_factor.x);
+            desc.base_color_factor.y = f64_to_finite_f32(ng).unwrap_or(desc.base_color_factor.y);
+            desc.base_color_factor.z = f64_to_finite_f32(nb).unwrap_or(desc.base_color_factor.z);
         }
     }
 
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Metallic") {
-        desc.metallic_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        desc.metallic_bind = trace_tex_input(
+            bf,
+            nodes.as_slice(),
+            links.as_slice(),
+            lk.from_node,
+            lk.from_sock_id,
+            img_ptrs,
+            color_bands,
+            0,
+        );
         if desc.metallic_bind.is_some() {
             desc.metallic_factor = 1.0;
         }
     }
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Roughness") {
-        desc.roughness_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        desc.roughness_bind = trace_tex_input(
+            bf,
+            nodes.as_slice(),
+            links.as_slice(),
+            lk.from_node,
+            lk.from_sock_id,
+            img_ptrs,
+            color_bands,
+            0,
+        );
         if desc.roughness_bind.is_some() {
             desc.roughness_factor = 1.0;
         }
@@ -1415,10 +2435,38 @@ fn parse_material_desc<'a>(
                     desc.normal_scale = str_v;
                 }
                 if let Some(clk) = find_link_to(links.as_slice(), nm_nd.ptr, b"Color") {
-                    desc.normal_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), clk.from_node, clk.from_sock_id, img_ptrs, 0);
+                    let nr = trace_tex_input_full(
+                        bf,
+                        nodes.as_slice(),
+                        links.as_slice(),
+                        clk.from_node,
+                        clk.from_sock_id,
+                        None,
+                        img_ptrs,
+                        color_bands,
+                        0,
+                    );
+                    desc.normal_bind = nr.bind;
+                    if desc.uv_transform.is_none() && nr.uv_transform.is_some() {
+                        desc.uv_transform = nr.uv_transform;
+                    }
                 }
             } else {
-                desc.normal_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+                let nr = trace_tex_input_full(
+                    bf,
+                    nodes.as_slice(),
+                    links.as_slice(),
+                    lk.from_node,
+                    lk.from_sock_id,
+                    None,
+                    img_ptrs,
+                    color_bands,
+                    0,
+                );
+                desc.normal_bind = nr.bind;
+                if desc.uv_transform.is_none() && nr.uv_transform.is_some() {
+                    desc.uv_transform = nr.uv_transform;
+                }
             }
         }
     }
@@ -1427,7 +2475,21 @@ fn parse_material_desc<'a>(
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Emission Color")
         .or_else(|| find_link_to(links.as_slice(), sn.ptr, b"Emission"))
     {
-        desc.emissive_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        let er = trace_tex_input_full(
+            bf,
+            nodes.as_slice(),
+            links.as_slice(),
+            lk.from_node,
+            lk.from_sock_id,
+            None,
+            img_ptrs,
+            color_bands,
+            0,
+        );
+        desc.emissive_bind = er.bind;
+        if desc.uv_transform.is_none() && er.uv_transform.is_some() {
+            desc.uv_transform = er.uv_transform;
+        }
         if desc.emissive_bind.is_some() {
             let s = if em_str > 0.0 { em_str } else { 1.0 };
             desc.emissive_factor = Vec3 { x: s, y: s, z: s };
@@ -1759,9 +2821,73 @@ fn ensure_raw_texture(
     Some(tid)
 }
 
+fn u8_from_f64_01(v: f64) -> u8 {
+    let target = f64_mul(f64_clamp01(v), 255.0);
+    if !(target > 0.0) {
+        return 0;
+    }
+    if target >= 254.5 {
+        return 255;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = 255;
+    let mut step: usize = 0;
+    while step < 8 && lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if mid > 255 {
+            break;
+        }
+        let mf: f64 = f64_add((mid as u8) as f64, 0.5);
+        if target >= mf {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+        step += 1;
+    }
+    if lo > 255 { 255 } else { lo as u8 }
+}
+
+fn bake_color_ops_texture(
+    img: &Image,
+    initial_ch: u8,
+    ops: &[ColorOp; 4],
+    op_len: usize,
+    color_bands: &[ColorBandData],
+) -> Option<Texture> {
+    let w = img.width;
+    let h = img.height;
+    let total = w.checked_mul(h)?.checked_mul(4)?;
+    if img.pixels.len() < total {
+        return None;
+    }
+    let mut pixels: Vec<u8> = Vec::with_capacity(total);
+    let mut i: usize = 0;
+    while i < total && total - i >= 4 {
+        let r = f64_div(img.pixels[i] as f64, 255.0);
+        let g = f64_div(img.pixels[i + 1] as f64, 255.0);
+        let b = f64_div(img.pixels[i + 2] as f64, 255.0);
+        let a = f64_div(img.pixels[i + 3] as f64, 255.0);
+        let (or, og, ob, oa) = apply_color_ops_rgba(r, g, b, a, initial_ch, ops, op_len, color_bands);
+        pixels.push(u8_from_f64_01(or));
+        pixels.push(u8_from_f64_01(og));
+        pixels.push(u8_from_f64_01(ob));
+        pixels.push(u8_from_f64_01(oa));
+        i = i.saturating_add(4);
+    }
+    Some(Texture {
+        width: w,
+        height: h,
+        pixels,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    })
+}
+
 fn finalize_materials(
     descs: &[BlendMatDesc],
     decoded: &mut [Option<Image>],
+    color_bands: &[ColorBandData],
 ) -> (Vec<Material>, Vec<Texture>) {
     let mut textures: Vec<Texture> = Vec::new();
     let mut cached_tex: Vec<Option<usize>> = Vec::with_capacity(decoded.len());
@@ -1781,7 +2907,23 @@ fn finalize_materials(
         mat.alpha_cutoff = d.alpha_cutoff;
 
         if let Some(b) = d.base_color_bind {
-            mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            if d.base_color_op_len > 0 && b.img_id < decoded.len() {
+                if let Some(ref im) = decoded[b.img_id] {
+                    if let Some(bt) = bake_color_ops_texture(
+                        im,
+                        b.channel,
+                        &d.base_color_ops,
+                        d.base_color_op_len,
+                        color_bands,
+                    ) {
+                        let tid = textures.len();
+                        textures.push(bt);
+                        mat.base_color_tex = Some(tid);
+                    }
+                }
+            } else {
+                mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            }
         }
         if let Some(b) = d.normal_bind {
             let rg_packed = match d.roughness_bind {
@@ -1864,6 +3006,7 @@ fn read_slot_materials(
     mat_ptrs: &mut Vec<u64>,
     mat_descs: &mut Vec<BlendMatDesc>,
     img_ptrs: &mut Vec<u64>,
+    color_bands: &mut Vec<ColorBandData>,
 ) -> Vec<usize> {
     let ob_blk = match bf.block_at(ob_idx) {
         Some(b) => b,
@@ -1933,7 +3076,7 @@ fn read_slot_materials(
                 Some(idx) => assigned = idx,
                 None => {
                     if let Some(ma_idx) = bf.find_id_block_idx(ma_ptr, CODE_MA) {
-                        let desc = parse_material_desc(bf, ma_idx, img_ptrs);
+                        let desc = parse_material_desc(bf, ma_idx, img_ptrs, color_bands);
                         assigned = mat_descs.len();
                         mat_ptrs.push(ma_ptr);
                         mat_descs.push(desc);
@@ -1953,6 +3096,7 @@ fn append_blend_mesh(
     world: &Mat4,
     slot_mats: &[usize],
     default_mat_id: usize,
+    mat_descs: &[BlendMatDesc],
     positions: &mut Vec<Vec3>,
     normals: &mut Vec<Vec3>,
     tangents: &mut Vec<Vec4>,
@@ -2095,9 +3239,14 @@ fn append_blend_mesh(
                     && (v1 as usize) < local_pos.len()
                     && (v2 as usize) < local_pos.len()
                 {
-                    let uv0 = read_blend_uv(bf, &layers, c0);
-                    let uv1 = read_blend_uv(bf, &layers, c1);
-                    let uv2 = read_blend_uv(bf, &layers, c2);
+                    let uv_tf = if mat_id < mat_descs.len() {
+                        mat_descs[mat_id].uv_transform
+                    } else {
+                        None
+                    };
+                    let uv0 = read_blend_uv(bf, &layers, c0, uv_tf);
+                    let uv1 = read_blend_uv(bf, &layers, c1, uv_tf);
+                    let uv2 = read_blend_uv(bf, &layers, c2, uv_tf);
                     if is_flat {
                         flat_tris.push((v0 as usize, v1 as usize, v2 as usize, uv0, uv1, uv2, mat_id));
                     } else {
@@ -2194,13 +3343,23 @@ fn append_blend_mesh(
     }
 }
 
-fn read_blend_uv(bf: &BlendFile<'_>, layers: &MeshLayers<'_>, ci: usize) -> Vec2 {
+fn read_blend_uv(
+    bf: &BlendFile<'_>,
+    layers: &MeshLayers<'_>,
+    ci: usize,
+    uv_transform: Option<UvTransform>,
+) -> Vec2 {
     match layers.uvs {
         Some((ub, us, uo)) => {
             let base = ci.saturating_mul(us).saturating_add(uo);
-            let u = bf.read_f32(ub, base).unwrap_or(0.0);
-            let v_bl = bf.read_f32(ub, base.saturating_add(4)).unwrap_or(0.0);
-            let v = f64_to_finite_f32(f64_sub(1.0, FloatCast::cast(v_bl))).unwrap_or(0.0);
+            let raw_u = bf.read_f32(ub, base).unwrap_or(0.0);
+            let raw_v_bl = bf.read_f32(ub, base.saturating_add(4)).unwrap_or(0.0);
+            let (u64_v, v_bl64) = match uv_transform {
+                Some(tf) => apply_uv_transform(raw_u, raw_v_bl, tf),
+                None => (FloatCast::cast(raw_u), FloatCast::cast(raw_v_bl)),
+            };
+            let u = f64_to_finite_f32(u64_v).unwrap_or(0.0);
+            let v = f64_to_finite_f32(f64_sub(1.0, v_bl64)).unwrap_or(0.0);
             Vec2 { u, v }
         }
         None => vec2_zero(),
@@ -2248,10 +3407,142 @@ fn finish_blend_mesh(
     })
 }
 
+fn emit_object_list(
+    bf: &BlendFile<'_>,
+    obj_indices: &[usize],
+    parent_world: &Mat4,
+    inst_depth: usize,
+    inst_count: &mut usize,
+    active_colls: &mut Vec<u64>,
+    positions: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    tangents: &mut Vec<Vec4>,
+    triangles: &mut Vec<Triangle>,
+    mat_ptrs: &mut Vec<u64>,
+    mat_descs: &mut Vec<BlendMatDesc>,
+    img_ptrs: &mut Vec<u64>,
+    color_bands: &mut Vec<ColorBandData>,
+) {
+    let mut oi: usize = 0;
+    while oi < obj_indices.len() && *inst_count < MAX_MESH_INSTANCES {
+        let ob_idx = obj_indices[oi];
+        oi += 1;
+        let ob_blk = match bf.block_at(ob_idx) {
+            Some(b) => b,
+            None => continue,
+        };
+        let ob = bf.block_bytes(ob_blk);
+        let os = ob_blk.sdna_nr;
+        let ob_type = bf.field_i64(ob, 0, os, b"type").unwrap_or(-1);
+        let restrict = bf.field_i64(ob, 0, os, b"restrictflag").unwrap_or(0);
+        if (restrict & RESTRICT_RENDER) != 0 {
+            continue;
+        }
+        let transflag = bf.field_i64(ob, 0, os, b"transflag").unwrap_or(0);
+        let ob_world = mat4_mul(parent_world, &object_world_matrix(bf, ob_idx));
+
+        if ob_type == OB_MESH {
+            let data_ptr = bf.field_ptr(ob, 0, os, b"data").unwrap_or(0);
+            if let Some(me_idx) = bf.find_id_block_idx(data_ptr, CODE_ME) {
+                *inst_count = inst_count.saturating_add(1);
+                let slots = read_slot_materials(
+                    bf,
+                    ob_idx,
+                    me_idx,
+                    mat_ptrs,
+                    mat_descs,
+                    img_ptrs,
+                    color_bands,
+                );
+                append_blend_mesh(
+                    bf,
+                    me_idx,
+                    &ob_world,
+                    slots.as_slice(),
+                    0,
+                    mat_descs.as_slice(),
+                    positions,
+                    normals,
+                    tangents,
+                    triangles,
+                );
+            }
+        }
+
+        if (transflag & OB_DUPLICOLLECTION) != 0
+            && inst_depth < MAX_INSTANCE_DEPTH
+            && *inst_count < MAX_MESH_INSTANCES
+        {
+            let mut coll_ptr = bf.field_ptr(ob, 0, os, b"instance_collection").unwrap_or(0);
+            if coll_ptr == 0 {
+                coll_ptr = bf.field_ptr(ob, 0, os, b"dup_group").unwrap_or(0);
+            }
+            if coll_ptr != 0 && !contains_u64(active_colls.as_slice(), coll_ptr) {
+                if let Some(coll_idx) = bf.find_block_idx(coll_ptr) {
+                    if let Some(coll_blk) = bf.block_at(coll_idx) {
+                        let cb = bf.block_bytes(coll_blk);
+                        let cs = coll_blk.sdna_nr;
+                        let dupli_ofs = bf
+                            .field_vec3(cb, 0, cs, b"instance_offset")
+                            .or_else(|| bf.field_vec3(cb, 0, cs, b"dupli_ofs"))
+                            .unwrap_or(vec3_zero());
+                        let ofs_m = mat4_translate(
+                            -FloatCast::cast(dupli_ofs.x),
+                            -FloatCast::cast(dupli_ofs.y),
+                            -FloatCast::cast(dupli_ofs.z),
+                        );
+                        let inst_base = mat4_mul(&ob_world, &ofs_m);
+                        let mut inst_vcolls: Vec<u64> = Vec::new();
+                        let mut inst_vobs: Vec<u64> = Vec::new();
+                        let mut inst_obs: Vec<usize> = Vec::new();
+                        collect_collection_objects(
+                            bf,
+                            coll_ptr,
+                            0,
+                            &mut inst_vcolls,
+                            &mut inst_vobs,
+                            &mut inst_obs,
+                        );
+                        if !inst_obs.is_empty() {
+                            active_colls.push(coll_ptr);
+                            emit_object_list(
+                                bf,
+                                inst_obs.as_slice(),
+                                &inst_base,
+                                inst_depth + 1,
+                                inst_count,
+                                active_colls,
+                                positions,
+                                normals,
+                                tangents,
+                                triangles,
+                                mat_ptrs,
+                                mat_descs,
+                                img_ptrs,
+                                color_bands,
+                            );
+                            let _ = active_colls.pop();
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn extract_scene_refs(
     bf: &BlendFile<'_>,
-) -> (Vec<Vec3>, Vec<Vec3>, Vec<Vec4>, Vec<Triangle>, Vec<BlendMatDesc>, Vec<u64>) {
-    let obj_indices = collect_scene_objects(bf);
+) -> (
+    Vec<Vec3>,
+    Vec<Vec3>,
+    Vec<Vec4>,
+    Vec<Triangle>,
+    Vec<BlendMatDesc>,
+    Vec<u64>,
+    Vec<ColorBandData>,
+    Option<usize>,
+) {
+    let (obj_indices, chosen_scene) = collect_scene_objects_with_scene(bf);
     let mut positions: Vec<Vec3> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut tangents: Vec<Vec4> = Vec::new();
@@ -2262,55 +3553,44 @@ fn extract_scene_refs(
     mat_descs.push(BlendMatDesc::default_desc());
     mat_ptrs.push(0);
     let mut img_ptrs: Vec<u64> = Vec::new();
+    let mut color_bands: Vec<ColorBandData> = Vec::new();
+    let mut active_colls: Vec<u64> = Vec::new();
+    let mut inst_count: usize = 0;
+    let id = mat4_identity();
 
-    let mut oi: usize = 0;
-    while oi < obj_indices.len() {
-        let ob_idx = obj_indices[oi];
-        let ob_blk = match bf.block_at(ob_idx) {
-            Some(b) => b,
-            None => {
-                oi += 1;
-                continue;
-            }
-        };
-        let ob = bf.block_bytes(ob_blk);
-        let os = ob_blk.sdna_nr;
-        let ob_type = bf.field_i64(ob, 0, os, b"type").unwrap_or(-1);
-        let restrict = bf.field_i64(ob, 0, os, b"restrictflag").unwrap_or(0);
-        if ob_type == OB_MESH && (restrict & RESTRICT_RENDER) == 0 {
-            let data_ptr = bf.field_ptr(ob, 0, os, b"data").unwrap_or(0);
-            if let Some(me_idx) = bf.find_id_block_idx(data_ptr, CODE_ME) {
-                let world = object_world_matrix(bf, ob_idx);
-                let slots = read_slot_materials(
-                    bf,
-                    ob_idx,
-                    me_idx,
-                    &mut mat_ptrs,
-                    &mut mat_descs,
-                    &mut img_ptrs,
-                );
-                append_blend_mesh(
-                    bf,
-                    me_idx,
-                    &world,
-                    slots.as_slice(),
-                    0,
-                    &mut positions,
-                    &mut normals,
-                    &mut tangents,
-                    &mut triangles,
-                );
-            }
-        }
-        oi += 1;
-    }
+    emit_object_list(
+        bf,
+        obj_indices.as_slice(),
+        &id,
+        0,
+        &mut inst_count,
+        &mut active_colls,
+        &mut positions,
+        &mut normals,
+        &mut tangents,
+        &mut triangles,
+        &mut mat_ptrs,
+        &mut mat_descs,
+        &mut img_ptrs,
+        &mut color_bands,
+    );
 
-    (positions, normals, tangents, triangles, mat_descs, img_ptrs)
+    (
+        positions,
+        normals,
+        tangents,
+        triangles,
+        mat_descs,
+        img_ptrs,
+        color_bands,
+        chosen_scene,
+    )
 }
 
 fn decode_and_finalize(
     mat_descs: &[BlendMatDesc],
     img_jobs: Vec<Option<Vec<u8>>>,
+    color_bands: &[ColorBandData],
     threads: usize,
 ) -> (Vec<Material>, Vec<Texture>) {
     let mut decoded = if img_jobs.is_empty() {
@@ -2320,7 +3600,22 @@ fn decode_and_finalize(
         let workers = if req_w < img_jobs.len() { req_w } else { img_jobs.len() };
         decode_blend_image_range(img_jobs.as_slice(), 0, img_jobs.len(), workers)
     };
-    finalize_materials(mat_descs, decoded.as_mut_slice())
+    finalize_materials(mat_descs, decoded.as_mut_slice(), color_bands)
+}
+
+fn finish_blend_scene(
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    tangents: Vec<Vec4>,
+    triangles: Vec<Triangle>,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+    camera: Option<SceneCamera>,
+) -> Result<BlendScene, ParseError>
+    ensures valid { (s : _) → result ≡ Ok s → specs.valid_mesh s.mesh }
+{
+    let mesh = finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)?;
+    Ok(BlendScene { mesh, camera })
 }
 
 /// Parses a Blender `.blend` file (uncompressed, Gzip, or Zstd) using only packed textures.
@@ -2329,7 +3624,8 @@ pub fn parse_blend(bytes: &[u8]) -> Result<Mesh, ParseError>
 {
     let buf = decompress_blend(bytes, 1)?;
     let bf = parse_blend_file(buf.as_slice())?;
-    let (positions, normals, tangents, triangles, mat_descs, img_ptrs) = extract_scene_refs(&bf);
+    let (positions, normals, tangents, triangles, mat_descs, img_ptrs, color_bands, _) =
+        extract_scene_refs(&bf);
     let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
     let mut ii: usize = 0;
     while ii < img_ptrs.len() {
@@ -2344,23 +3640,27 @@ pub fn parse_blend(bytes: &[u8]) -> Result<Mesh, ParseError>
         img_jobs.push(job);
         ii += 1;
     }
-    let (materials, textures) = decode_and_finalize(mat_descs.as_slice(), img_jobs, 1);
+    let (materials, textures) =
+        decode_and_finalize(mat_descs.as_slice(), img_jobs, color_bands.as_slice(), 1);
     finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)
 }
 
-/// Parses a Blender `.blend` file with parallel Zstd/image decoding and optional external
-/// texture loading relative to `base_dir` (`//...` paths and absolute paths).
+/// Parses a Blender `.blend` file with parallel Zstd/image decoding, optional external
+/// texture loading relative to `base_dir`, and active `Scene.camera` extraction.
 #[unconfined]
-pub fn parse_blend_with_options(
+pub fn parse_blend_scene_with_options(
     bytes: &[u8],
     base_dir: Option<&str>,
     threads: usize,
-) -> Result<Mesh, ParseError>
-    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+    aspect: f32,
+) -> Result<BlendScene, ParseError>
+    ensures valid { (s : _) → result ≡ Ok s → specs.valid_mesh s.mesh }
 {
     let buf = decompress_blend(bytes, threads)?;
     let bf = parse_blend_file(buf.as_slice())?;
-    let (positions, normals, tangents, triangles, mat_descs, img_ptrs) = extract_scene_refs(&bf);
+    let (positions, normals, tangents, triangles, mat_descs, img_ptrs, color_bands, chosen_scene) =
+        extract_scene_refs(&bf);
+    let camera = extract_scene_camera(&bf, chosen_scene, aspect);
     let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
     let mut ii: usize = 0;
     while ii < img_ptrs.len() {
@@ -2380,6 +3680,31 @@ pub fn parse_blend_with_options(
         img_jobs.push(job);
         ii += 1;
     }
-    let (materials, textures) = decode_and_finalize(mat_descs.as_slice(), img_jobs, threads);
-    finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)
+    let (materials, textures) =
+        decode_and_finalize(mat_descs.as_slice(), img_jobs, color_bands.as_slice(), threads);
+    finish_blend_scene(
+        positions,
+        normals,
+        tangents,
+        triangles,
+        materials,
+        textures,
+        camera,
+    )
+}
+
+/// Parses a Blender `.blend` file with parallel Zstd/image decoding and optional external
+/// texture loading relative to `base_dir` (`//...` paths and absolute paths).
+#[unconfined]
+pub fn parse_blend_with_options(
+    bytes: &[u8],
+    base_dir: Option<&str>,
+    threads: usize,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    match parse_blend_scene_with_options(bytes, base_dir, threads, 1.0) {
+        Ok(s) => Ok(s.mesh),
+        Err(e) => Err(e),
+    }
 }

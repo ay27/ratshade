@@ -4,9 +4,10 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.mesh_io.specs use all_valid_tris
 from Rattle.mesh_io.crate.given use
     blend-finish_blend_mesh-given,
-    glb-parse_glb_with_threads-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
+    glb-finish_gltf_mesh-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
     ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
     ply-parse_binary_le-given, ply-parse_header-given, stats-compute_stats-given,
+    stl-finish_stl_mesh-given, stl-parse_ascii_stl-given, stl-parse_binary_stl-given,
     types-compute_smooth_normals-given, types-eq_bytes-given, types-next_line-given,
     types-next_token-given, types-trim_ascii_ws-given
 from Prim.Native.Nat use suc, zero
@@ -204,15 +205,27 @@ stats-compute_stats = record {
   loop-ei-2 = λ now. (now.count ≤ now.ei) × (now.boundary_edges + 1 ≤ now.ei) × (now.non_manifold_edges + 1 ≤ now.ei);
 }
 
-abbrev pub glb-parse_glb_with_threads {𝓁} : glb-parse_glb_with_threads-given {𝓁, _}
-glb-parse_glb_with_threads = record {
-  loop-pos = λ _. ⊤;
-  loop-ri = λ _. ⊤;
-  loop-ni = λ _. ⊤;
-  loop-stack = λ _. ⊤;
-  loop-pi = λ _. ⊤;
-  loop-ci = λ _. ⊤;
+abbrev pub glb-finish_gltf_mesh {𝓁} : glb-finish_gltf_mesh-given {𝓁, _}
+glb-finish_gltf_mesh = record {
   loop-ti = λ now. all_valid_tris now.vlen now.checked_tris;
+}
+
+abbrev pub stl-finish_stl_mesh {𝓁} : stl-finish_stl_mesh-given {𝓁, _}
+stl-finish_stl_mesh = record {
+  loop-ti = λ now. (now.ti ≤ length now.triangles) × all_valid_tris now.vlen now.checked_tris;
+  loop-ti-measure = λ now. length now.triangles - now.ti;
+}
+
+abbrev pub stl-parse_binary_stl {𝓁} : stl-parse_binary_stl-given {𝓁, _}
+stl-parse_binary_stl = record {
+  loop-ti = λ now. now.ti ≤ now.tri_count;
+  loop-ti-measure = λ now. now.tri_count - now.ti;
+}
+
+abbrev pub stl-parse_ascii_stl {𝓁} : stl-parse_ascii_stl-given {𝓁, _}
+stl-parse_ascii_stl = record {
+  loop-bytes = λ now. now.cursor ≤ length now.bytes.now;
+  loop-bytes-measure = λ now. length now.bytes - now.cursor;
 }
 
 abbrev pub blend-finish_blend_mesh {𝓁} : blend-finish_blend_mesh-given {𝓁, _}

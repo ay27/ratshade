@@ -25,6 +25,16 @@ pub struct Vec4 {
     pub w: f32,
 }
 
+#[derive(Clone, Copy, Drop)]
+pub struct SceneCamera {
+    pub eye: Vec3,
+    pub target: Vec3,
+    pub up: Vec3,
+    pub fov_y_deg: f32,
+    pub near: f32,
+    pub far: f32,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Drop)]
 pub enum AlphaMode {
     Opaque,

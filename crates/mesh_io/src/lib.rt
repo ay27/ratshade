@@ -1,9 +1,10 @@
-//! OBJ, PLY (ASCII + Binary LE), glTF 2.0 GLB, and Blender `.blend` mesh loader and topology diagnostics.
+//! OBJ, PLY (ASCII + Binary LE), STL (Binary + ASCII), glTF 2.0 GLB/glTF, and Blender `.blend` mesh loader and topology diagnostics.
 //!
 //! Machine-checked guarantees (AnTT):
-//! 1. `parse_obj` and `parse_ply` are `#[total]` on arbitrary byte slices.
-//! 2. `parse_obj`, `parse_ply`, `parse_glb`, and `parse_blend` guarantee `valid_mesh` (every emitted
-//!    triangle index satisfies `idx < positions.len()` and `normals.len() == positions.len()`).
+//! 1. `parse_obj`, `parse_ply`, and `parse_stl` are `#[total]` on arbitrary byte slices.
+//! 2. `parse_obj`, `parse_ply`, `parse_stl`, `parse_glb`, `parse_gltf_with_options`, `parse_blend`,
+//!    and `parse_blend_scene_with_options` guarantee `valid_mesh` (every emitted triangle index
+//!    satisfies `idx < positions.len()` and `normals.len() == positions.len()`).
 
 #![targets("x86_64-linux")]
 #![total(derives)]
@@ -15,17 +16,19 @@ mod json;
 mod obj;
 mod ply;
 mod stats;
+mod stl;
 mod types;
 
 #[cfg(test)]
 mod tests;
 
-pub use blend::{parse_blend, parse_blend_with_options};
-pub use glb::{parse_glb, parse_glb_with_threads};
+pub use blend::{BlendScene, parse_blend, parse_blend_scene_with_options, parse_blend_with_options};
+pub use glb::{parse_glb, parse_glb_with_threads, parse_gltf_with_options};
 pub use obj::parse_obj;
 pub use ply::parse_ply;
 pub use stats::compute_stats;
+pub use stl::parse_stl;
 pub use types::{
-    AlphaMode, Material, Mesh, MeshStats, ParseError, Texture, Triangle, Vec2, Vec3, Vec4,
-    WrapMode,
+    AlphaMode, Material, Mesh, MeshStats, ParseError, SceneCamera, Texture, Triangle, Vec2, Vec3,
+    Vec4, WrapMode,
 };
