@@ -4,7 +4,7 @@
 
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, and `.blend` meshes (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd, with packed or external `//...` PNG/JPEG/BMP/TGA textures, PBR materials, `ALPHA_BLEND` transparency, depth-buffer SSAO, clay, wireframe, backface winding, normals, UV checkerboard, albedo, and linear depth) without installing Blender, Mesa, or GPU drivers.
 
-> Status: **v0.6.0 — all 7 crates + `crate_bench` AnTT-verified (77/77 tests, 8/8 live MCP tests)**, compiled to a **1.20 MiB (1,258,552 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`).
+> Status: **v1.0 (local, verified, `x86_64-linux`) — all 7 crates + `crate_bench` AnTT-verified (88/88 tests, 9/9 live MCP tests)**, compiled to a **1.32 MiB (1,387,520 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`). Latest published release: **v0.6.0** (`1,258,552` B).
 > License: MIT.
 
 | `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
@@ -33,7 +33,7 @@ chmod +x ratshade-linux-x86_64 && mv ratshade-linux-x86_64 ratshade
 
 ## Highlights
 
-- **Zero runtime dependencies**: Single static `x86_64-linux` PIE ELF (`1,258,552` bytes) built with Rattle's verified O3 backend — **1,148x smaller** than a headless Blender 3.6.23 installation (`1.3 GiB`).
+- **Zero runtime dependencies**: Single static `x86_64-linux` PIE ELF (`1,387,520` bytes) built with Rattle's verified O3 backend — **1,041x smaller** than a headless Blender 3.6.23 installation (`1.3 GiB`).
 - **Native `.blend` support (Blender 2.8–3.6, 4.5, 5.x)**: Pure-Rattle SDNA + `LargeBHead8` / `AttributeStorage` / `CustomData` / legacy `MVert`/`MPoly` loader, uncompressed + Gzip (`img_dec`) + parallel seekable multi-frame Zstd (`zstd_dec`), `obmat` and recursive TRS/`parentinv` hierarchies, Principled BSDF / `ShaderNodeGroup` / `VectorMath` / `CombineColor` / `SeparateColor` / `NormalMap` / `Mix` / glTF-AO node graphs (including RG-Normal + B-Roughness packed maps), packed PNG/JPEG (parallel decode via `std::thread::join`), and unpacked external relative (`//...`) / absolute texture references with graceful fallback. Defaults automatically to `--up z` and `--shader pbr`.
 - **glTF 2.0 `.glb` + PBR out of the box**: Pure-Rattle JSON parser, glTF 2.0 scene/node transform & material loader, **multithreaded** PNG + Baseline (`SOF0`) & Progressive (`SOF2`) JPEG decoding (`std::thread::join`), bilinear sRGB/linear sampling, TBN normal mapping, and `ALPHA_MASK` cutout.
 - **Fast headless diagnostics**: Multithreaded 32x32 CPU tile rasterizer with tight 8-corner AABB-projected auto-framing, camera-relative lighting, `--up` axis override, 4-view contact sheets, SSAA 2x, pure Rattle PNG output, and JSON topology stats (`--stats-json`).
@@ -51,10 +51,10 @@ All 7 crates, all 7 test suites, and `//bench:crate_bench` pass full AnTT theore
 | [`crates/zstd_dec`](crates/zstd_dec/README.md) | Pure Rattle RFC 8878 Zstandard decompressor (raw/RLE/compressed blocks, FSE + Huffman 1/4-stream, multi-frame & parallel seekable frames) | Bounds/overflow-safe bitstream, FSE, Huffman, sequence, and parallel seek-frame decoding; full `proved = True` theorem + typing verdict (up to **1,446.3 MiB/s** in `crate_bench`) |
 | [`crates/img_dec`](crates/img_dec/README.md) | Pure Rattle PNG (color types 0/2/3/4/6, bit depths 1/2/4/8/16, `PLTE`+`tRNS`, non-interlaced), Baseline (`SOF0`) / Progressive (`SOF2`) JPEG, BMP (8-bit paletted, 24/32-bit `BI_RGB`, 16/32-bit `BI_BITFIELDS`), TGA (uncompressed + RLE, 8/15/16/24/32-bit), and Gzip/CRC32 decompressor | `valid_image` (`pixels.len() ≡ width * height * 4`, `width ≤ 8192`, `height ≤ 8192`); checked arithmetic, bounds-safe bitstream/Huffman/IDCT/RLE decoding, RFC 1950/1951/1952 DEFLATE + Adler-32 + CRC-32 |
 | [`crates/png_out`](crates/png_out/README.md) | Pure Rattle PNG encoder (adaptive None/Sub/Up/Paeth row filter + LZ77 + Fixed-Huffman DEFLATE with stored fallback, CRC32 + Adler32) | `#[total]` on encoding, filtering, DEFLATE, and checksum helpers; bounds safety; valid PNG signature/IHDR header contract (`is_png_header`) and `InvalidDimensions` rejection |
-| `crates/shader_dsl` | `.rsl` lexer, parser, type checker, reference AST evaluator, flat bytecode VM (`Instr::ToBool` for exact `&&`/`\|\|` semantics) | **Formal AST≡VM equivalence proved in AnTT** (zero axioms): `compile` guarantees `denote_vm result ctx ≡ denote_ast ast.now ctx` for every `valid_typed_ast` (strict DAG `child < idx` + `slot < max_locals`) and `FragCtx`, witnessed by `#[total] eval_ast_vm_equiv`; `#[total]` on `eval_ast`, `eval_vm`, `compile`, and pure helpers; `valid_program` (in-bounds registers & strictly-forward jumps); finite RGB in `[0.0, 1.0]` |
+| `crates/shader_dsl` | `.rsl` v0.2 lexer, parser (`param` uniforms), type checker/specializer, reference AST evaluator, flat bytecode VM (`Instr::ToBool` for exact `&&`/`\|\|` semantics) | **Formal AST≡VM equivalence proved in AnTT** (zero axioms): `param` declarations lower to leading `TypedKind::Let` bindings preserving `valid_typed_ast`, so `compile` guarantees `denote_vm result ctx ≡ denote_ast ast.now ctx` for every `valid_typed_ast` and `FragCtx` (witnessed by `#[total] eval_ast_vm_equiv`); `#[total]` on `eval_ast`, `eval_vm`, `compile`; `valid_program`; finite RGB in `[0.0, 1.0]` |
 | `crates/mesh_io` | OBJ, PLY (ASCII + Binary LE), STL (Binary + ASCII), JSON & glTF 2.0 `.glb`/unpacked `.gltf` (multi-buffer `.bin` + `data:;base64,` + external images), Blender `.blend` (2.8–3.6/4.5/5.x, active `Scene.camera`, Collection Instances, shader nodes, packed + external `//...` textures), public `parse_json`, and extended `compute_diagnostics` | `#[total]` on `parse_obj`, `parse_ply`, `parse_stl`, **`compute_stats`, `compute_diagnostics`, and all 17 helpers in `stats.rt`** (iterative bottom-up merge sorts `sort_edges`/`sort_dir_edges`), derived `PartialEq` (`#![total(derives)]`), and parser helpers; `valid_mesh` on all parsers; memory/bounds/overflow safety (iterative DSU, flipped winding, inverted normals, UV bounds, missing texture refs) |
-| `crates/rasterizer` | Auto-framing camera, 32x32 tile rasterizer, Z-buffer, depth-sorted `ALPHA_BLEND`, depth-buffer SSAO, pixel-locked `render_diff` triptych & heatmap, bilinear sRGB/linear texturing, TBN normal mapping, `ALPHA_MASK`, barycentric wireframe, `std::thread::join` parallelism | `valid_fb` (`pixels.len() ≡ width * height * 3`) on `fill_framebuffer`, `render_with_camera`, `render_with_camera_and_depth`, `render_quadrant`, `render`, and `render_diff`; length/dimension preservation on `blit_tile`, `blit_region`, `apply_ssao`, and `build_diff_heatmap` |
-| `crates/cli` | CLI driver (`#![dialect(Rust)]`), 8 built-in presets, `--stats-only`, `--stats-json <path\|->`, `--fail-on` CI gates, `ratshade diff` (`--diff-json`, `--fail-on-diff`), `--batch <manifest.json>` JSONL mode, exit codes `0`/`1`/`2`, `--use-blend-camera`, `--ssao`/`--no-ssao` | Full end-to-end AnTT verdict on `ratshade`, `ratshade_o3`, and `cli_test` calling all verified library crates (77/77 tests total) |
+| `crates/rasterizer` | Auto-framing camera, 32x32 tile rasterizer, Z-buffer, depth-sorted `ALPHA_BLEND`, depth-buffer SSAO, solid & vertical gradient backdrops (`set_solid_bg`/`set_gradient_bg`), pixel-locked `render_diff` triptych & heatmap, bilinear sRGB/linear texturing, TBN normal mapping, `ALPHA_MASK`, barycentric wireframe, `std::thread::join` parallelism | `valid_fb` (`pixels.len() ≡ width * height * 3`) on `fill_framebuffer`, `fill_framebuffer_gradient`, `render_with_camera`, `render_with_camera_and_depth`, `render_quadrant`, `render`, and `render_diff`; length/dimension preservation on `blit_tile`, `blit_region`, `apply_ssao`, and `build_diff_heatmap` |
+| `crates/cli` | CLI driver (`#![dialect(Rust)]`), 8 v0.2 presets, `--param`, `--list-params`, `--bg`/`--bg-gradient`, `--light-dir`/`--ambient`/`--exposure`, `--version`, `--stats-only`, `--stats-json <path\|->`, `--fail-on` CI gates, `ratshade diff`, `--batch <manifest.json>` JSONL mode, exit codes `0`/`1`/`2`, `--use-blend-camera`, `--ssao`/`--no-ssao` | Full end-to-end AnTT verdict on `ratshade`, `ratshade_o3`, and `cli_test` calling all verified library crates (88/88 tests total) |
 
 > **`.blend` scope & limits**: Reads stored static mesh geometry and `Principled BSDF` / `Emission` / `MixShader` / `ShaderNodeGroup` (`NT\0\0`) / `VectorMath` / `CombineColor` / `NormalMap` / `SeparateColor` / `SeparateRGB` / `Mix` / `MixRGB` / glTF `Occlusion` node graphs (including RG-Normal + B-Roughness packed maps, packed PNG/JPEG, or external `//...` / absolute files relative to the `.blend` directory, degrading gracefully if missing). Does **not** evaluate unapplied modifiers, Geometry Nodes, armature/shape-key deformations, complex procedural shader trees, or linked external `.blend` libraries.
 
@@ -119,21 +119,26 @@ python3 bench/bench_compare.py \
 
 ---
 
-## Shader DSL (`.rsl`) Preview
+## Shader DSL (`.rsl` v0.2) Preview
 
-See [`docs/SHADER_DSL.md`](docs/SHADER_DSL.md) for the full v0.1 specification and [`shaders/`](shaders/) for all 8 built-in presets (`clay`, `wireframe`, `backface`, `normal`, `uv_checker`, `depth`, `pbr`, `albedo`).
+See [`docs/SHADER_DSL.md`](docs/SHADER_DSL.md) for the full v0.2 specification and [`shaders/`](shaders/) for all 8 built-in parameterized presets (`clay`, `wireframe`, `backface`, `normal`, `uv_checker`, `depth`, `pbr`, `albedo`).
 
 ```text
-// shaders/wireframe.rsl
-let key_dir = normalize(vec3(0.55, 0.78, 0.45));
+// shaders/wireframe.rsl (v0.2)
+param key_dir: vec3 = vec3(0.55, 0.78, 0.45);
+param wire_width: f32 = 1.25;
+param wire_color: vec3 = vec3(0.08, 0.11, 0.16);
+param wire_opacity: f32 = 0.78;
+param exposure: f32 = 1.0;
+
+let key_n = normalize(key_dir);
 let n = normalize(view_normal);
-let ndl = clamp(dot(n, key_dir), 0.0, 1.0);
+let ndl = clamp(dot(n, key_n), 0.0, 1.0);
 
-let clay = vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl);
-let edge = wireframe(bary, 1.25);
-let line_color = vec3(0.08, 0.11, 0.16);
+let clay = clamp(vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl) * exposure, 0.0, 1.0);
+let edge = wireframe(bary, wire_width);
 
-mix(clay, line_color, edge * 0.78)
+clamp(mix(clay, wire_color, clamp(edge * wire_opacity, 0.0, 1.0)), 0.0, 1.0)
 ```
 
 ---
@@ -142,7 +147,12 @@ mix(clay, line_color, edge * 0.78)
 
 ```sh
 ratshade scene.blend --out pbr.png                              # defaults to `--up z --shader pbr` for .blend
-ratshade scene.blend --use-blend-camera --out cam.png               # use active Scene.camera FOV & transform
+ratshade scene.blend --bg studio --light-dir -0.65,0.75,0.55 --exposure 1.25 --out relit.png
+ratshade scene.blend --bg-gradient #2b313d:#12151b --use-blend-camera --out cam.png
+ratshade model.glb -s wireframe --bg light --param wire_color=#c82828 --param wire_width=1.8 --out wire.png
+ratshade model.glb -s normal --bg #10141c --param view_space=true --out normal.png
+ratshade --list-params -s wireframe                             # print declared `name\ttype` params
+ratshade --version                                              # ratshade 1.0.0
 ratshade scene.blend --size 1600x1200 --ssaa 2 --out hd.png     # raw, Gzip, or seekable Zstd; packed or `//` textures
 ratshade model.glb --out pbr.png                                # defaults to `pbr` for .glb/.gltf
 ratshade unpacked/scene.gltf --out pbr.png                      # external .bin, data:;base64, & PNG/JPEG/BMP/TGA textures
@@ -155,15 +165,17 @@ ratshade input.ply --shader shaders/backface.rsl --views 4 --size 1024x1024 --ou
 ratshade input.obj --shader wireframe --stats-json stats.json --out wire.png
 ratshade model.gltf --stats-only --stats-json - --fail-on non-manifold,degenerate,missing-textures
 ratshade diff a.obj b.obj --size 1200x400 --ssaa 2 --out diff.png --diff-json diff.json --fail-on-diff 0.01
-ratshade --batch manifest.json                                  # single-process JSONL batch mode
+ratshade --batch manifest.json                                  # single-process JSONL batch mode (supports bg/lighting/params)
 ratshade --list-presets
 ```
+
+Installer script (POSIX `sh`, `x86_64-linux` with SHA-256 verification): [`install.sh`](install.sh) (`sh install.sh --version latest --dir ~/.local/bin`).
 
 Exit codes: `0` ok, `1` error, `2` quality/diff gate failed.
 
 ### AI Agent & MCP Integration
 
-- **MCP Server (zero-dependency Python 3 stdlib)**: [`integrations/mcp/README.md`](integrations/mcp/README.md) (`ratshade_render`, `ratshade_inspect`, `ratshade_diff`, `ratshade_batch`)
+- **MCP Server (zero-dependency Python 3 stdlib, v1.0.0)**: [`integrations/mcp/README.md`](integrations/mcp/README.md) (`ratshade_render`, `ratshade_inspect`, `ratshade_diff`, `ratshade_batch`, `ratshade_list_params`)
 - **Agent Skill**: [`integrations/skill/SKILL.md`](integrations/skill/SKILL.md)
 
 ---
@@ -204,7 +216,8 @@ python3 bench/gen_mesh.py --malformed --out bench/fixtures/bad.obj
 - [x] **v0.4.0 (Compression, FX & Formats)**: Adaptive PNG filtering + LZ77/Fixed-Huffman DEFLATE (`png_out`, `DamagedHelmet` `1600×1200 --ssaa 2`: ~5.5 MiB → `596.8 KiB`), `ALPHA_BLEND` depth-sorted pass + depth-buffer SSAO (`rasterizer`, `--ssao`/`--no-ssao`), TGA/BMP decoding (`img_dec`), `.stl` & unpacked `.gltf` + `.blend` `--use-blend-camera` / Collection Instances / `Mapping` & color-adjustment nodes (`mesh_io`). Proved `ratshade_o3`: `1,120,304` B, zero `DT_NEEDED`, 7/7 crates (62/62 tests).
 - [x] **v0.5.0 (CI Gates, Diff, Batch & MCP)**: Extended `MeshDiagnostics` (islands, flipped winding, inverted normals, UV bounds/missing/out-of-box, texture inventory/missing refs) + `--stats-only` & `--fail-on` exit code `2` (`mesh_io`/`cli`), pixel-locked `ratshade diff` triptych & delta heatmap (`rasterizer`/`cli`), `--batch manifest.json` JSONL runner (`cli`), and pure-Python MCP server + Agent Skill (`integrations/`). Proved `ratshade_o3`: `1,263,120` B, zero `DT_NEEDED`, 7/7 crates (73/73 tests + 8/8 live MCP tests).
 - [x] **v0.6.0 (AnTT AST≡VM Proof, Total Stats & Crate Docs)**: Formal zero-axiom AnTT proof of `shader_dsl` AST≡VM equivalence (`eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` via `Instr::ToBool`, strict DAG `valid_typed_ast`, pure primitive twins, and compositional `ExecSegment` proof), `#[total]` on `mesh_io::compute_stats` / `compute_diagnostics` (19 functions, iterative bottom-up merge sorts), standalone READMEs & proved `//bench:crate_bench` benchmarks for [`zstd_dec`](crates/zstd_dec/README.md), [`img_dec`](crates/img_dec/README.md), and [`png_out`](crates/png_out/README.md). Proved `ratshade_o3`: `1,258,552` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (77/77 tests + 8/8 live MCP tests).
-- [ ] **v1.0**: Multi-platform (`aarch64-linux` / Apple Silicon macOS) binaries and Shader DSL v0.2 (`--param key=val`).
+- [x] **v1.0 (`x86_64-linux`, local, verified)**: Shader DSL v0.2 `param` uniforms + all 8 presets upgraded (preserving zero-axiom AnTT AST≡VM equivalence proof), configurable solid & vertical gradient backdrops (`--bg`/`--bg-gradient`), lighting shortcuts (`--light-dir`/`--ambient`/`--exposure`), `--param`/`--list-params`/`--version`, batch `params` merging, POSIX [`install.sh`](install.sh), and MCP v1.0.0 (`ratshade_list_params`). Proved `ratshade_o3`: `1,387,520` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (88/88 tests + 9/9 live MCP tests).
+- [ ] **Future / Upstream-Tracked**: Multi-platform (`aarch64-linux` / Apple Silicon macOS) release binaries once upstream Rattle target support lands.
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone breakdown.
 

@@ -65,10 +65,23 @@
   - Added proved static O3 benchmark binary `//bench:crate_bench` (`426,048` B, zero `DT_NEEDED`) and Python 3 stdlib runner `bench/bench_crates.py`.
 - **Verification**: All 7 crates + `crate_bench` `proved = True` (0 axioms, 0 `unproved`, 0 `proved = False`), 77/77 unit tests + 8/8 live MCP tests passing, `ratshade_o3` = `1,258,552` B (1.20 MiB) static-PIE ELF with zero `DT_NEEDED`.
 
+### v1.0 (Completed locally, verified — `x86_64-linux`) — Shader DSL v0.2, Lighting/Background & Installer
+- **Shader DSL v0.2 (`crates/shader_dsl`, `shaders/`, `docs/SHADER_DSL.md`)**:
+  - Added `param <name>: <f32|vec2|vec3|vec4|bool> = <expr>;` declarations, `CompileError::ParamError`, `ParamSpec`, `ParamBinding`, `list_params`, `inspect_params`, `typecheck_with_params`, `parse_and_typecheck_with_params`, and `parse_and_compile_with_params`.
+  - Lowered parameters during typechecking to leading `TypedKind::Let` bindings preserving `valid_typed_ast`, keeping the entire zero-axiom AnTT AST≡VM equivalence proof intact with zero changes to `bytecode.rt`, `eval_ast.rt`, `eval_vm.rt`, `specs/`, or `proofs/Equiv.antt`.
+  - Upgraded all 8 built-in presets (`clay`, `pbr`, `wireframe`, `backface`, `normal`, `uv_checker`, `depth`, `albedo`) to v0.2 with bit-identical defaults to v0.1.
+- **Configurable backdrops (`crates/rasterizer`)**:
+  - Added `bg_bottom_{r,g,b}`, `set_solid_bg`, `set_gradient_bg`, and `fill_framebuffer_gradient` (`valid_fb` proved) supporting solid and vertical gradient backdrops across single-view, 4-view (per-quadrant), `ALPHA_BLEND`, and `render_diff`.
+- **CLI controls & batch support (`crates/cli`)**:
+  - Added `-V`/`--version` (`ratshade 1.0.0`), `--list-params`, repeatable `--param <key=val>` (all 5 types + `#RRGGBB`/`#RGB` `vec3` + `bool` variants), `--bg` (`dark`/`light`/`white`/`black`/`gray`/`studio` or RGB/hex), `--bg-gradient <top>:<bottom>`, `--light-dir`, `--ambient`, `--exposure`, and `--batch` JSON support with `params` merging over `defaults.params`.
+- **Installer & MCP v1.0 (`install.sh`, `integrations/`)**:
+  - Added POSIX `install.sh` (`--version`, `--dir`, `--repo`, `--help`, SHA-256 verification, clear unsupported-platform message).
+  - Upgraded MCP server (`SERVER_VERSION = "1.0.0"`), tests, README, and Agent Skill with `bg`/`bg_gradient`/`light_dir`/`ambient`/`exposure`/`params` and `ratshade_list_params`.
+- **Verification**: All 7 crates + `crate_bench` `proved = True` (0 axioms, 0 `unproved`, 0 `proved = False`), 88/88 unit tests + 9/9 live MCP tests passing, `ratshade_o3` = `1,387,520` B (1.32 MiB) static-PIE ELF with zero `DT_NEEDED`, 3 showcase renders visually verified.
+
 ---
 
-## Planned Milestones
+## Future / Upstream-Tracked
 
-### v1.0 — Multi-Platform & Shader DSL v0.2
-- `aarch64-linux` and Apple Silicon macOS release binaries (tracking upstream Rattle targets) plus an install script.
-- Shader DSL v0.2 with `--param key=val` runtime uniforms and configurable lighting/background.
+### Multi-Platform Binaries (deferred pending upstream Rattle targets)
+- `aarch64-linux` and Apple Silicon macOS release binaries once upstream Rattle supports those targets.
