@@ -20,7 +20,10 @@ pub enum ZstdError {
 }
 
 #[inline]
-pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16, ZstdError> {
+#[total]
+pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16, ZstdError>
+    ensures ok { (v : _) → result ≡ Ok v → off + 2 ≤ length data.now }
+{
     if off > data.len() || data.len() - off < 2 {
         return Err(ZstdError::CorruptData);
     }
@@ -28,7 +31,10 @@ pub(crate) fn read_u16_le(data: &[u8], off: usize) -> Result<u16, ZstdError> {
 }
 
 #[inline]
-pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ZstdError> {
+#[total]
+pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ZstdError>
+    ensures ok { (v : _) → result ≡ Ok v → off + 4 ≤ length data.now }
+{
     if off > data.len() || data.len() - off < 4 {
         return Err(ZstdError::CorruptData);
     }
@@ -39,7 +45,10 @@ pub(crate) fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ZstdError> {
 }
 
 #[inline]
-pub(crate) fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ZstdError> {
+#[total]
+pub(crate) fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ZstdError>
+    ensures ok { (v : _) → result ≡ Ok v → off + 8 ≤ length data.now }
+{
     let lo = read_u32_le(data, off)? as u64;
     let off4 = off.checked_add(4).ok_or(ZstdError::CorruptData)?;
     let hi = read_u32_le(data, off4)? as u64;
@@ -47,15 +56,16 @@ pub(crate) fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ZstdError> {
 }
 
 #[inline]
+#[total]
 pub(crate) fn highest_bit_u32(v: u32) -> u32 {
     if v == 0 {
         return 0;
     }
     let mut x = v;
     let mut r: u32 = 0;
-    while x > 1 {
+    'hb_loop: while x > 1 && r < 31 {
         x >>= 1;
-        r = r.saturating_add(1);
+        r += 1;
     }
     r
 }

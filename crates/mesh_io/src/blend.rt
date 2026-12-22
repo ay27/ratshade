@@ -20,9 +20,9 @@ use crate::blend_sdna::{
 };
 use crate::types::{
     AlphaMode, Material, Mesh, ParseError, SceneCamera, Texture, Triangle, Vec2, Vec3, Vec3f64,
-    Vec4, WrapMode, compute_smooth_normals, default_material, f64_to_finite_f32, vec2_zero,
-    vec3_default_up, vec3_to_f64, vec3_zero, vec3f64_cross, vec3f64_normalize_or, vec3f64_sub,
-    vec4_zero,
+    Vec4, WrapMode, compute_smooth_normals, default_material, f64_to_finite_f32, intern_object_name,
+    vec2_zero, vec3_default_up, vec3_to_f64, vec3_zero, vec3f64_cross, vec3f64_normalize_or,
+    vec3f64_sub, vec4_zero,
 };
 
 const MAX_DEPTH: usize = 64;
@@ -3413,6 +3413,35 @@ fn read_blend_uv(
     }
 }
 
+fn read_blend_object_name(bf: &BlendFile<'_>, ob_idx: usize) -> String {
+    let ob_blk = match bf.block_at(ob_idx) {
+        Some(b) => b,
+        None => return String::from("default"),
+    };
+    let ob = bf.block_bytes(ob_blk);
+    let os = ob_blk.sdna_nr;
+    let mut raw: &[u8] = &[];
+    if let Some(id_field) = bf.field(os, b"id") {
+        if let Some(id_struct) = bf.find_struct(b"ID") {
+            raw = bf.field_cstr(ob, id_field.offset, id_struct, b"name");
+        }
+    }
+    if raw.len() == 0 {
+        raw = bf.field_cstr(ob, 0, os, b"name");
+    }
+    if raw.len() > 2 && raw[0] == b'O' && raw[1] == b'B' {
+        raw = &raw[2..];
+    }
+    if raw.len() > 0 {
+        if let Ok(s) = core::str::from_utf8(raw) {
+            if !s.is_empty() {
+                return String::from(s);
+            }
+        }
+    }
+    String::from("default")
+}
+
 fn finish_blend_mesh(
     positions: Vec<Vec3>,
     normals: Vec<Vec3>,
@@ -3420,6 +3449,8 @@ fn finish_blend_mesh(
     triangles: Vec<Triangle>,
     materials: Vec<Material>,
     textures: Vec<Texture>,
+    object_names: Vec<String>,
+    triangle_objects: Vec<usize>,
 ) -> Result<Mesh, ParseError>
     ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
 {
@@ -3451,6 +3482,8 @@ fn finish_blend_mesh(
         triangles: checked_tris,
         materials,
         textures,
+        object_names,
+        triangle_objects,
     })
 }
 
@@ -3465,6 +3498,8 @@ fn emit_object_list(
     normals: &mut Vec<Vec3>,
     tangents: &mut Vec<Vec4>,
     triangles: &mut Vec<Triangle>,
+    object_names: &mut Vec<String>,
+    triangle_objects: &mut Vec<usize>,
     mat_ptrs: &mut Vec<u64>,
     mat_descs: &mut Vec<BlendMatDesc>,
     img_ptrs: &mut Vec<u64>,
@@ -3501,6 +3536,7 @@ fn emit_object_list(
                     img_ptrs,
                     color_bands,
                 );
+                let tri_before = triangles.len();
                 append_blend_mesh(
                     bf,
                     me_idx,
@@ -3513,6 +3549,15 @@ fn emit_object_list(
                     tangents,
                     triangles,
                 );
+                if triangles.len() > tri_before {
+                    let ob_name = read_blend_object_name(bf, ob_idx);
+                    let obj_id = intern_object_name(object_names, ob_name.as_str());
+                    let mut toi = tri_before;
+                    while toi < triangles.len() {
+                        triangle_objects.push(obj_id);
+                        toi += 1;
+                    }
+                }
             }
         }
 
@@ -3563,6 +3608,8 @@ fn emit_object_list(
                                 normals,
                                 tangents,
                                 triangles,
+                                object_names,
+                                triangle_objects,
                                 mat_ptrs,
                                 mat_descs,
                                 img_ptrs,
@@ -3584,6 +3631,8 @@ fn extract_scene_refs(
     Vec<Vec3>,
     Vec<Vec4>,
     Vec<Triangle>,
+    Vec<String>,
+    Vec<usize>,
     Vec<BlendMatDesc>,
     Vec<u64>,
     Vec<ColorBandData>,
@@ -3594,6 +3643,8 @@ fn extract_scene_refs(
     let mut normals: Vec<Vec3> = Vec::new();
     let mut tangents: Vec<Vec4> = Vec::new();
     let mut triangles: Vec<Triangle> = Vec::new();
+    let mut object_names: Vec<String> = Vec::new();
+    let mut triangle_objects: Vec<usize> = Vec::new();
 
     let mut mat_ptrs: Vec<u64> = Vec::new();
     let mut mat_descs: Vec<BlendMatDesc> = Vec::new();
@@ -3616,6 +3667,8 @@ fn extract_scene_refs(
         &mut normals,
         &mut tangents,
         &mut triangles,
+        &mut object_names,
+        &mut triangle_objects,
         &mut mat_ptrs,
         &mut mat_descs,
         &mut img_ptrs,
@@ -3627,6 +3680,8 @@ fn extract_scene_refs(
         normals,
         tangents,
         triangles,
+        object_names,
+        triangle_objects,
         mat_descs,
         img_ptrs,
         color_bands,
@@ -3652,13 +3707,24 @@ fn finish_blend_scene(
     normals: Vec<Vec3>,
     tangents: Vec<Vec4>,
     triangles: Vec<Triangle>,
+    object_names: Vec<String>,
+    triangle_objects: Vec<usize>,
     materials: Vec<Material>,
     textures: Vec<Texture>,
     camera: Option<SceneCamera>,
 ) -> Result<BlendScene, ParseError>
     ensures valid { (s : _) → result ≡ Ok s → specs.valid_mesh s.mesh }
 {
-    let mesh = finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)?;
+    let mesh = finish_blend_mesh(
+        positions,
+        normals,
+        tangents,
+        triangles,
+        materials,
+        textures,
+        object_names,
+        triangle_objects,
+    )?;
     Ok(BlendScene { mesh, camera })
 }
 
@@ -3668,7 +3734,7 @@ pub fn parse_blend(bytes: &[u8]) -> Result<Mesh, ParseError>
 {
     let buf = decompress_blend(bytes, 1)?;
     let bf = parse_blend_file(buf.as_slice())?;
-    let (positions, normals, tangents, triangles, mat_descs, img_ptrs, color_bands, _) =
+    let (positions, normals, tangents, triangles, object_names, triangle_objects, mat_descs, img_ptrs, color_bands, _) =
         extract_scene_refs(&bf);
     let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
     let mut ii: usize = 0;
@@ -3696,7 +3762,16 @@ pub fn parse_blend(bytes: &[u8]) -> Result<Mesh, ParseError>
     }
     let (materials, textures) =
         finalize_materials(mat_descs.as_slice(), decoded.as_mut_slice(), color_bands.as_slice());
-    finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)
+    finish_blend_mesh(
+        positions,
+        normals,
+        tangents,
+        triangles,
+        materials,
+        textures,
+        object_names,
+        triangle_objects,
+    )
 }
 
 /// Parses a Blender `.blend` file with parallel Zstd/image decoding, optional external
@@ -3712,7 +3787,7 @@ pub fn parse_blend_scene_with_options(
 {
     let buf = decompress_blend(bytes, threads)?;
     let bf = parse_blend_file(buf.as_slice())?;
-    let (positions, normals, tangents, triangles, mat_descs, img_ptrs, color_bands, chosen_scene) =
+    let (positions, normals, tangents, triangles, object_names, triangle_objects, mat_descs, img_ptrs, color_bands, chosen_scene) =
         extract_scene_refs(&bf);
     let camera = extract_scene_camera(&bf, chosen_scene, aspect);
     let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
@@ -3788,6 +3863,8 @@ pub fn parse_blend_scene_with_options(
         normals,
         tangents,
         triangles,
+        object_names,
+        triangle_objects,
         materials,
         textures,
         camera,

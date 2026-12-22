@@ -6,7 +6,9 @@ use core::num::casts::FloatCast;
 use mesh_io::{Mesh, MeshStats, Vec3};
 use shader_dsl::Program;
 
-use crate::camera::{RenderConfig, ViewLayout, auto_frame_camera_with_up};
+use crate::camera::{
+    RenderConfig, ViewLayout, auto_frame_camera_with_up, auto_frame_ortho_camera_with_up,
+};
 use crate::math::{
     f32_add, f32_ge, f32_le, f32_max, f32_min, f32_mul, f32_to_u8_color, safe_div, usize_to_f32,
     vec3_is_finite, vec3_zero,
@@ -446,16 +448,21 @@ pub fn render_diff(
 
     if config.width < 5 {
         let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
-        let cam = auto_frame_camera_with_up(
-            stats_b,
-            aspect,
-            config.yaw_deg,
-            config.pitch_deg,
-            config.fov_y_deg,
-            config.up_axis,
-        );
+        let cam = if config.ortho {
+            auto_frame_ortho_camera_with_up(stats_b, aspect, config.yaw_deg, config.pitch_deg, config.up_axis)
+        } else {
+            auto_frame_camera_with_up(
+                stats_b,
+                aspect,
+                config.yaw_deg,
+                config.pitch_deg,
+                config.fov_y_deg,
+                config.up_axis,
+            )
+        };
         let mut single_cfg = *config;
         single_cfg.layout = ViewLayout::Single;
+        single_cfg.transparent_bg = false;
         let fb = render_with_camera(mesh_b, program, &cam, &single_cfg);
         return DiffOutput {
             fb,
@@ -466,16 +473,21 @@ pub fn render_diff(
     let panel_w = (config.width - 2) / 3;
     if panel_w == 0 {
         let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
-        let cam = auto_frame_camera_with_up(
-            stats_b,
-            aspect,
-            config.yaw_deg,
-            config.pitch_deg,
-            config.fov_y_deg,
-            config.up_axis,
-        );
+        let cam = if config.ortho {
+            auto_frame_ortho_camera_with_up(stats_b, aspect, config.yaw_deg, config.pitch_deg, config.up_axis)
+        } else {
+            auto_frame_camera_with_up(
+                stats_b,
+                aspect,
+                config.yaw_deg,
+                config.pitch_deg,
+                config.fov_y_deg,
+                config.up_axis,
+            )
+        };
         let mut single_cfg = *config;
         single_cfg.layout = ViewLayout::Single;
+        single_cfg.transparent_bg = false;
         let fb = render_with_camera(mesh_b, program, &cam, &single_cfg);
         return DiffOutput {
             fb,
@@ -485,14 +497,24 @@ pub fn render_diff(
 
     let union_stats = union_mesh_stats(stats_a, stats_b);
     let panel_aspect = safe_div(usize_to_f32(panel_w), usize_to_f32(config.height));
-    let cam = auto_frame_camera_with_up(
-        &union_stats,
-        panel_aspect,
-        config.yaw_deg,
-        config.pitch_deg,
-        config.fov_y_deg,
-        config.up_axis,
-    );
+    let cam = if config.ortho {
+        auto_frame_ortho_camera_with_up(
+            &union_stats,
+            panel_aspect,
+            config.yaw_deg,
+            config.pitch_deg,
+            config.up_axis,
+        )
+    } else {
+        auto_frame_camera_with_up(
+            &union_stats,
+            panel_aspect,
+            config.yaw_deg,
+            config.pitch_deg,
+            config.fov_y_deg,
+            config.up_axis,
+        )
+    };
 
     let sub_cfg = RenderConfig {
         width: panel_w,
@@ -512,6 +534,8 @@ pub fn render_diff(
         bg_bottom_g: config.bg_bottom_g,
         bg_bottom_b: config.bg_bottom_b,
         ssao_strength: config.ssao_strength,
+        ortho: config.ortho,
+        transparent_bg: false,
     };
 
     let frame_a = render_with_camera_and_depth(mesh_a, program, &cam, &sub_cfg);

@@ -6,6 +6,7 @@ from Rattle.shader_dsl.specs use
     zero_values
 from Rattle.shader_dsl.crate.given use
     bytecode-impl-Compiler-compile_into-given, bytecode-impl-Compiler-compile_into-size-type,
+    bytecode-impl-Program-uses_input-given,
     eval_ast-eval_ast-given, eval_ast-eval_node-given, eval_ast-eval_node-size-type,
     eval_vm-eval_vm-given, lexer-tokenize-given,
     parser-impl-Parser-a-parse_additive-given, parser-impl-Parser-a-parse_cmp-given,
@@ -68,6 +69,12 @@ bytecode-impl-Compiler-compile_into = record {
     × (valid_code now.self.old.max_regs now.self.old.code)
     × (LetChainCorrect now.ast.now now.self-initial.old.next_reg now.dst now.depth now.node_id-initial now.node_id now.self.old.code now.self.old.max_regs (length now.self-initial.old.code) (length now.self.old.code));
   loop-node_id-measure = λ now. now.node_id;
+}
+
+abbrev pub bytecode-impl-Program-uses_input {𝓁} : bytecode-impl-Program-uses_input-given {𝓁, _}
+bytecode-impl-Program-uses_input = record {
+  loop-i = λ now. now.i ≤ now.len;
+  loop-i-measure = λ now. now.len - now.i;
 }
 
 abbrev pub lexer-tokenize {𝓁} : lexer-tokenize-given {𝓁, _}

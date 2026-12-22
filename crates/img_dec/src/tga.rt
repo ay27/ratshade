@@ -14,6 +14,7 @@ struct TgaHeader {
     alpha_bits: u8,
 }
 
+#[total]
 fn read_u16_le(data: &[u8], off: usize) -> Result<u16, DecodeError> {
     if off > data.len() || data.len() - off < 2 {
         return Err(DecodeError::CorruptData);
@@ -21,6 +22,7 @@ fn read_u16_le(data: &[u8], off: usize) -> Result<u16, DecodeError> {
     Ok((data[off] as u16) | ((data[off + 1] as u16) << 8))
 }
 
+#[total]
 fn cm_entry_bytes_of(bits: u8) -> usize {
     if bits == 15 || bits == 16 {
         2
@@ -33,6 +35,7 @@ fn cm_entry_bytes_of(bits: u8) -> usize {
     }
 }
 
+#[total]
 fn pixel_bytes_of(depth: u8) -> usize {
     if depth == 8 {
         1
@@ -47,23 +50,28 @@ fn pixel_bytes_of(depth: u8) -> usize {
     }
 }
 
+#[total]
 fn is_valid_image_type(t: u8) -> bool {
     t == 1 || t == 2 || t == 3 || t == 9 || t == 10 || t == 11
 }
 
+#[total]
 fn is_color_mapped(t: u8) -> bool {
     t == 1 || t == 9
 }
 
+#[total]
 fn is_true_color(t: u8) -> bool {
     t == 2 || t == 10
 }
 
+#[total]
 fn is_rle(t: u8) -> bool {
     t == 9 || t == 10 || t == 11
 }
 
 /// Strict TGA header plausibility check used by `decode_image` before dispatching to `decode_tga`.
+#[total]
 pub(crate) fn looks_like_tga(bytes: &[u8]) -> bool {
     if bytes.len() < 18 {
         return false;
@@ -169,11 +177,13 @@ pub(crate) fn looks_like_tga(bytes: &[u8]) -> bool {
     true
 }
 
+#[total]
 fn expand_5bit(v: u8) -> u8 {
     let c = v & 0x1f;
     (c << 3) | (c >> 2)
 }
 
+#[total]
 fn decode_truecolor_pixel(
     data: &[u8],
     off: usize,
@@ -206,6 +216,7 @@ fn decode_truecolor_pixel(
     }
 }
 
+#[total]
 fn decode_tga_pixel(
     bytes: &[u8],
     pos: usize,
@@ -261,6 +272,7 @@ fn decode_tga_pixel(
     }
 }
 
+#[total]
 fn decode_tga_stream(
     bytes: &[u8],
     hdr: TgaHeader,
@@ -287,7 +299,7 @@ fn decode_tga_stream(
             return Err(DecodeError::CorruptData);
         }
         let mut i: usize = 0;
-        while i < pixel_count {
+        'tga_raw: while i < pixel_count {
             let (r, g, b, a) = decode_tga_pixel(bytes, pos, hdr, cm_off, cm_entry_bytes)?;
             raw.push(r);
             raw.push(g);
@@ -301,7 +313,7 @@ fn decode_tga_stream(
         }
     } else {
         let mut decoded: usize = 0;
-        while decoded < pixel_count {
+        'tga_rle: while decoded < pixel_count {
             if pos >= bytes.len() {
                 return Err(DecodeError::CorruptData);
             }
@@ -317,7 +329,7 @@ fn decode_tga_stream(
                 let (r, g, b, a) = decode_tga_pixel(bytes, pos, hdr, cm_off, cm_entry_bytes)?;
                 pos += bpp;
                 let mut k: usize = 0;
-                while k < count {
+                'tga_rle_rep: while k < count {
                     raw.push(r);
                     raw.push(g);
                     raw.push(b);
@@ -333,7 +345,7 @@ fn decode_tga_stream(
                     return Err(DecodeError::CorruptData);
                 }
                 let mut k: usize = 0;
-                while k < count {
+                'tga_rle_lit: while k < count {
                     let (r, g, b, a) = decode_tga_pixel(bytes, pos, hdr, cm_off, cm_entry_bytes)?;
                     raw.push(r);
                     raw.push(g);
@@ -353,9 +365,10 @@ fn decode_tga_stream(
     Ok(raw)
 }
 
+#[total]
 fn all_rgba_alphas_zero(rgba: &[u8], pixel_count: usize) -> bool {
     let mut i: usize = 0;
-    while i < pixel_count {
+    'tga_alpha: while i < pixel_count {
         let a_off = match i.checked_mul(4).and_then(|o| o.checked_add(3)) {
             Some(v) => v,
             None => return false,
@@ -369,6 +382,7 @@ fn all_rgba_alphas_zero(rgba: &[u8], pixel_count: usize) -> bool {
 }
 
 /// Decodes a TGA byte slice into tightly packed RGBA8 pixels (row 0 = top).
+#[total]
 pub fn decode_tga(bytes: &[u8]) -> Result<Image, DecodeError>
     ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
 {

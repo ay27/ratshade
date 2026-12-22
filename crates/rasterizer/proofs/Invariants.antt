@@ -1,11 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.rasterizer.specs use valid_fb
+from Rattle.rasterizer.specs use valid_fb, valid_rgba_fb
 from Rattle.rasterizer.crate.given use
-    diff-build_diff_heatmap-given, ssao-apply_ssao-given, tile-blit_region-given, tile-blit_tile-given,
-    tile-fill_framebuffer-given, tile-fill_framebuffer_gradient-given, tile-rasterize_tile-given,
-    tile-render_with_camera_impl-given
+    diff-build_diff_heatmap-given, ssao-apply_ssao-given, tile-blit_region-given,
+    tile-blit_region_rgba-given, tile-blit_tile_rgba-given, tile-fill_framebuffer-given,
+    tile-fill_rgba_framebuffer-given, tile-fill_rgba_framebuffer_gradient-given,
+    tile-rasterize_tile-given, tile-render_grid_rgba-given, tile-render_with_camera_rgba_impl-given,
+    tile-rgba_to_rgb-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -17,8 +19,18 @@ tile-fill_framebuffer = record {
   loop-i = λ now. (now.i ≤ now.pixel_count) × (length now.pixels ≡ now.i * 3);
 }
 
-abbrev pub tile-fill_framebuffer_gradient {𝓁} : tile-fill_framebuffer_gradient-given {𝓁, _}
-tile-fill_framebuffer_gradient = record {
+abbrev pub tile-fill_rgba_framebuffer {𝓁} : tile-fill_rgba_framebuffer-given {𝓁, _}
+tile-fill_rgba_framebuffer = record {
+  loop-i = λ now. (now.i ≤ now.pixel_count) × (length now.pixels ≡ now.i * 4);
+}
+
+abbrev pub tile-fill_rgba_framebuffer_gradient {𝓁} : tile-fill_rgba_framebuffer_gradient-given {𝓁, _}
+tile-fill_rgba_framebuffer_gradient = record {
+  loop-i = λ now. (now.i ≤ now.pixel_count) × (length now.pixels ≡ now.i * 4);
+}
+
+abbrev pub tile-rgba_to_rgb {𝓁} : tile-rgba_to_rgb-given {𝓁, _}
+tile-rgba_to_rgb = record {
   loop-i = λ now. (now.i ≤ now.pixel_count) × (length now.pixels ≡ now.i * 3);
 }
 
@@ -32,13 +44,25 @@ tile-rasterize_tile = record {
   loop-ox = λ now. ⊤;
 }
 
-abbrev pub tile-blit_tile {𝓁} : tile-blit_tile-given {𝓁, _}
-tile-blit_tile = record {
+abbrev pub tile-blit_tile_rgba {𝓁} : tile-blit_tile_rgba-given {𝓁, _}
+tile-blit_tile_rgba = record {
   loop-ly = λ now.
     (now.fb.old.width ≡ now.fb-initial.old.width)
     × (now.fb.old.height ≡ now.fb-initial.old.height)
     × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
   loop-lx = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+}
+
+abbrev pub tile-blit_region_rgba {𝓁} : tile-blit_region_rgba-given {𝓁, _}
+tile-blit_region_rgba = record {
+  loop-sy = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+  loop-sx = λ now.
     (now.fb.old.width ≡ now.fb-initial.old.width)
     × (now.fb.old.height ≡ now.fb-initial.old.height)
     × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
@@ -64,9 +88,14 @@ ssao-apply_ssao = record {
     × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
 }
 
-abbrev pub tile-render_with_camera_impl {𝓁} : tile-render_with_camera_impl-given {𝓁, _}
-tile-render_with_camera_impl = record {
-  loop-i = λ now. valid_fb now.fb;
+abbrev pub tile-render_with_camera_rgba_impl {𝓁} : tile-render_with_camera_rgba_impl-given {𝓁, _}
+tile-render_with_camera_rgba_impl = record {
+  loop-i = λ now. valid_rgba_fb now.fb;
+}
+
+abbrev pub tile-render_grid_rgba {𝓁} : tile-render_grid_rgba-given {𝓁, _}
+tile-render_grid_rgba = record {
+  loop-k = λ now. valid_rgba_fb now.fb;
 }
 
 abbrev pub diff-build_diff_heatmap {𝓁} : diff-build_diff_heatmap-given {𝓁, _}

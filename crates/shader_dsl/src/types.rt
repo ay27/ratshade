@@ -67,6 +67,8 @@ pub struct FragCtx {
     pub emissive_g: f32,
     pub emissive_b: f32,
     pub has_texture: bool,
+    pub material_id: f32,
+    pub island_id: f32,
 }
 
 /// Static value types in `.rsl`.
@@ -89,7 +91,7 @@ pub enum Value {
     Bool(bool),
 }
 
-/// All 19 read-only fields exposed from `FragCtx`.
+/// All 21 read-only fields exposed from `FragCtx`.
 #[derive(Clone, Copy, Drop, PartialEq, Eq)]
 pub enum InputKind {
     Pos,
@@ -111,6 +113,8 @@ pub enum InputKind {
     Ao,
     Emissive,
     HasTexture,
+    MaterialId,
+    IslandId,
 }
 
 /// Unary operators.
@@ -252,6 +256,10 @@ pub fn lookup_input(name: &[u8]) -> Option<(InputKind, Ty)> {
         Some((InputKind::Emissive, Ty::Vec3))
     } else if bytes_eq(name, b"has_texture") {
         Some((InputKind::HasTexture, Ty::Bool))
+    } else if bytes_eq(name, b"material_id") {
+        Some((InputKind::MaterialId, Ty::F32))
+    } else if bytes_eq(name, b"island_id") {
+        Some((InputKind::IslandId, Ty::F32))
     } else {
         None
     }
@@ -586,6 +594,8 @@ pub fn load_input(kind: InputKind, ctx: &FragCtx) -> Value
         InputKind::Ao => Value::Float(ctx.ao),
         InputKind::Emissive => Value::Vec3(ctx.emissive_r, ctx.emissive_g, ctx.emissive_b),
         InputKind::HasTexture => Value::Bool(ctx.has_texture),
+        InputKind::MaterialId => Value::Float(ctx.material_id),
+        InputKind::IslandId => Value::Float(ctx.island_id),
     }
 }
 

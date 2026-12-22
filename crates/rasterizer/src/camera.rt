@@ -12,6 +12,9 @@ use crate::math::{
 pub enum ViewLayout {
     Single,
     FourView,
+    SixView,
+    Turntable(usize),
+    UvLayout,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Drop)]
@@ -44,6 +47,8 @@ pub struct Camera {
     pub fov_y_deg: f32,
     pub near: f32,
     pub far: f32,
+    pub ortho: bool,
+    pub ortho_half_height: f32,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -65,6 +70,8 @@ pub struct RenderConfig {
     pub bg_bottom_g: u8,
     pub bg_bottom_b: u8,
     pub ssao_strength: f32,
+    pub ortho: bool,
+    pub transparent_bg: bool,
 }
 
 impl RenderConfig {
@@ -87,6 +94,8 @@ impl RenderConfig {
             bg_bottom_g: 26,
             bg_bottom_b: 32,
             ssao_strength: 0.0,
+            ortho: false,
+            transparent_bg: false,
         }
     }
 
@@ -117,19 +126,25 @@ impl RenderConfig {
     }
 }
 
-/// Frames the projected 8 corners of `stats`'s AABB to fill roughly 86% of the
-/// limiting viewport axis relative to the specified model `up_axis`.
-///
-/// Empty, single-point, or non-finite bounding boxes fall back cleanly to a unit
-/// cube centered at the origin so `eye`, `near`, and `far` are always valid.
-pub fn auto_frame_camera_with_up(
+#[derive(Drop)]
+struct FramingData {
+    target: Vec3,
+    half: Vec3,
+    radius: f32,
+    up_vec: Vec3,
+    cam_right: Vec3,
+    cam_up: Vec3,
+    cam_back: Vec3,
+    safe_aspect: f32,
+}
+
+fn framing_basis(
     stats: &MeshStats,
     aspect: f32,
     yaw_deg: f32,
     pitch_deg: f32,
-    fov_y_deg: f32,
     up_axis: UpAxis,
-) -> Camera {
+) -> FramingData {
     let valid_bbox = stats.vertex_count > 0
         && vec3_is_finite(stats.bbox_min)
         && vec3_is_finite(stats.bbox_max)
@@ -150,14 +165,9 @@ pub fn auto_frame_camera_with_up(
         (vec3_zero(), vec3(1.0, 1.0, 1.0), 1.7320508)
     };
 
-    let safe_fov = f32_clamp(if fov_y_deg.is_finite() { fov_y_deg } else { 45.0 }, 5.0, 170.0);
     let safe_aspect = f32_clamp(if aspect.is_finite() { aspect } else { 1.0 }, 0.01, 100.0);
     let safe_yaw = if yaw_deg.is_finite() { yaw_deg } else { 0.0 };
     let safe_pitch = f32_clamp(if pitch_deg.is_finite() { pitch_deg } else { 0.0 }, -89.0, 89.0);
-
-    let half_fov_y = f32_mul(deg_to_rad(safe_fov), 0.5);
-    let tan_y = f32_max(safe_tan(half_fov_y), 0.05);
-    let tan_x = f32_max(f32_mul(tan_y, safe_aspect), 0.05);
 
     let (right_axis, up_vec, front_axis) = up_axis_basis(up_axis);
     let yaw = deg_to_rad(safe_yaw);
@@ -174,13 +184,23 @@ pub fn auto_frame_camera_with_up(
     let cam_right = vec3_normalize_or(vec3_cross(up_vec, cam_back), right_axis);
     let cam_up = vec3_normalize_or(vec3_cross(cam_back, cam_right), up_vec);
 
-    let fill: f32 = 0.86;
-    let eff_tan_x = f32_max(f32_mul(fill, tan_x), 0.01);
-    let eff_tan_y = f32_max(f32_mul(fill, tan_y), 0.01);
+    FramingData {
+        target,
+        half,
+        radius,
+        up_vec,
+        cam_right,
+        cam_up,
+        cam_back,
+        safe_aspect,
+    }
+}
+
+fn half_corners(half: Vec3) -> [Vec3; 8] {
     let hx = half.x;
     let hy = half.y;
     let hz = half.z;
-    let corners: [Vec3; 8] = [
+    [
         vec3(f32_sub(0.0, hx), f32_sub(0.0, hy), f32_sub(0.0, hz)),
         vec3(hx, f32_sub(0.0, hy), f32_sub(0.0, hz)),
         vec3(f32_sub(0.0, hx), hy, f32_sub(0.0, hz)),
@@ -189,28 +209,53 @@ pub fn auto_frame_camera_with_up(
         vec3(hx, f32_sub(0.0, hy), hz),
         vec3(f32_sub(0.0, hx), hy, hz),
         vec3(hx, hy, hz),
-    ];
+    ]
+}
+
+/// Frames the projected 8 corners of `stats`'s AABB to fill roughly 86% of the
+/// limiting viewport axis relative to the specified model `up_axis`.
+///
+/// Empty, single-point, or non-finite bounding boxes fall back cleanly to a unit
+/// cube centered at the origin so `eye`, `near`, and `far` are always valid.
+pub fn auto_frame_camera_with_up(
+    stats: &MeshStats,
+    aspect: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    fov_y_deg: f32,
+    up_axis: UpAxis,
+) -> Camera {
+    let fd = framing_basis(stats, aspect, yaw_deg, pitch_deg, up_axis);
+    let safe_fov = f32_clamp(if fov_y_deg.is_finite() { fov_y_deg } else { 45.0 }, 5.0, 170.0);
+    let half_fov_y = f32_mul(deg_to_rad(safe_fov), 0.5);
+    let tan_y = f32_max(safe_tan(half_fov_y), 0.05);
+    let tan_x = f32_max(f32_mul(tan_y, fd.safe_aspect), 0.05);
+
+    let fill: f32 = 0.86;
+    let eff_tan_x = f32_max(f32_mul(fill, tan_x), 0.01);
+    let eff_tan_y = f32_max(f32_mul(fill, tan_y), 0.01);
+    let corners = half_corners(fd.half);
 
     let mut max_rz: f32 = 0.0;
     let mut req_dist: f32 = 0.0;
     let mut i: usize = 0;
     while i < 8 {
         let c = corners[i];
-        let rx = f32_abs(vec3_dot(c, cam_right));
-        let ry = f32_abs(vec3_dot(c, cam_up));
-        let rz = vec3_dot(c, cam_back);
+        let rx = f32_abs(vec3_dot(c, fd.cam_right));
+        let ry = f32_abs(vec3_dot(c, fd.cam_up));
+        let rz = vec3_dot(c, fd.cam_back);
         max_rz = f32_max(max_rz, rz);
         let d_x = f32_add(rz, safe_div(rx, eff_tan_x));
         let d_y = f32_add(rz, safe_div(ry, eff_tan_y));
         req_dist = f32_max(req_dist, f32_max(d_x, d_y));
         i += 1;
     }
-    let dist = f32_max(req_dist, f32_add(max_rz, f32_mul(radius, 0.25)));
-    let eye = vec3_add(target, vec3_scale(cam_back, dist));
+    let dist = f32_max(req_dist, f32_add(max_rz, f32_mul(fd.radius, 0.25)));
+    let eye = vec3_add(fd.target, vec3_scale(fd.cam_back, dist));
 
-    let min_near = f32_max(f32_mul(radius, 0.02), 1.0e-3);
+    let min_near = f32_max(f32_mul(fd.radius, 0.02), 1.0e-3);
     let near = f32_max(f32_mul(f32_sub(dist, max_rz), 0.5), min_near);
-    let far_cand = f32_add(dist, f32_add(max_rz, f32_mul(radius, 0.5)));
+    let far_cand = f32_add(dist, f32_add(max_rz, f32_mul(fd.radius, 0.5)));
     let far = if f32_lt(far_cand, f32_add(near, 1.0)) {
         f32_add(near, 1.0)
     } else {
@@ -219,11 +264,66 @@ pub fn auto_frame_camera_with_up(
 
     Camera {
         eye,
-        target,
-        up: up_vec,
+        target: fd.target,
+        up: fd.up_vec,
         fov_y_deg: safe_fov,
         near,
         far,
+        ortho: false,
+        ortho_half_height: 1.0,
+    }
+}
+
+/// Frames the projected 8 corners of `stats`'s AABB orthographically to fill
+/// roughly 86% of the limiting viewport axis relative to `up_axis`.
+pub fn auto_frame_ortho_camera_with_up(
+    stats: &MeshStats,
+    aspect: f32,
+    yaw_deg: f32,
+    pitch_deg: f32,
+    up_axis: UpAxis,
+) -> Camera {
+    let fd = framing_basis(stats, aspect, yaw_deg, pitch_deg, up_axis);
+    let corners = half_corners(fd.half);
+
+    let mut max_rx: f32 = 0.0;
+    let mut max_ry: f32 = 0.0;
+    let mut max_rz: f32 = 0.0;
+    let mut i: usize = 0;
+    while i < 8 {
+        let c = corners[i];
+        max_rx = f32_max(max_rx, f32_abs(vec3_dot(c, fd.cam_right)));
+        max_ry = f32_max(max_ry, f32_abs(vec3_dot(c, fd.cam_up)));
+        max_rz = f32_max(max_rz, vec3_dot(c, fd.cam_back));
+        i += 1;
+    }
+
+    let fill: f32 = 0.86;
+    let hh_y = safe_div(max_ry, fill);
+    let hh_x = safe_div(safe_div(max_rx, fd.safe_aspect), fill);
+    let ortho_half_height = f32_max(f32_max(hh_y, hh_x), 1.0e-3);
+
+    let dist = f32_add(max_rz, f32_max(fd.radius, 0.5));
+    let eye = vec3_add(fd.target, vec3_scale(fd.cam_back, dist));
+
+    let min_near = f32_max(f32_mul(fd.radius, 0.02), 1.0e-3);
+    let near = f32_max(f32_mul(f32_sub(dist, max_rz), 0.5), min_near);
+    let far_cand = f32_add(dist, f32_add(max_rz, f32_mul(fd.radius, 0.5)));
+    let far = if f32_lt(far_cand, f32_add(near, 1.0)) {
+        f32_add(near, 1.0)
+    } else {
+        far_cand
+    };
+
+    Camera {
+        eye,
+        target: fd.target,
+        up: fd.up_vec,
+        fov_y_deg: 45.0,
+        near,
+        far,
+        ortho: true,
+        ortho_half_height,
     }
 }
 

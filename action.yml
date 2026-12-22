@@ -1,0 +1,104 @@
+name: "ratshade Mesh Check"
+description: "Run formally verified 3D mesh QA gates, topology stats, and PR visual diff triptychs using ratshade."
+branding:
+  icon: "box"
+  color: "blue"
+
+inputs:
+  files:
+    description: "Optional glob, newline-, or space-separated list of 3D files (.obj, .ply, .stl, .glb, .gltf, .blend, .fbx). Defaults to auto-detecting changed 3D files via git diff."
+    required: false
+    default: ""
+  base-ref:
+    description: "Optional git ref for changed-file auto-detection and base-vs-head `ratshade diff` triptychs."
+    required: false
+    default: ""
+  shader:
+    description: "Built-in shader preset or path to a custom .rsl shader used for diff triptychs."
+    required: false
+    default: "clay"
+  size:
+    description: "Output image dimensions (WxH) for diff triptychs."
+    required: false
+    default: "800x600"
+  fail-on:
+    description: "Optional comma-separated mesh QA gate rules passed to `ratshade --fail-on`."
+    required: false
+    default: ""
+  fail-on-diff:
+    description: "Optional diff changed-ratio threshold (0..=1) passed to `ratshade diff --fail-on-diff`."
+    required: false
+    default: ""
+  version:
+    description: "Release tag to install via install.sh when ratshade-bin is unset (default: latest)."
+    required: false
+    default: "latest"
+  artifact-dir:
+    description: "Directory where summary.json, summary.md, stats JSON, and diff triptych PNGs are written."
+    required: false
+    default: "ratshade-report"
+  ratshade-bin:
+    description: "Optional path to a preinstalled ratshade binary (skips install.sh download for offline/local testing)."
+    required: false
+    default: ""
+
+outputs:
+  passed:
+    description: "Whether all mesh QA and visual diff checks passed ('true' or 'false')."
+    value: ${{ steps.check.outputs.passed }}
+  checked-count:
+    description: "Number of 3D mesh files checked."
+    value: ${{ steps.check.outputs.checked-count }}
+  failed-count:
+    description: "Number of 3D mesh files that failed QA gates, diff thresholds, or execution."
+    value: ${{ steps.check.outputs.failed-count }}
+  report-dir:
+    description: "Directory containing summary.json, summary.md, and generated artifacts."
+    value: ${{ steps.check.outputs.report-dir }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Resolve ratshade binary
+      id: bin
+      shell: bash
+      env:
+        INPUT_RATSHADE_BIN: ${{ inputs.ratshade-bin }}
+        INPUT_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [ -n "$INPUT_RATSHADE_BIN" ]; then
+          if [ ! -x "$INPUT_RATSHADE_BIN" ]; then
+            echo "::error::ratshade-bin is not executable: $INPUT_RATSHADE_BIN"
+            exit 1
+          fi
+          echo "path=$INPUT_RATSHADE_BIN" >> "$GITHUB_OUTPUT"
+        else
+          install_dir="${RUNNER_TEMP:-/tmp}/ratshade-bin"
+          sh "${{ github.action_path }}/install.sh" --version "$INPUT_VERSION" --dir "$install_dir"
+          echo "path=$install_dir/ratshade" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Run ratshade mesh checks
+      id: check
+      shell: bash
+      env:
+        RATSHADE_BIN: ${{ steps.bin.outputs.path }}
+        INPUT_FILES: ${{ inputs.files }}
+        INPUT_BASE_REF: ${{ inputs.base-ref }}
+        INPUT_SHADER: ${{ inputs.shader }}
+        INPUT_SIZE: ${{ inputs.size }}
+        INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        INPUT_FAIL_ON_DIFF: ${{ inputs.fail-on-diff }}
+        INPUT_ARTIFACT_DIR: ${{ inputs.artifact-dir }}
+      run: |
+        set -euo pipefail
+        python3 "${{ github.action_path }}/scripts/action_mesh_check.py" \
+          --ratshade-bin "$RATSHADE_BIN" \
+          --files "$INPUT_FILES" \
+          --base-ref "$INPUT_BASE_REF" \
+          --shader "$INPUT_SHADER" \
+          --size "$INPUT_SIZE" \
+          --fail-on "$INPUT_FAIL_ON" \
+          --fail-on-diff "$INPUT_FAIL_ON_DIFF" \
+          --artifact-dir "$INPUT_ARTIFACT_DIR"

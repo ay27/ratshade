@@ -4,9 +4,10 @@ use core::num::MaybeNan;
 use core::num::casts::FloatCast;
 
 use crate::types::{
-    Mesh, MeshDiagnostics, MeshStats, Texture, Vec2, Vec3, Vec3f64, finite_f64_from_maybe,
-    is_finite_vec2, is_finite_vec3, vec2_zero, vec3_to_f64, vec3_zero, vec3f64_add, vec3f64_cross,
-    vec3f64_len, vec3f64_sub,
+    Material, Mesh, MeshDiagnostics, MeshStats, Texture, Triangle, Vec2, Vec3, Vec3f64, Vec4,
+    compute_smooth_normals, eq_bytes, finite_f64_from_maybe, is_finite_vec2, is_finite_vec3,
+    vec2_zero, vec3_to_f64, vec3_zero, vec3f64_add, vec3f64_cross, vec3f64_len, vec3f64_sub,
+    vec4_zero,
 };
 
 const DEGENERATE_AREA2_EPS: f64 = 1.0e-12;
@@ -658,4 +659,302 @@ pub fn compute_diagnostics(mesh: &Mesh) -> MeshDiagnostics {
         missing_texture_refs,
         texture_bytes,
     }
+}
+
+/// Groups triangles into connected islands sharing vertices via iterative Union-Find
+/// and assigns compact 0-based dense island IDs in first-seen triangle order.
+#[total]
+pub fn compute_triangle_islands(mesh: &Mesh) -> Vec<usize> {
+    let vlen = mesh.positions.len();
+    let tlen = mesh.triangles.len();
+    if tlen == 0 {
+        return Vec::new();
+    }
+
+    let mut parent: Vec<usize> = Vec::with_capacity(vlen);
+    let mut rank: Vec<u8> = Vec::with_capacity(vlen);
+    let mut root_to_island: Vec<usize> = Vec::with_capacity(vlen);
+    let mut vi: usize = 0;
+    while vi < vlen {
+        parent.push(vi);
+        rank.push(0);
+        root_to_island.push(usize::MAX);
+        vi += 1;
+    }
+
+    let mut ti: usize = 0;
+    while ti < tlen {
+        let tri = mesh.triangles[ti];
+        if tri.i0 < vlen && tri.i1 < vlen && tri.i2 < vlen {
+            dsu_union(parent.as_mut_slice(), rank.as_mut_slice(), tri.i0, tri.i1);
+            dsu_union(parent.as_mut_slice(), rank.as_mut_slice(), tri.i1, tri.i2);
+        }
+        ti += 1;
+    }
+
+    let mut out: Vec<usize> = Vec::with_capacity(tlen);
+    let mut next_id: usize = 0;
+    let mut oj: usize = 0;
+    while oj < tlen {
+        let tri = mesh.triangles[oj];
+        if tri.i0 < vlen && tri.i1 < vlen && tri.i2 < vlen {
+            let root = dsu_find(parent.as_mut_slice(), tri.i0);
+            if root < root_to_island.len() {
+                if root_to_island[root] == usize::MAX {
+                    root_to_island[root] = next_id;
+                    next_id = next_id.saturating_add(1);
+                }
+                out.push(root_to_island[root]);
+            } else {
+                let id = next_id;
+                next_id = next_id.saturating_add(1);
+                out.push(id);
+            }
+        } else {
+            let id = next_id;
+            next_id = next_id.saturating_add(1);
+            out.push(id);
+        }
+        oj += 1;
+    }
+    out
+}
+
+fn push_filtered_tri_checked(
+    triangles: &mut Vec<Triangle>,
+    vlen: usize,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    material_id: usize,
+) -> bool
+    requires valid_in { specs.all_valid_tris vlen triangles.old }
+    ensures valid_out { specs.all_valid_tris vlen triangles.new }
+{
+    if i0 < vlen && i1 < vlen && i2 < vlen {
+        triangles.push(Triangle {
+            i0,
+            i1,
+            i2,
+            uv0,
+            uv1,
+            uv2,
+            material_id,
+        });
+        true
+    } else {
+        false
+    }
+}
+
+fn remap_filtered_vertex(
+    old_idx: usize,
+    src_positions: &[Vec3],
+    src_normals: &[Vec3],
+    src_tangents: &[Vec4],
+    has_normals: bool,
+    has_tangents: bool,
+    remap: &mut [usize],
+    out_positions: &mut Vec<Vec3>,
+    out_normals: &mut Vec<Vec3>,
+    out_tangents: &mut Vec<Vec4>,
+) -> Option<usize> {
+    if old_idx >= src_positions.len() || old_idx >= remap.len() {
+        return None;
+    }
+    let existing = remap[old_idx];
+    if existing != usize::MAX {
+        return Some(existing);
+    }
+    let new_idx = out_positions.len();
+    remap[old_idx] = new_idx;
+    out_positions.push(src_positions[old_idx]);
+    if has_normals && old_idx < src_normals.len() {
+        out_normals.push(src_normals[old_idx]);
+    }
+    if has_tangents && old_idx < src_tangents.len() {
+        out_tangents.push(src_tangents[old_idx]);
+    } else if has_tangents {
+        out_tangents.push(vec4_zero());
+    }
+    Some(new_idx)
+}
+
+fn clone_texture_stats(tex: &Texture) -> Texture {
+    let mut pixels: Vec<u8> = Vec::with_capacity(tex.pixels.len());
+    pixels.extend_from_slice(tex.pixels.as_slice());
+    Texture {
+        width: tex.width,
+        height: tex.height,
+        pixels,
+        wrap_s: tex.wrap_s,
+        wrap_t: tex.wrap_t,
+    }
+}
+
+/// Extracts all triangles belonging to the exact named object in `mesh.object_names`,
+/// compactly remapping vertex indices while preserving vertex attributes, materials, and textures.
+pub fn filter_mesh_by_object(mesh: &Mesh, object_name: &str) -> Option<Mesh>
+    ensures valid { (m : _) → result ≡ Some m → specs.valid_mesh m }
+{
+    let target_bytes = object_name.as_bytes();
+    let mut target_id: Option<usize> = None;
+    let mut oi: usize = 0;
+    while oi < mesh.object_names.len() {
+        if eq_bytes(mesh.object_names[oi].as_bytes(), target_bytes) {
+            target_id = Some(oi);
+            break;
+        }
+        oi += 1;
+    }
+    let match_obj = match target_id {
+        Some(id) => id,
+        None => return None,
+    };
+
+    let vlen = mesh.positions.len();
+    let tlen = mesh.triangles.len();
+    let has_normals = mesh.normals.len() == vlen;
+    let has_tangents = mesh.tangents.len() == vlen;
+
+    let mut remap: Vec<usize> = Vec::with_capacity(vlen);
+    let mut ri: usize = 0;
+    while ri < vlen {
+        remap.push(usize::MAX);
+        ri += 1;
+    }
+
+    let mut out_positions: Vec<Vec3> = Vec::new();
+    let mut out_normals: Vec<Vec3> = Vec::new();
+    let mut out_tangents: Vec<Vec4> = Vec::new();
+    let mut raw_tris: Vec<Triangle> = Vec::new();
+
+    let mut ti: usize = 0;
+    while ti < tlen {
+        if ti < mesh.triangle_objects.len() && mesh.triangle_objects[ti] == match_obj {
+            let tri = mesh.triangles[ti];
+            if tri.i0 < vlen && tri.i1 < vlen && tri.i2 < vlen {
+                let n0 = remap_filtered_vertex(
+                    tri.i0,
+                    mesh.positions.as_slice(),
+                    mesh.normals.as_slice(),
+                    mesh.tangents.as_slice(),
+                    has_normals,
+                    has_tangents,
+                    remap.as_mut_slice(),
+                    &mut out_positions,
+                    &mut out_normals,
+                    &mut out_tangents,
+                );
+                let n1 = remap_filtered_vertex(
+                    tri.i1,
+                    mesh.positions.as_slice(),
+                    mesh.normals.as_slice(),
+                    mesh.tangents.as_slice(),
+                    has_normals,
+                    has_tangents,
+                    remap.as_mut_slice(),
+                    &mut out_positions,
+                    &mut out_normals,
+                    &mut out_tangents,
+                );
+                let n2 = remap_filtered_vertex(
+                    tri.i2,
+                    mesh.positions.as_slice(),
+                    mesh.normals.as_slice(),
+                    mesh.tangents.as_slice(),
+                    has_normals,
+                    has_tangents,
+                    remap.as_mut_slice(),
+                    &mut out_positions,
+                    &mut out_normals,
+                    &mut out_tangents,
+                );
+                if let (Some(i0), Some(i1), Some(i2)) = (n0, n1, n2) {
+                    raw_tris.push(Triangle {
+                        i0,
+                        i1,
+                        i2,
+                        uv0: tri.uv0,
+                        uv1: tri.uv1,
+                        uv2: tri.uv2,
+                        material_id: tri.material_id,
+                    });
+                }
+            }
+        }
+        ti += 1;
+    }
+
+    if raw_tris.len() == 0 || out_positions.len() == 0 {
+        return None;
+    }
+
+    let out_vlen = out_positions.len();
+    let mut checked_tris: Vec<Triangle> = Vec::with_capacity(raw_tris.len());
+    let mut cti: usize = 0;
+    while cti < raw_tris.len() {
+        let tr = raw_tris[cti];
+        let _ = push_filtered_tri_checked(
+            &mut checked_tris,
+            out_vlen,
+            tr.i0,
+            tr.i1,
+            tr.i2,
+            tr.uv0,
+            tr.uv1,
+            tr.uv2,
+            tr.material_id,
+        );
+        cti += 1;
+    }
+    if checked_tris.len() == 0 {
+        return None;
+    }
+
+    let final_normals = if has_normals && out_normals.len() == out_vlen {
+        out_normals
+    } else {
+        compute_smooth_normals(out_positions.as_slice(), checked_tris.as_slice())
+    };
+    if final_normals.len() != out_positions.len() {
+        return None;
+    }
+
+    let mut materials: Vec<Material> = Vec::with_capacity(mesh.materials.len());
+    let mut mi: usize = 0;
+    while mi < mesh.materials.len() {
+        materials.push(mesh.materials[mi]);
+        mi += 1;
+    }
+
+    let mut textures: Vec<Texture> = Vec::with_capacity(mesh.textures.len());
+    let mut txi: usize = 0;
+    while txi < mesh.textures.len() {
+        textures.push(clone_texture_stats(&mesh.textures[txi]));
+        txi += 1;
+    }
+
+    let mut object_names: Vec<String> = Vec::with_capacity(1);
+    object_names.push(String::from(object_name));
+    let mut triangle_objects: Vec<usize> = Vec::with_capacity(checked_tris.len());
+    let mut toi: usize = 0;
+    while toi < checked_tris.len() {
+        triangle_objects.push(0);
+        toi += 1;
+    }
+
+    Some(Mesh {
+        positions: out_positions,
+        normals: final_normals,
+        tangents: out_tangents,
+        triangles: checked_tris,
+        materials,
+        textures,
+        object_names,
+        triangle_objects,
+    })
 }

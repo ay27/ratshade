@@ -17,6 +17,7 @@ pub(crate) struct FseTable {
 }
 
 impl FseTable {
+    #[total]
     pub(crate) fn empty() -> FseTable {
         FseTable {
             acc_log: 0,
@@ -24,6 +25,7 @@ impl FseTable {
         }
     }
 
+    #[total]
     pub(crate) fn rle(symbol: u8) -> FseTable {
         let mut entries: Vec<FseEntry> = Vec::with_capacity(1);
         entries.push(FseEntry {
@@ -38,6 +40,7 @@ impl FseTable {
     }
 
     #[inline]
+    #[total]
     pub(crate) fn entry(&self, state: usize) -> Result<FseEntry, ZstdError> {
         if state < self.entries.len() {
             Ok(self.entries[state])
@@ -66,6 +69,7 @@ pub(crate) const OF_DEFAULT: [i32; 29] = [
 ];
 
 /// Builds an FSE decoding table from normalized probabilities summing to `1 << acc_log`.
+#[total]
 pub(crate) fn build_fse_table(norm: &[i32], acc_log: u32) -> Result<FseTable, ZstdError> {
     if acc_log == 0 || acc_log > MAX_FSE_LOG || norm.is_empty() || norm.len() > 256 {
         return Err(ZstdError::CorruptData);
@@ -85,7 +89,7 @@ pub(crate) fn build_fse_table(norm: &[i32], acc_log: u32) -> Result<FseTable, Zs
     let mut high_threshold = table_size;
     let mut sum: usize = 0;
     let mut s: usize = 0;
-    while s < norm.len() {
+    'norm_sum: while s < norm.len() {
         let p = norm[s];
         if p == -1 {
             if high_threshold == 0 {
@@ -118,25 +122,26 @@ pub(crate) fn build_fse_table(norm: &[i32], acc_log: u32) -> Result<FseTable, Zs
 
     let mut pos: usize = 0;
     s = 0;
-    while s < norm.len() {
+    'spread_sym: while s < norm.len() {
         let p = norm[s];
         if p > 0 {
             if high_threshold == 0 {
                 return Err(ZstdError::CorruptData);
             }
-            let mut k: i32 = 0;
-            while k < p {
+            let p_u = p as usize;
+            let mut k: usize = 0;
+            'spread_k: while k < p_u {
                 if pos >= sym_at.len() {
                     return Err(ZstdError::CorruptData);
                 }
                 sym_at[pos] = s as u8;
                 pos = pos.wrapping_add(step) & table_mask;
                 let mut guard: usize = 0;
-                while pos >= high_threshold {
-                    guard = guard.saturating_add(1);
-                    if guard > table_size {
+                'spread_guard: while pos >= high_threshold {
+                    if guard >= table_size {
                         return Err(ZstdError::CorruptData);
                     }
+                    guard += 1;
                     pos = pos.wrapping_add(step) & table_mask;
                 }
                 k += 1;
@@ -147,7 +152,7 @@ pub(crate) fn build_fse_table(norm: &[i32], acc_log: u32) -> Result<FseTable, Zs
 
     let mut entries: Vec<FseEntry> = Vec::with_capacity(table_size);
     let mut i: usize = 0;
-    while i < table_size {
+    'build_entries: while i < table_size {
         if i >= sym_at.len() {
             return Err(ZstdError::CorruptData);
         }
@@ -188,6 +193,7 @@ pub(crate) fn build_fse_table(norm: &[i32], acc_log: u32) -> Result<FseTable, Zs
 
 /// Reads an FSE normalized distribution table header from `data`, returning
 /// `(table, bytes_consumed)`.
+#[total]
 pub(crate) fn read_fse_table(
     data: &[u8],
     max_symbols: usize,
@@ -213,15 +219,15 @@ pub(crate) fn read_fse_table(
     let mut sym: usize = 0;
     let mut previous0 = false;
 
-    while remaining > 1 && sym < max_symbols {
+    'read_probs: while remaining > 1 && sym < max_symbols {
         if previous0 {
             let mut n0 = sym;
             let mut run_guard: usize = 0;
-            loop {
-                run_guard = run_guard.saturating_add(1);
-                if run_guard > 256 {
+            'zero_run: loop {
+                if run_guard >= 256 {
                     return Err(ZstdError::CorruptData);
                 }
+                run_guard += 1;
                 let two = fb.peek(2) & 3;
                 fb.consume(2)?;
                 n0 = n0.checked_add(two as usize).ok_or(ZstdError::CorruptData)?;
@@ -238,11 +244,9 @@ pub(crate) fn read_fse_table(
             }
         }
 
-        let max_v = threshold
-            .checked_mul(2)
-            .and_then(|v| v.checked_sub(1))
-            .and_then(|v| v.checked_sub(remaining))
-            .ok_or(ZstdError::CorruptData)?;
+        let thr2 = threshold.checked_mul(2).ok_or(ZstdError::CorruptData)?;
+        let thr2_m1 = thr2.checked_sub(1).ok_or(ZstdError::CorruptData)?;
+        let max_v = thr2_m1.checked_sub(remaining).ok_or(ZstdError::CorruptData)?;
         if nb_bits == 0 || nb_bits > 16 {
             return Err(ZstdError::CorruptData);
         }
@@ -281,7 +285,7 @@ pub(crate) fn read_fse_table(
         }
         sym += 1;
 
-        while remaining < threshold && nb_bits > 1 {
+        'shrink_bits: while remaining < threshold && nb_bits > 1 {
             nb_bits -= 1;
             threshold >>= 1;
         }

@@ -1,13 +1,14 @@
-//! Unit tests for `shader_dsl` covering all 8 `.rsl` v0.2 presets (plus v0.1 backwards
+//! Unit tests for `shader_dsl` covering all 11 `.rsl` v0.2 presets (plus v0.1 backwards
 //! compatibility and default-render equivalence), `param` uniforms, overrides, bytecode
-//! invariants, `eval_ast == eval_vm` bit-for-bit equivalence, safe float behavior, and error rejection.
+//! invariants, `Program` input introspection, `eval_ast == eval_vm` bit-for-bit equivalence,
+//! safe float behavior, and error rejection.
 
 use crate::bytecode::{Instr, Program, compile};
 use crate::eval_ast::eval_ast;
 use crate::eval_vm::eval_vm;
 use crate::types::{
-    CompileError, FragCtx, ParamBinding, Rgb, Ty, Value, bytes_eq, safe_div, safe_pow, safe_sqrt,
-    sanitize_rgb, smoothstep,
+    CompileError, FragCtx, InputKind, ParamBinding, Rgb, Ty, Value, bytes_eq, safe_div, safe_pow,
+    safe_sqrt, sanitize_rgb, smoothstep,
 };
 use crate::{
     eval_ast_vm_equiv, inspect_params, list_params, parse, parse_and_compile,
@@ -410,6 +411,83 @@ vec3(
     pow(c.z, gamma)
 )\n";
 
+const MATERIAL_ID_RSL: &[u8] = b"\
+// Deterministic material ID diagnostic shader (v0.2 .rsl)
+param light_dir: vec3 = vec3(0.45, 0.72, 0.53);
+param ambient: f32 = 0.25;
+param exposure: f32 = 1.0;
+param shading: f32 = 0.7;
+
+let id = floor(material_id + 0.5);
+let h_raw = id * 0.618034 + 0.58;
+let h = h_raw - floor(h_raw);
+let hg_raw = h + 0.666667;
+let hb_raw = h + 0.333333;
+let hg = hg_raw - floor(hg_raw);
+let hb = hb_raw - floor(hb_raw);
+let hue = vec3(
+    clamp(abs(h * 6.0 - 3.0) - 1.0, 0.0, 1.0),
+    clamp(abs(hg * 6.0 - 3.0) - 1.0, 0.0, 1.0),
+    clamp(abs(hb * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+);
+let base_color = mix(vec3(1.0), hue, 0.68) * 0.90;
+
+let l = normalize(light_dir);
+let n = normalize(view_normal);
+let ndl = clamp(dot(n, l), 0.0, 1.0);
+let lambert = ambient + (1.0 - ambient) * ndl;
+let shade = mix(1.0, lambert, clamp(shading, 0.0, 1.0));
+clamp(base_color * shade * exposure, 0.0, 1.0)\n";
+
+const ISLAND_ID_RSL: &[u8] = b"\
+// Deterministic connected-component island ID diagnostic shader (v0.2 .rsl)
+param light_dir: vec3 = vec3(0.45, 0.72, 0.53);
+param ambient: f32 = 0.25;
+param exposure: f32 = 1.0;
+param shading: f32 = 0.7;
+
+let id = floor(island_id + 0.5);
+let h_raw = id * 0.618034 + 0.08;
+let h = h_raw - floor(h_raw);
+let hg_raw = h + 0.666667;
+let hb_raw = h + 0.333333;
+let hg = hg_raw - floor(hg_raw);
+let hb = hb_raw - floor(hb_raw);
+let hue = vec3(
+    clamp(abs(h * 6.0 - 3.0) - 1.0, 0.0, 1.0),
+    clamp(abs(hg * 6.0 - 3.0) - 1.0, 0.0, 1.0),
+    clamp(abs(hb * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+);
+let base_color = mix(vec3(1.0), hue, 0.68) * 0.90;
+
+let l = normalize(light_dir);
+let n = normalize(view_normal);
+let ndl = clamp(dot(n, l), 0.0, 1.0);
+let lambert = ambient + (1.0 - ambient) * ndl;
+let shade = mix(1.0, lambert, clamp(shading, 0.0, 1.0));
+clamp(base_color * shade * exposure, 0.0, 1.0)\n";
+
+const UV_LAYOUT_RSL: &[u8] = b"\
+// 2D UV atlas wireframe layout diagnostic shader (v0.2 .rsl)
+param wire_color: vec3 = vec3(0.15, 0.85, 0.95);
+param wire_width: f32 = 1.2;
+param fill_color: vec3 = vec3(0.16, 0.22, 0.30);
+param oob_color: vec3 = vec3(0.95, 0.22, 0.18);
+
+let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
+let edge = wireframe(bary, wire_width);
+let base = if out_of_range {
+    oob_color
+} else {
+    fill_color
+};
+let line = if out_of_range {
+    mix(oob_color, vec3(1.0, 0.92, 0.80), 0.55)
+} else {
+    wire_color
+};
+clamp(mix(base, line, edge), 0.0, 1.0)\n";
+
 fn sample_front_ctx() -> FragCtx {
     FragCtx {
         pos_x: 0.2,
@@ -450,6 +528,8 @@ fn sample_front_ctx() -> FragCtx {
         emissive_g: 0.1,
         emissive_b: 0.2,
         has_texture: true,
+        material_id: 1.0,
+        island_id: 2.0,
     }
 }
 
@@ -493,6 +573,8 @@ fn sample_edge_back_ctx() -> FragCtx {
         emissive_g: 0.0,
         emissive_b: 0.0,
         has_texture: false,
+        material_id: 3.0,
+        island_id: 5.0,
     }
 }
 
@@ -536,6 +618,8 @@ fn sample_degenerate_ctx() -> FragCtx {
         emissive_g: 0.0,
         emissive_b: 10.0,
         has_texture: true,
+        material_id: f32::NAN,
+        island_id: f32::INFINITY,
     }
 }
 
@@ -847,6 +931,162 @@ fn preset_param_metadata_and_overrides() {
     let alb_def = eval_vm(&must_compile(ALBEDO_RSL), &front);
     let alb_mod = eval_vm(&must_compile_with_params(ALBEDO_RSL, &albedo_ovs), &front);
     assert_rgb_differs(alb_def, alb_mod);
+}
+
+#[test]
+fn new_v11_presets_compile_equiv_introspect_and_semantics() {
+    let all_11: [&[u8]; 11] = [
+        CLAY_RSL,
+        WIREFRAME_RSL,
+        BACKFACE_RSL,
+        NORMAL_RSL,
+        UV_CHECKER_RSL,
+        DEPTH_RSL,
+        PBR_RSL,
+        ALBEDO_RSL,
+        MATERIAL_ID_RSL,
+        ISLAND_ID_RSL,
+        UV_LAYOUT_RSL,
+    ];
+    let mut i: usize = 0;
+    while i < 11 {
+        verify_shader(all_11[i]);
+        i += 1;
+    }
+
+    // Param metadata for the 3 new presets.
+    let mat_params = match inspect_params(MATERIAL_ID_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("material_id inspect_params failed"),
+    };
+    assert!(mat_params.len() == 4);
+    assert_param(&mat_params[0], b"light_dir", Ty::Vec3);
+    assert_param(&mat_params[1], b"ambient", Ty::F32);
+    assert_param(&mat_params[2], b"exposure", Ty::F32);
+    assert_param(&mat_params[3], b"shading", Ty::F32);
+
+    let isl_params = match inspect_params(ISLAND_ID_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("island_id inspect_params failed"),
+    };
+    assert!(isl_params.len() == 4);
+    assert_param(&isl_params[0], b"light_dir", Ty::Vec3);
+    assert_param(&isl_params[1], b"ambient", Ty::F32);
+    assert_param(&isl_params[2], b"exposure", Ty::F32);
+    assert_param(&isl_params[3], b"shading", Ty::F32);
+
+    let uvl_params = match inspect_params(UV_LAYOUT_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("uv_layout inspect_params failed"),
+    };
+    assert!(uvl_params.len() == 4);
+    assert_param(&uvl_params[0], b"wire_color", Ty::Vec3);
+    assert_param(&uvl_params[1], b"wire_width", Ty::F32);
+    assert_param(&uvl_params[2], b"fill_color", Ty::Vec3);
+    assert_param(&uvl_params[3], b"oob_color", Ty::Vec3);
+
+    // Program introspection helpers.
+    let clay_prog = must_compile(CLAY_RSL);
+    assert!(!clay_prog.uses_front_facing());
+    assert!(!clay_prog.uses_island_id());
+    assert!(!clay_prog.uses_input(InputKind::MaterialId));
+    assert!(clay_prog.uses_input(InputKind::ViewNormal));
+
+    let back_prog = must_compile(BACKFACE_RSL);
+    assert!(back_prog.uses_front_facing());
+    assert!(back_prog.uses_input(InputKind::FrontFacing));
+    assert!(!back_prog.uses_island_id());
+
+    let mat_prog = must_compile(MATERIAL_ID_RSL);
+    assert!(mat_prog.uses_input(InputKind::MaterialId));
+    assert!(!mat_prog.uses_front_facing());
+    assert!(!mat_prog.uses_island_id());
+
+    let isl_prog = must_compile(ISLAND_ID_RSL);
+    assert!(isl_prog.uses_island_id());
+    assert!(isl_prog.uses_input(InputKind::IslandId));
+    assert!(!isl_prog.uses_front_facing());
+
+    let uvl_prog = must_compile(UV_LAYOUT_RSL);
+    assert!(uvl_prog.uses_input(InputKind::Uv));
+    assert!(uvl_prog.uses_input(InputKind::Bary));
+    assert!(!uvl_prog.uses_island_id());
+
+    // Distinct colors for different material_id values.
+    let mut ctx0 = sample_front_ctx();
+    ctx0.material_id = 0.0;
+    let mut ctx1 = sample_front_ctx();
+    ctx1.material_id = 1.0;
+    let mut ctx2 = sample_front_ctx();
+    ctx2.material_id = 2.0;
+    let m0 = eval_vm(&mat_prog, &ctx0);
+    let m1 = eval_vm(&mat_prog, &ctx1);
+    let m2 = eval_vm(&mat_prog, &ctx2);
+    assert_rgb_differs(m0, m1);
+    assert_rgb_differs(m1, m2);
+    assert_rgb_differs(m0, m2);
+
+    // Distinct colors for different island_id values.
+    ctx0.island_id = 0.0;
+    ctx1.island_id = 1.0;
+    ctx2.island_id = 2.0;
+    let i0 = eval_vm(&isl_prog, &ctx0);
+    let i1 = eval_vm(&isl_prog, &ctx1);
+    let i2 = eval_vm(&isl_prog, &ctx2);
+    assert_rgb_differs(i0, i1);
+    assert_rgb_differs(i1, i2);
+    assert_rgb_differs(i0, i2);
+
+    // Override shading/exposure params on material_id & island_id.
+    let id_ovs = [
+        binding("light_dir", Value::Vec3(-0.6, 0.5, 0.6)),
+        binding("ambient", Value::Float(0.1)),
+        binding("exposure", Value::Float(1.1)),
+        binding("shading", Value::Float(0.0)),
+    ];
+    verify_shader_with_params(MATERIAL_ID_RSL, &id_ovs);
+    verify_shader_with_params(ISLAND_ID_RSL, &id_ovs);
+    let m0_flat = eval_vm(&must_compile_with_params(MATERIAL_ID_RSL, &id_ovs), &ctx0);
+    assert_rgb_differs(m0, m0_flat);
+
+    // uv_layout highlights out-of-bounds UVs in oob_color and fills in-bounds with fill_color.
+    let in_ctx = sample_front_ctx(); // uv = (0.12, 0.34), bary interior
+    let in_rgb = eval_vm(&uvl_prog, &in_ctx);
+    assert_eq!(in_rgb.r.to_bits(), 0.16_f32.to_bits());
+    assert_eq!(in_rgb.g.to_bits(), 0.22_f32.to_bits());
+    assert_eq!(in_rgb.b.to_bits(), 0.30_f32.to_bits());
+
+    let mut oob_hi = sample_front_ctx();
+    oob_hi.uv_x = 1.25;
+    let oob_hi_rgb = eval_vm(&uvl_prog, &oob_hi);
+    assert_eq!(oob_hi_rgb.r.to_bits(), 0.95_f32.to_bits());
+    assert_eq!(oob_hi_rgb.g.to_bits(), 0.22_f32.to_bits());
+    assert_eq!(oob_hi_rgb.b.to_bits(), 0.18_f32.to_bits());
+
+    let mut oob_lo = sample_front_ctx();
+    oob_lo.uv_y = -0.05;
+    let oob_lo_rgb = eval_vm(&uvl_prog, &oob_lo);
+    assert_rgb_bits_eq(oob_hi_rgb, oob_lo_rgb);
+    assert_rgb_differs(in_rgb, oob_hi_rgb);
+
+    let mut edge_in = sample_front_ctx();
+    edge_in.bary_x = 0.0;
+    let edge_in_rgb = eval_vm(&uvl_prog, &edge_in);
+    assert_eq!(edge_in_rgb.r.to_bits(), 0.15_f32.to_bits());
+    assert_eq!(edge_in_rgb.g.to_bits(), 0.85_f32.to_bits());
+    assert_eq!(edge_in_rgb.b.to_bits(), 0.95_f32.to_bits());
+
+    let uvl_ovs = [
+        binding("wire_color", Value::Vec3(1.0, 1.0, 0.0)),
+        binding("wire_width", Value::Float(1.5)),
+        binding("fill_color", Value::Vec3(0.05, 0.05, 0.05)),
+        binding("oob_color", Value::Vec3(1.0, 0.0, 1.0)),
+    ];
+    verify_shader_with_params(UV_LAYOUT_RSL, &uvl_ovs);
+    let oob_ov_rgb = eval_vm(&must_compile_with_params(UV_LAYOUT_RSL, &uvl_ovs), &oob_hi);
+    assert_eq!(oob_ov_rgb.r.to_bits(), 1.0_f32.to_bits());
+    assert_eq!(oob_ov_rgb.g.to_bits(), 0.0_f32.to_bits());
+    assert_eq!(oob_ov_rgb.b.to_bits(), 1.0_f32.to_bits());
 }
 
 #[test]

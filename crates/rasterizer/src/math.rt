@@ -352,6 +352,53 @@ pub(crate) fn mat4_perspective(fov_y_deg: f32, aspect: f32, near: f32, far: f32)
     }
 }
 
+/// Right-handed orthographic projection mapping view `[-near, -far]` to NDC `[0, 1]`.
+pub(crate) fn mat4_ortho(
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+    near: f32,
+    far: f32,
+) -> Mat4 {
+    let l = if left.is_finite() { left } else { -1.0 };
+    let r_raw = if right.is_finite() { right } else { 1.0 };
+    let b = if bottom.is_finite() { bottom } else { -1.0 };
+    let t_raw = if top.is_finite() { top } else { 1.0 };
+    let n = if near.is_finite() { near } else { 0.01 };
+    let f_raw = if far.is_finite() { far } else { 100.0 };
+
+    let rl_raw = f32_sub(r_raw, l);
+    let (r, rl) = if !rl_raw.is_finite() || f32_le(f32_abs(rl_raw), 1.0e-6) {
+        (f32_add(l, 2.0), 2.0)
+    } else {
+        (r_raw, rl_raw)
+    };
+
+    let tb_raw = f32_sub(t_raw, b);
+    let (t, tb) = if !tb_raw.is_finite() || f32_le(f32_abs(tb_raw), 1.0e-6) {
+        (f32_add(b, 2.0), 2.0)
+    } else {
+        (t_raw, tb_raw)
+    };
+
+    let fn_raw = f32_sub(f_raw, n);
+    let fn_span = if !fn_raw.is_finite() || f32_le(f32_abs(fn_raw), 1.0e-6) {
+        1.0
+    } else {
+        fn_raw
+    };
+
+    Mat4 {
+        m: [
+            safe_div(2.0, rl), 0.0, 0.0, safe_div(f32_neg(f32_add(r, l)), rl),
+            0.0, safe_div(2.0, tb), 0.0, safe_div(f32_neg(f32_add(t, b)), tb),
+            0.0, 0.0, safe_div(-1.0, fn_span), safe_div(f32_neg(n), fn_span),
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
 pub(crate) fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
     let mut out = [0.0_f32; 16];
     let mut r: usize = 0;

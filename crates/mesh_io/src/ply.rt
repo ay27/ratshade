@@ -885,6 +885,8 @@ fn parse_binary_le(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     })
 }
 
@@ -1083,6 +1085,8 @@ fn parse_ascii(bytes: &[u8], header: &PlyHeader) -> Result<Mesh, ParseError>
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     })
 }
 

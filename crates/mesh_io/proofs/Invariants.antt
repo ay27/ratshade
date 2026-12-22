@@ -4,14 +4,17 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 from Rattle.mesh_io.specs use all_valid_tris
 from Rattle.mesh_io.crate.given use
     blend-finish_blend_mesh-given,
-    glb-finish_gltf_mesh-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
+    fbx-finish_fbx_mesh-given,
+    glb-finish_gltf_mesh-given, obj-build_normals-given, obj-parse_obj-given,
+    obj-parse_obj_name_slice-given, obj-split_slashes-given,
     ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
     ply-parse_binary_le-given, ply-parse_header-given, stats-compute_diagnostics-given,
-    stats-compute_stats-given, stats-dsu_find-given, stats-sort_dir_edges-given,
+    stats-compute_stats-given, stats-compute_triangle_islands-given, stats-dsu_find-given,
+    stats-filter_mesh_by_object-given, stats-sort_dir_edges-given,
     stats-sort_edges-given,
     stl-finish_stl_mesh-given, stl-parse_ascii_stl-given, stl-parse_binary_stl-given,
-    types-compute_smooth_normals-given, types-eq_bytes-given, types-next_line-given,
-    types-next_token-given, types-trim_ascii_ws-given
+    types-compute_smooth_normals-given, types-eq_bytes-given, types-intern_object_name-given,
+    types-next_line-given, types-next_token-given, types-trim_ascii_ws-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -55,6 +58,12 @@ types-eq_bytes = record {
   loop-i-measure = λ now. length now.a - now.i;
 }
 
+abbrev pub types-intern_object_name {𝓁} : types-intern_object_name-given {𝓁, _}
+types-intern_object_name = record {
+  loop-i = λ now. now.i ≤ length now.names.old;
+  loop-i-measure = λ now. length now.names - now.i;
+}
+
 abbrev pub types-compute_smooth_normals {𝓁} : types-compute_smooth_normals-given {𝓁, _}
 types-compute_smooth_normals = record {
   loop-i = λ now. (now.i ≤ now.vlen) × (length now.accum ≡ now.i);
@@ -79,6 +88,12 @@ obj-build_normals = record {
   loop-r-measure = λ now. length now.vn_refs - now.r;
   loop-j = λ now. (now.j ≤ now.vlen) × (length now.out ≡ now.j);
   loop-j-measure = λ now. now.vlen - now.j;
+}
+
+abbrev pub obj-parse_obj_name_slice {𝓁} : obj-parse_obj_name_slice-given {𝓁, _}
+obj-parse_obj_name_slice = record {
+  loop-end = λ now. (now.start ≤ now.end) × (now.end ≤ length now.line.now);
+  loop-end-measure = λ now. length now.line - now.end;
 }
 
 abbrev pub obj-parse_obj {𝓁} : obj-parse_obj-given {𝓁, _}
@@ -299,4 +314,30 @@ stl-parse_ascii_stl = record {
 abbrev pub blend-finish_blend_mesh {𝓁} : blend-finish_blend_mesh-given {𝓁, _}
 blend-finish_blend_mesh = record {
   loop-ti = λ now. all_valid_tris now.vlen now.checked_tris;
+}
+
+abbrev pub fbx-finish_fbx_mesh {𝓁} : fbx-finish_fbx_mesh-given {𝓁, _}
+fbx-finish_fbx_mesh = record {
+  loop-ti = λ now. all_valid_tris now.vlen now.checked_tris;
+}
+
+abbrev pub stats-compute_triangle_islands {𝓁} : stats-compute_triangle_islands-given {𝓁, _}
+stats-compute_triangle_islands = record {
+  loop-vi = λ now. now.vi ≤ now.vlen;
+  loop-vi-measure = λ now. now.vlen - now.vi;
+  loop-ti = λ now. now.ti ≤ now.tlen;
+  loop-ti-measure = λ now. now.tlen - now.ti;
+  loop-oj = λ now. now.oj ≤ now.tlen;
+  loop-oj-measure = λ now. now.tlen - now.oj;
+}
+
+abbrev pub stats-filter_mesh_by_object {𝓁} : stats-filter_mesh_by_object-given {𝓁, _}
+stats-filter_mesh_by_object = record {
+  loop-oi = λ _. ⊤;
+  loop-ri = λ _. ⊤;
+  loop-ti = λ _. ⊤;
+  loop-cti = λ now. all_valid_tris now.out_vlen now.checked_tris;
+  loop-mi = λ _. ⊤;
+  loop-txi = λ _. ⊤;
+  loop-toi = λ _. ⊤;
 }

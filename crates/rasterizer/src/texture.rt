@@ -96,7 +96,7 @@ pub(crate) fn linear_to_srgb_u8(c: f32) -> u8 {
 }
 
 #[inline]
-fn u8_to_linear(v: u8) -> f32 {
+pub(crate) fn u8_to_linear(v: u8) -> f32 {
     f32_mul(usize_to_f32(v as usize), 1.0 / 255.0)
 }
 

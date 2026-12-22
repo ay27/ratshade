@@ -2,16 +2,22 @@
 
 use crate::args::{
     BgSpec, CliAction, DEFAULT_DIFF_HEIGHT, DEFAULT_DIFF_OUT, DEFAULT_DIFF_WIDTH, DEFAULT_HEIGHT,
-    DEFAULT_OUT, DEFAULT_WIDTH, RawParam, RawParamVal, VERSION_STR, ViewMode, help_text,
-    parse_args, parse_bg, parse_bg_gradient, resolve_ssao_strength,
+    DEFAULT_OUT, DEFAULT_WIDTH, RawParam, RawParamVal, VERSION_STR, ViewMode,
+    build_explicit_camera, derive_ortho_half_height, help_text, parse_args, parse_bg,
+    parse_bg_gradient, parse_camera, resolve_ssao_strength,
 };
-use crate::batch::parse_manifest;
+use crate::batch::{BatchOutcome, parse_manifest, run_batch_jobs};
 use crate::gate::{GateRule, evaluate_gates, missing_uv_ratio, parse_gate_rules};
 use crate::presets::{PRESET_NAMES, lookup_preset};
+use crate::serve::handle_serve_line;
 use crate::stats_json::{
-    format_diagnostics_json, format_diff_json, format_stats_json, json_escape_str,
+    format_diagnostics_json, format_diff_json, format_objects_json, format_stats_json,
+    json_escape_str,
 };
-use crate::{MeshFormat, detect_format, list_shader_params, resolve_param_bindings, ty_name};
+use crate::{
+    MeshFormat, apply_only_object, compute_object_summaries, detect_format, list_shader_params,
+    resolve_param_bindings, ty_name,
+};
 use mesh_io::{MeshDiagnostics, MeshStats, Vec2, Vec3};
 use rasterizer::{DiffMetrics, UpAxis};
 use shader_dsl::Value;
@@ -490,8 +496,8 @@ fn gate_rules_parse_and_evaluate() {
 }
 
 #[test]
-fn presets_lookup_all_eight() {
-    assert_eq!(PRESET_NAMES.len(), 8);
+fn presets_lookup_all_eleven() {
+    assert_eq!(PRESET_NAMES.len(), 11);
     let mut i: usize = 0;
     while i < PRESET_NAMES.len() {
         let name = PRESET_NAMES[i];
@@ -499,11 +505,15 @@ fn presets_lookup_all_eight() {
             Some(bytes) => {
                 assert!(!bytes.is_empty());
                 assert_eq!(bytes[bytes.len() - 1], b'\n');
+                assert!(shader_dsl::parse_and_compile(bytes).is_ok());
             }
             None => panic!("missing built-in preset"),
         }
         i += 1;
     }
+    assert!(lookup_preset("material_id").is_some());
+    assert!(lookup_preset("island_id").is_some());
+    assert!(lookup_preset("uv_layout").is_some());
     assert!(lookup_preset("nonexistent").is_none());
     assert!(lookup_preset("CLAY").is_none());
 }
@@ -560,6 +570,9 @@ fn ssao_strength_resolution() {
     assert_eq!(resolve_ssao_strength("depth", None, false), 0.0);
     assert_eq!(resolve_ssao_strength("uv_checker", None, false), 0.0);
     assert_eq!(resolve_ssao_strength("backface", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("material_id", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("island_id", None, false), 0.0);
+    assert_eq!(resolve_ssao_strength("uv_layout", None, false), 0.0);
     assert_eq!(resolve_ssao_strength("wireframe", Some(0.6), false), 0.6);
     assert_eq!(resolve_ssao_strength("clay", Some(0.0), false), 0.0);
     assert_eq!(resolve_ssao_strength("clay", None, true), 0.0);
@@ -712,7 +725,8 @@ fn batch_manifest_array_and_defaults_forms() {
 }
 
 fn bg_eq(a: BgSpec, tr: u8, tg: u8, tb: u8, br: u8, bg: u8, bb: u8) -> bool {
-    a.top_r == tr
+    !a.transparent
+        && a.top_r == tr
         && a.top_g == tg
         && a.top_b == tb
         && a.bottom_r == br
@@ -722,7 +736,7 @@ fn bg_eq(a: BgSpec, tr: u8, tg: u8, tb: u8, br: u8, bg: u8, bb: u8) -> bool {
 
 #[test]
 fn parse_version_and_list_params_and_help() {
-    assert_eq!(VERSION_STR, "ratshade 1.0.0");
+    assert_eq!(VERSION_STR, "ratshade 1.1.0");
     let v1 = to_args(&["-V"]);
     assert!(match parse_args(v1.as_slice()) {
         Ok(CliAction::Version) => true,
@@ -778,6 +792,18 @@ fn parse_version_and_list_params_and_help() {
     assert!(str_contains(help, "--light-dir"));
     assert!(str_contains(help, "--ambient"));
     assert!(str_contains(help, "--exposure"));
+    assert!(str_contains(help, "transparent"));
+    assert!(str_contains(help, "--ortho"));
+    assert!(str_contains(help, "--camera"));
+    assert!(str_contains(help, "--turntable"));
+    assert!(str_contains(help, "--list-objects"));
+    assert!(str_contains(help, "--only-object"));
+    assert!(str_contains(help, "--jobs"));
+    assert!(str_contains(help, "--serve-jsonl"));
+    assert!(str_contains(help, "material_id"));
+    assert!(str_contains(help, "island_id"));
+    assert!(str_contains(help, "uv_layout"));
+    assert!(str_contains(help, ".fbx"));
 }
 
 #[test]
@@ -1160,7 +1186,7 @@ fn typed_param_binding_precedence_and_errors() {
     }];
     assert!(resolve_param_bindings("custom", specs.as_slice(), None, None, None, bad_v3_hex.as_slice()).is_err());
 
-    // Verify all 8 built-in presets expose params via list_shader_params.
+    // Verify all 11 built-in presets expose params via list_shader_params.
     let mut pi: usize = 0;
     while pi < PRESET_NAMES.len() {
         match list_shader_params(PRESET_NAMES[pi]) {
@@ -1228,4 +1254,342 @@ fn batch_manifest_v10_bg_lighting_and_params_merge() {
     assert!(parse_manifest(b"{\"defaults\":{\"bg\":\"dark\",\"bg_gradient\":\"#fff:#000\"},\"jobs\":[]}").is_err());
     assert!(parse_manifest(b"{\"defaults\":{\"params\":[]},\"jobs\":[]}").is_err());
     assert!(parse_manifest(b"{\"defaults\":{\"bg_gradient\":\"studio:#000\"},\"jobs\":[]}").is_err());
+}
+
+#[test]
+fn parse_v11_flags_camera_ortho_views_objects_jobs_serve() {
+    // --bg transparent
+    assert!(match parse_bg("transparent") {
+        Ok(b) => b.transparent && !b.is_solid(),
+        Err(_) => false,
+    });
+    assert!(parse_bg_gradient("transparent:#000").is_err());
+    assert!(parse_bg_gradient("#fff:transparent").is_err());
+    assert!(parse_bg_gradient("transparent").is_err());
+
+    let tr = to_args(&["--bg", "transparent", "--ortho", "--camera", "0,0,5:0,0,0", "--only-object", "body", "m.fbx"]);
+    match parse_args(tr.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert!(match opts.bg {
+                Some(b) => b.transparent,
+                None => false,
+            });
+            assert!(opts.ortho);
+            assert!(match opts.camera {
+                Some(c) => c.eye == [0.0, 0.0, 5.0] && c.target == [0.0, 0.0, 0.0] && c.up.is_none(),
+                None => false,
+            });
+            assert!(match opts.only_object {
+                Some(ref s) => s.as_str() == "body",
+                None => false,
+            });
+            assert!(!opts.views_explicit);
+        }
+        _ => panic!("expected Run with v1.1 flags"),
+    }
+
+    // 3-part camera + ortho_half_height derivation
+    let cam_spec = match parse_camera("0,3,4:0,0,0:0,1,0") {
+        Ok(c) => c,
+        Err(e) => panic!("unexpected parse_camera error: {e}"),
+    };
+    assert!(cam_spec.up == Some([0.0, 1.0, 0.0]));
+    let diag = sample_diagnostics();
+    let cam = build_explicit_camera(cam_spec, UpAxis::PosZ, 90.0, true, &diag.stats);
+    assert!(cam.ortho);
+    assert!(cam.up.y == 1.0);
+    assert!((cam.ortho_half_height - 5.0).abs() < 1.0e-3);
+    let hh = derive_ortho_half_height(
+        mesh_io::Vec3 { x: 0.0, y: 0.0, z: 10.0 },
+        mesh_io::Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        90.0,
+    );
+    assert!((hh - 10.0).abs() < 1.0e-3);
+
+    // Views 6, uv, turntable
+    let v6 = to_args(&["--views", "6", "a.obj"]);
+    assert!(match parse_args(v6.as_slice()) {
+        Ok(CliAction::Run(o)) => o.views == ViewMode::SixView && o.views_explicit,
+        _ => false,
+    });
+    let vuv = to_args(&["--views", "uv", "a.obj"]);
+    assert!(match parse_args(vuv.as_slice()) {
+        Ok(CliAction::Run(o)) => o.views == ViewMode::UvLayout && o.views_explicit,
+        _ => false,
+    });
+    let tt = to_args(&["--turntable", "8", "a.obj"]);
+    assert!(match parse_args(tt.as_slice()) {
+        Ok(CliAction::Run(o)) => o.views == ViewMode::Turntable(8) && o.views_explicit,
+        _ => false,
+    });
+
+    // --list-objects
+    let lo = to_args(&["--list-objects", "--stats-json", "-", "--threads", "2", "a.obj"]);
+    match parse_args(lo.as_slice()) {
+        Ok(CliAction::ListObjects(opts)) => {
+            assert_eq!(opts.input.as_str(), "a.obj");
+            assert_eq!(opts.threads, 2);
+            assert!(match opts.stats_json_path {
+                Some(ref p) => p.as_str() == "-",
+                None => false,
+            });
+        }
+        _ => panic!("expected ListObjects action"),
+    }
+
+    // --batch --jobs N
+    let bj = to_args(&["--batch", "jobs.json", "--jobs", "4", "--threads", "8"]);
+    match parse_args(bj.as_slice()) {
+        Ok(CliAction::Batch(opts)) => {
+            assert_eq!(opts.manifest_path.as_str(), "jobs.json");
+            assert_eq!(opts.jobs, 4);
+            assert_eq!(opts.threads, 8);
+        }
+        _ => panic!("expected Batch with jobs=4"),
+    }
+    let bj_default = to_args(&["--batch", "jobs.json"]);
+    assert!(match parse_args(bj_default.as_slice()) {
+        Ok(CliAction::Batch(opts)) => opts.jobs == 1,
+        _ => false,
+    });
+
+    // --serve-jsonl
+    let sj = to_args(&["--serve-jsonl", "--threads", "3"]);
+    assert!(match parse_args(sj.as_slice()) {
+        Ok(CliAction::ServeJsonl(opts)) => opts.threads == 3,
+        _ => false,
+    });
+
+    // diff --ortho allowed, diff --bg transparent rejected
+    let do_ok = to_args(&["diff", "--ortho", "a.obj", "b.obj"]);
+    assert!(match parse_args(do_ok.as_slice()) {
+        Ok(CliAction::Diff(opts)) => opts.ortho,
+        _ => false,
+    });
+
+    // Format detection for .fbx and FBX magic
+    assert!(detect_format("hero.fbx", b"") == MeshFormat::Fbx);
+    assert!(detect_format("HERO.FBX", b"v 0 0 0\n") == MeshFormat::Fbx);
+    assert!(detect_format("blob.dat", b"Kaydara FBX Binary  \x00\x1a\x00\x00\x00\x00\x00") == MeshFormat::Fbx);
+
+    // Invalid combinations and bounds
+    let bad: [&[&str]; 30] = [
+        &["--bg", "transparent", "--bg-gradient", "#fff:#000", "a.obj"],
+        &["--bg-gradient", "#fff:#000", "--bg", "transparent", "a.obj"],
+        &["diff", "--bg", "transparent", "a.obj", "b.obj"],
+        &["diff", "--serve-jsonl", "a.obj", "b.obj"],
+        &["--ortho=1", "a.obj"],
+        &["--camera", "0,0,5", "a.obj"],
+        &["--camera", "0,0,5:0,0,0:0,1,0:1,0,0", "a.obj"],
+        &["--camera", "1,2,3:1,2,3", "a.obj"],
+        &["--camera", "0,0,5:0,0,0:0,0,0", "a.obj"],
+        &["--camera", "nan,0,5:0,0,0", "a.obj"],
+        &["--camera", "0,0,5:0,0,0", "--views", "4", "a.obj"],
+        &["--views", "6", "--turntable", "4", "a.obj"],
+        &["--turntable", "4", "--views", "1", "a.obj"],
+        &["--turntable", "1", "a.obj"],
+        &["--turntable", "17", "a.obj"],
+        &["--turntable", "-2", "a.obj"],
+        &["--list-objects"],
+        &["--list-objects", "--batch", "m.json"],
+        &["--list-objects", "--list-params", "a.obj"],
+        &["--list-objects=1", "a.obj"],
+        &["--only-object", "", "a.obj"],
+        &["--only-object", "x", "--batch", "m.json"],
+        &["--jobs", "2", "a.obj"],
+        &["--batch", "m.json", "--jobs", "0"],
+        &["--batch", "m.json", "--jobs", "65"],
+        &["--serve-jsonl", "a.obj"],
+        &["--serve-jsonl", "--batch", "m.json"],
+        &["--serve-jsonl", "--list-params"],
+        &["--serve-jsonl", "--list-presets"],
+        &["--serve-jsonl", "--list-objects"],
+    ];
+    let mut i: usize = 0;
+    while i < bad.len() {
+        let a = to_args(bad[i]);
+        assert!(parse_args(a.as_slice()).is_err());
+        i += 1;
+    }
+}
+
+#[test]
+fn object_summaries_filter_and_json() {
+    let obj = b"o body\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\no wheel\nv 2 0 0\nv 3 0 0\nv 2 1 0\nv 3 1 0\nf 4 5 6\nf 5 7 6\n";
+    let mesh = match mesh_io::parse_obj(obj) {
+        Ok(m) => m,
+        Err(_) => panic!("expected multi-object OBJ to parse"),
+    };
+    let objs = compute_object_summaries(&mesh);
+    assert_eq!(objs.len(), 2);
+    assert_eq!(objs[0].0.as_str(), "body");
+    assert_eq!(objs[0].1, 1);
+    assert_eq!(objs[1].0.as_str(), "wheel");
+    assert_eq!(objs[1].1, 2);
+    let json = format_objects_json(objs.as_slice());
+    assert_eq!(
+        json.as_str(),
+        "{\"objects\":[{\"name\":\"body\",\"triangles\":1},{\"name\":\"wheel\",\"triangles\":2}]}\n"
+    );
+    let only_wheel = Some(String::from("wheel"));
+    let filtered = match apply_only_object(mesh, "car.obj", &only_wheel) {
+        Ok(m) => m,
+        Err(e) => panic!("expected filter match: {e}"),
+    };
+    assert_eq!(filtered.triangles.len(), 2);
+    let missing = Some(String::from("roof"));
+    match apply_only_object(filtered, "car.obj", &missing) {
+        Ok(_) => panic!("expected unmatched object error"),
+        Err(e) => {
+            assert!(str_contains(e.as_str(), "roof"));
+            assert!(str_contains(e.as_str(), "wheel"));
+        }
+    }
+}
+
+#[test]
+fn batch_v11_fields_and_parallel_order_preservation() {
+    let manifest = b"{\"defaults\":{\"bg\":\"transparent\",\"ortho\":true,\"camera\":\"0,0,5:0,0,0\",\"only_object\":\"partA\"},\"jobs\":[{\"id\":\"j0\",\"input\":\"a.obj\",\"views\":1},{\"id\":\"j1\",\"input\":\"b.obj\",\"views\":6,\"camera\":\"0,0,5:0,0,0\"},{\"id\":\"j2\",\"input\":\"c.obj\",\"turntable\":4,\"views\":1},{\"id\":\"j3\",\"input\":\"d.obj\",\"views\":\"uv\"}]}";
+    let jobs = match parse_manifest(manifest) {
+        Ok(j) => j,
+        Err(e) => panic!("unexpected v1.1 manifest error: {e}"),
+    };
+    assert_eq!(jobs.len(), 4);
+    match &jobs[0] {
+        Ok(j) => {
+            assert!(match j.opts.bg {
+                Some(b) => b.transparent,
+                None => false,
+            });
+            assert!(j.opts.ortho);
+            assert!(j.opts.camera.is_some());
+            assert!(match j.opts.only_object {
+                Some(ref s) => s.as_str() == "partA",
+                None => false,
+            });
+        }
+        Err(e) => panic!("unexpected j0 error: {}", e.message),
+    }
+    assert!(jobs[1].is_err()); // camera + views=6
+    assert!(jobs[2].is_err()); // turntable + views
+
+    // Parallel run_batch_jobs preserves exact input order for mixed errors + valid jobs
+    let dir = "/tmp/ratshade_cli_v11_batch_test";
+    let _ = std::fs::create_dir_all(dir);
+    let obj_path = "/tmp/ratshade_cli_v11_batch_test/tri.obj";
+    let out0 = "/tmp/ratshade_cli_v11_batch_test/out0.png";
+    let out2 = "/tmp/ratshade_cli_v11_batch_test/out2.png";
+    let obj_data = b"o partA\nv -1 -1 0\nv 1 -1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nf 1/1 2/2 3/3\n";
+    assert!(std::fs::write(obj_path, obj_data).is_ok());
+
+    let run_manifest = format!(
+        "[{{\"id\":\"ok0\",\"input\":\"{obj_path}\",\"out\":\"{out0}\",\"size\":\"32x24\",\"bg\":\"transparent\",\"shader\":\"island_id\"}},{{\"id\":\"parse_err\"}},{{\"id\":\"ok2\",\"input\":\"{obj_path}\",\"out\":\"{out2}\",\"size\":\"32x24\",\"shader\":\"uv_layout\",\"ortho\":true}},{{\"id\":\"missing\",\"input\":\"/tmp/ratshade_cli_v11_batch_test/nope.obj\",\"out\":\"/tmp/ratshade_cli_v11_batch_test/nope.png\",\"size\":\"16x16\"}}]"
+    );
+    let run_jobs = match parse_manifest(run_manifest.as_bytes()) {
+        Ok(j) => j,
+        Err(e) => panic!("unexpected run_manifest error: {e}"),
+    };
+    let (lines, outcome) = run_batch_jobs(run_jobs.as_slice(), 4, 2);
+    assert!(outcome == BatchOutcome::HasErrors);
+    assert_eq!(lines.len(), 5);
+    assert!(str_contains(lines[0].as_str(), "\"id\":\"ok0\",\"index\":0,\"status\":\"ok\""));
+    assert!(str_contains(lines[1].as_str(), "\"id\":\"parse_err\",\"index\":1,\"status\":\"error\""));
+    assert!(str_contains(lines[2].as_str(), "\"id\":\"ok2\",\"index\":2,\"status\":\"ok\""));
+    assert!(str_contains(lines[3].as_str(), "\"id\":\"missing\",\"index\":3,\"status\":\"error\""));
+    assert!(str_contains(lines[4].as_str(), "\"summary\":true,\"total\":4,\"ok\":2,\"gate_failed\":0,\"error\":2"));
+
+    // Verify transparent PNG has RGBA color_type=6 (byte 25 in IHDR).
+    let png0 = match std::fs::read(out0) {
+        Ok(b) => b,
+        Err(_) => panic!("expected out0.png"),
+    };
+    assert!(png0.len() > 33 && png0[25] == 6);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn serve_jsonl_dispatcher_all_actions_and_recovery() {
+    let dir = "/tmp/ratshade_cli_v11_serve_test";
+    let _ = std::fs::create_dir_all(dir);
+    let obj_a = "/tmp/ratshade_cli_v11_serve_test/a.obj";
+    let obj_b = "/tmp/ratshade_cli_v11_serve_test/b.obj";
+    let out_png = "/tmp/ratshade_cli_v11_serve_test/render.png";
+    let diff_png = "/tmp/ratshade_cli_v11_serve_test/diff.png";
+    let obj_a_data = b"o body\nv -1 -1 0\nv 1 -1 0\nv 0 1 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nf 1/1 2/2 3/3\no cap\nv -0.5 1 0\nv 0.5 1 0\nv 0 1.5 0\nvt 0 0\nvt 1 0\nvt 0.5 1\nf 4/4 5/5 6/6\n";
+    let obj_b_data = b"o body\nv -1 -1 0\nv 1 -1 0\nv 0 1.2 0\nf 1 2 3\n";
+    assert!(std::fs::write(obj_a, obj_a_data).is_ok());
+    assert!(std::fs::write(obj_b, obj_b_data).is_ok());
+
+    // ping with string id
+    let (r_ping, q_ping) = handle_serve_line(b"{\"id\":\"p1\",\"action\":\"ping\"}\n", 1);
+    assert!(!q_ping);
+    assert!(str_contains(r_ping.as_str(), "\"id\":\"p1\""));
+    assert!(str_contains(r_ping.as_str(), "\"ok\":true"));
+    assert!(str_contains(r_ping.as_str(), "\"version\":\"1.1.0\""));
+
+    // list_params
+    let (r_lp, q_lp) = handle_serve_line(b"{\"id\":2,\"action\":\"list_params\",\"shader\":\"uv_layout\"}\n", 1);
+    assert!(!q_lp);
+    assert!(str_contains(r_lp.as_str(), "\"id\":2"));
+    assert!(str_contains(r_lp.as_str(), "\"name\":\"wire_color\""));
+
+    // list_objects
+    let req_lo = format!("{{\"id\":3,\"action\":\"list_objects\",\"input\":\"{obj_a}\"}}\n");
+    let (r_lo, q_lo) = handle_serve_line(req_lo.as_bytes(), 1);
+    assert!(!q_lo);
+    assert!(str_contains(r_lo.as_str(), "\"objects\":[{\"name\":\"body\",\"triangles\":1},{\"name\":\"cap\",\"triangles\":1}]"));
+
+    // stats with gate failure (must return ok:true, passed:false, should_quit:false)
+    let req_st = format!("{{\"id\":4,\"action\":\"inspect\",\"input\":\"{obj_a}\",\"only_object\":\"body\",\"fail_on\":\"boundary\"}}\n");
+    let (r_st, q_st) = handle_serve_line(req_st.as_bytes(), 1);
+    assert!(!q_st);
+    assert!(str_contains(r_st.as_str(), "\"ok\":true,\"action\":\"stats\""));
+    assert!(str_contains(r_st.as_str(), "\"triangle_count\":1"));
+    assert!(str_contains(r_st.as_str(), "\"passed\":false"));
+    assert!(str_contains(r_st.as_str(), "\"gate\":{\"passed\":false"));
+
+    // render (omitted action defaults to render, transparent RGBA PNG + camera + ortho)
+    let req_rn = format!(
+        "{{\"id\":5,\"input\":\"{obj_a}\",\"out\":\"{out_png}\",\"width\":32,\"height\":24,\"bg\":\"transparent\",\"ortho\":true,\"camera\":\"0,0,4:0,0,0\",\"shader\":\"material_id\"}}\n"
+    );
+    let (r_rn, q_rn) = handle_serve_line(req_rn.as_bytes(), 1);
+    assert!(!q_rn);
+    assert!(str_contains(r_rn.as_str(), "\"ok\":true,\"action\":\"render\""));
+    assert!(str_contains(r_rn.as_str(), "\"passed\":true"));
+    let rpng = match std::fs::read(out_png) {
+        Ok(b) => b,
+        Err(_) => panic!("expected render.png"),
+    };
+    assert!(rpng.len() > 33 && rpng[25] == 6);
+
+    // diff with aliases "a"/"b" and ortho
+    let req_df = format!(
+        "{{\"id\":6,\"action\":\"diff\",\"a\":\"{obj_a}\",\"b\":\"{obj_b}\",\"out\":\"{diff_png}\",\"size\":\"90x30\",\"ortho\":true,\"fail_on_diff\":1.0}}\n"
+    );
+    let (r_df, q_df) = handle_serve_line(req_df.as_bytes(), 1);
+    assert!(!q_df);
+    assert!(str_contains(r_df.as_str(), "\"ok\":true,\"action\":\"diff\""));
+    assert!(str_contains(r_df.as_str(), "\"metrics\":{\"total_pixels\":"));
+
+    // diff rejects transparent bg, camera, and multi-view
+    let req_df_bad = format!("{{\"id\":7,\"action\":\"diff\",\"a\":\"{obj_a}\",\"b\":\"{obj_b}\",\"bg\":\"transparent\"}}\n");
+    let (r_df_bad, q_df_bad) = handle_serve_line(req_df_bad.as_bytes(), 1);
+    assert!(!q_df_bad);
+    assert!(str_contains(r_df_bad.as_str(), "\"id\":7,\"ok\":false"));
+
+    // malformed JSON & unknown action recover cleanly
+    let (r_bad_json, q_bad_json) = handle_serve_line(b"{bad json\n", 1);
+    assert!(!q_bad_json);
+    assert!(str_contains(r_bad_json.as_str(), "\"ok\":false"));
+
+    let (r_unk, q_unk) = handle_serve_line(b"{\"id\":\"u9\",\"action\":\"bogus\"}\n", 1);
+    assert!(!q_unk);
+    assert!(str_contains(r_unk.as_str(), "\"id\":\"u9\",\"ok\":false"));
+
+    // quit
+    let (r_q, q_q) = handle_serve_line(b"{\"id\":99,\"action\":\"quit\"}\n", 1);
+    assert!(q_q);
+    assert!(str_contains(r_q.as_str(), "\"id\":99,\"ok\":true,\"action\":\"quit\",\"quit\":true"));
+
+    let _ = std::fs::remove_dir_all(dir);
 }

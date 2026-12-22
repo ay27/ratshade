@@ -135,6 +135,8 @@ fn finish_stl_mesh(
         triangles: checked_tris,
         materials,
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     })
 }
 

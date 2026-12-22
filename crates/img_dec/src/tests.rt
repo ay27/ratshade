@@ -1,6 +1,9 @@
-//! Unit tests for PNG (RGB, RGBA, Gray, Indexed PLTE+tRNS), JPEG (SOF0, SOF2, Gray), BMP, and TGA decoding.
+//! Unit tests for PNG (RGB, RGBA, Gray, Indexed PLTE+tRNS), JPEG (SOF0, SOF2, Gray), BMP, TGA, HDR, gzip, and zlib decoding.
 
-use crate::{DecodeError, decode_bmp, decode_image, decode_jpeg, decode_png, decode_tga, decompress_gzip};
+use crate::{
+    DecodeError, decode_bmp, decode_hdr, decode_image, decode_jpeg, decode_png, decode_tga,
+    decompress_gzip, decompress_zlib,
+};
 
 const TEST_PNG_RGB: &[u8] = &[0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x04, 0x08, 0x02, 0x00, 0x00, 0x00, 0x26, 0x93, 0x09, 0x29, 0x00, 0x00, 0x00, 0x30, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x2d, 0xc6, 0x41, 0x0d, 0x00, 0x20, 0x10, 0x03, 0xc1, 0x7d, 0x20, 0xa6, 0x72, 0x2a, 0x01, 0x69, 0x27, 0xa7, 0x72, 0x2a, 0x81, 0x40, 0xf8, 0x4c, 0x06, 0x88, 0xd1, 0x90, 0xa2, 0x85, 0x37, 0x0c, 0x5c, 0x17, 0xfe, 0x7b, 0x56, 0x6e, 0xa6, 0x6a, 0x73, 0x00, 0x4a, 0x57, 0x0f, 0xe9, 0x97, 0xdc, 0xe3, 0x7a, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82];
 
@@ -498,4 +501,162 @@ fn decodes_high_res_over_8192_and_rejects_over_16384() {
     let mut tga_too_big = make_tga_header(0, 0, 10, 0, 0, 0, 16385, 1, 24, 0x20);
     tga_too_big.extend_from_slice(&[0xff, 0, 0, 0]);
     assert!(matches!(decode_tga(tga_too_big.as_slice()), Err(DecodeError::ImageTooLarge)));
+}
+
+#[test]
+fn decompresses_zlib_roundtrip_and_rejects_errors() {
+    // Compressed deflate zlib stream for `b"ratshade zlib test payload! " * 8` (224 bytes).
+    let z_comp: &[u8] = &[
+        0x78, 0x9c, 0x2b, 0x4a, 0x2c, 0x29, 0xce, 0x48, 0x4c, 0x49, 0x55, 0xa8, 0xca, 0xc9, 0x4c,
+        0x52, 0x28, 0x49, 0x2d, 0x2e, 0x51, 0x28, 0x48, 0xac, 0xcc, 0xc9, 0x4f, 0x4c, 0x51, 0x54,
+        0x28, 0x1a, 0x06, 0x72, 0x00, 0x62, 0x0c, 0x52, 0x41,
+    ];
+    let out = match decompress_zlib(z_comp, 4096) {
+        Ok(b) => b,
+        Err(_) => panic!("valid compressed zlib failed"),
+    };
+    assert!(out.len() == 224);
+    assert!(out[0] == b'r' && out[1] == b'a' && out[7] == b'e' && out[222] == b'!' && out[223] == b' ');
+
+    // Stored-block zlib stream for `b"hello zlib!"` (11 bytes).
+    let z_stored: &[u8] = &[
+        0x78, 0x01, 0x01, 0x0b, 0x00, 0xf4, 0xff, 0x68, 0x65, 0x6c, 0x6c, 0x6f, 0x20, 0x7a, 0x6c,
+        0x69, 0x62, 0x21, 0x19, 0x9c, 0x04, 0x07,
+    ];
+    let out_s = match decompress_zlib(z_stored, 11) {
+        Ok(b) => b,
+        Err(_) => panic!("valid stored zlib failed"),
+    };
+    assert!(out_s.len() == 11 && out_s[0] == b'h' && out_s[10] == b'!');
+
+    // Bad headers: too short, invalid CMF/FLG check, unsupported compression method, preset dict.
+    assert!(matches!(decompress_zlib(b"short", 1024), Err(DecodeError::CorruptData)));
+    assert!(matches!(
+        decompress_zlib(&[0x78, 0x00, 0x00, 0x00, 0x00, 0x00], 1024),
+        Err(DecodeError::CorruptData)
+    ));
+    assert!(matches!(
+        decompress_zlib(&[0x79, 0x00, 0x00, 0x00, 0x00, 0x00], 1024),
+        Err(DecodeError::UnsupportedFormat)
+    ));
+    // CMF=0x78, FLG=0xbb (FDICT bit 0x20 set, (0x78bb % 31) == 0).
+    assert!(matches!(
+        decompress_zlib(&[0x78, 0xbb, 0x00, 0x00, 0x00, 0x00], 1024),
+        Err(DecodeError::UnsupportedFormat)
+    ));
+
+    // Checksum mismatch (flip last byte of Adler-32 trailer).
+    let mut bad_ck: Vec<u8> = Vec::with_capacity(z_comp.len());
+    bad_ck.extend_from_slice(z_comp);
+    let last_idx = bad_ck.len() - 1;
+    bad_ck[last_idx] ^= 0x01;
+    assert!(matches!(decompress_zlib(bad_ck.as_slice(), 4096), Err(DecodeError::CorruptData)));
+
+    // max_out limit rejected.
+    assert!(matches!(decompress_zlib(z_comp, 100), Err(DecodeError::ImageTooLarge)));
+    assert!(matches!(decompress_zlib(z_stored, 10), Err(DecodeError::ImageTooLarge)));
+}
+
+#[test]
+fn decodes_hdr_flat_rle_and_rejects_invalid() {
+    // 1. Flat uncompressed RGBE 2x2 with #?RADIANCE header, comment, and extra metadata.
+    let mut hdr_flat: Vec<u8> = Vec::new();
+    hdr_flat.extend_from_slice(b"#?RADIANCE\n# synthetic test\nEXPOSURE=1.0\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 2\n");
+    // (0,0): black (e=0), (1,0): linear (1.0, 1.0, 1.0) -> Reinhard 0.5 -> sRGB 188.
+    hdr_flat.extend_from_slice(&[0, 0, 0, 0, 128, 128, 128, 129]);
+    // (0,1): pure linear red 1.0, (1,1): max RGBE [255,255,255,255] -> clamped white 255.
+    hdr_flat.extend_from_slice(&[128, 0, 0, 129, 255, 255, 255, 255]);
+
+    let img_flat = match decode_image(hdr_flat.as_slice()) {
+        Ok(i) => i,
+        Err(_) => panic!("flat hdr failed via decode_image"),
+    };
+    assert!(img_flat.width == 2 && img_flat.height == 2 && img_flat.pixels.len() == 16);
+    // (0,0): black, alpha 255
+    assert!(img_flat.pixels[0] == 0 && img_flat.pixels[1] == 0 && img_flat.pixels[2] == 0 && img_flat.pixels[3] == 255);
+    // (1,0): linear 1.0 -> Reinhard 0.5 -> sRGB 188
+    assert!(abs_diff_u8(img_flat.pixels[4], 188) <= 1);
+    assert!(img_flat.pixels[4] == img_flat.pixels[5] && img_flat.pixels[5] == img_flat.pixels[6] && img_flat.pixels[7] == 255);
+    // (0,1): pure red
+    assert!(abs_diff_u8(img_flat.pixels[8], 188) <= 1 && img_flat.pixels[9] == 0 && img_flat.pixels[10] == 0 && img_flat.pixels[11] == 255);
+    // (1,1): overflow-clamped bright white
+    assert!(img_flat.pixels[12] == 255 && img_flat.pixels[13] == 255 && img_flat.pixels[14] == 255 && img_flat.pixels[15] == 255);
+
+    // 2. Adaptive RLE RGBE 8x2 with #?RGBE header and CRLF endings, testing both repeat (>128) and literal (<=128) runs.
+    let mut hdr_rle: Vec<u8> = Vec::new();
+    hdr_rle.extend_from_slice(b"#?RGBE\r\nFORMAT=32-bit_rle_rgbe\r\n\r\n-Y 2 +X 8\r\n");
+    // Row 0: [2, 2, 0, 8] header.
+    // Pixels 0..4: [128, 0, 0, 129] (red 1.0), Pixels 4..8: [0, 128, 0, 129] (green 1.0).
+    hdr_rle.extend_from_slice(&[2, 2, 0, 8]);
+    // R channel: repeat 4x 128 (128+4=132), repeat 4x 0 (132).
+    hdr_rle.extend_from_slice(&[132, 128, 132, 0]);
+    // G channel: literal 4x [0,0,0,0], literal 4x [128,128,128,128].
+    hdr_rle.extend_from_slice(&[4, 0, 0, 0, 0, 4, 128, 128, 128, 128]);
+    // B channel: repeat 8x 0 (128+8=136).
+    hdr_rle.extend_from_slice(&[136, 0]);
+    // E channel: repeat 8x 129 (128+8=136).
+    hdr_rle.extend_from_slice(&[136, 129]);
+    // Row 1: mixed literal+repeat per channel: first 2 black (e=0), next 6 neutral linear 1.0.
+    hdr_rle.extend_from_slice(&[2, 2, 0, 8]);
+    hdr_rle.extend_from_slice(&[2, 0, 0, 134, 128]);
+    hdr_rle.extend_from_slice(&[2, 0, 0, 134, 128]);
+    hdr_rle.extend_from_slice(&[2, 0, 0, 134, 128]);
+    hdr_rle.extend_from_slice(&[2, 0, 0, 134, 129]);
+
+    let img_rle = match decode_image(hdr_rle.as_slice()) {
+        Ok(i) => i,
+        Err(_) => panic!("adaptive RLE hdr failed"),
+    };
+    assert!(img_rle.width == 8 && img_rle.height == 2 && img_rle.pixels.len() == 64);
+    // Row 0 pixel 0: red
+    assert!(abs_diff_u8(img_rle.pixels[0], 188) <= 1 && img_rle.pixels[1] == 0 && img_rle.pixels[2] == 0 && img_rle.pixels[3] == 255);
+    // Row 0 pixel 4: green
+    assert!(img_rle.pixels[16] == 0 && abs_diff_u8(img_rle.pixels[17], 188) <= 1 && img_rle.pixels[18] == 0 && img_rle.pixels[19] == 255);
+    // Row 1 pixel 0: black
+    assert!(img_rle.pixels[32] == 0 && img_rle.pixels[33] == 0 && img_rle.pixels[34] == 0 && img_rle.pixels[35] == 255);
+    // Row 1 pixel 7: neutral gray (~188)
+    assert!(abs_diff_u8(img_rle.pixels[60], 188) <= 1 && img_rle.pixels[60] == img_rle.pixels[61] && img_rle.pixels[63] == 255);
+
+    // 3. Invalid headers, unsupported format/orientation, truncated streams, and huge dimensions.
+    assert!(matches!(decode_hdr(b"NOT_HDR\n\n-Y 1 +X 1\n\x00\x00\x00\x00"), Err(DecodeError::InvalidFormat)));
+    assert!(matches!(
+        decode_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_xyze\n\n-Y 1 +X 1\n\x00\x00\x00\x00"),
+        Err(DecodeError::UnsupportedFormat)
+    ));
+    assert!(matches!(
+        decode_hdr(b"#?RADIANCE\n# no format line\n\n-Y 1 +X 1\n\x00\x00\x00\x00"),
+        Err(DecodeError::UnsupportedFormat)
+    ));
+    assert!(matches!(
+        decode_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n+Y 1 +X 1\n\x00\x00\x00\x00"),
+        Err(DecodeError::UnsupportedFormat)
+    ));
+    // Zero dimension.
+    assert!(matches!(
+        decode_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 0 +X 4\n"),
+        Err(DecodeError::CorruptData)
+    ));
+    // Truncated flat and RLE streams.
+    assert!(matches!(
+        decode_hdr(&hdr_flat.as_slice()[0..(hdr_flat.len() - 3)]),
+        Err(DecodeError::CorruptData)
+    ));
+    assert!(matches!(
+        decode_hdr(&hdr_rle.as_slice()[0..(hdr_rle.len() - 4)]),
+        Err(DecodeError::CorruptData)
+    ));
+    // RLE zero-run code (0) rejected.
+    let mut bad_rle_zero: Vec<u8> = Vec::new();
+    bad_rle_zero.extend_from_slice(b"#?RGBE\nFORMAT=32-bit_rle_rgbe\n\n-Y 1 +X 8\n");
+    bad_rle_zero.extend_from_slice(&[2, 2, 0, 8, 0, 136, 0, 136, 0, 136, 0]);
+    assert!(matches!(decode_hdr(bad_rle_zero.as_slice()), Err(DecodeError::CorruptData)));
+    // Huge dimensions rejected.
+    assert!(matches!(
+        decode_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 2 +X 16385\n"),
+        Err(DecodeError::ImageTooLarge)
+    ));
+    assert!(matches!(
+        decode_hdr(b"#?RADIANCE\nFORMAT=32-bit_rle_rgbe\n\n-Y 999999999999999999999 +X 1\n"),
+        Err(DecodeError::ImageTooLarge)
+    ));
 }

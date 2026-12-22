@@ -1,16 +1,18 @@
-//! OBJ, PLY (ASCII + Binary LE), STL (Binary + ASCII), glTF 2.0 GLB/glTF, and Blender `.blend` mesh loader and topology diagnostics.
+//! OBJ, PLY (ASCII + Binary LE), STL (Binary + ASCII), glTF 2.0 GLB/glTF, Blender `.blend`, and Binary FBX mesh loader and topology diagnostics.
 //!
 //! Machine-checked guarantees (AnTT):
-//! 1. `parse_obj`, `parse_ply`, and `parse_stl` are `#[total]` on arbitrary byte slices.
+//! 1. `parse_obj`, `parse_ply`, `parse_stl`, and `compute_triangle_islands` are `#[total]`.
 //! 2. `parse_obj`, `parse_ply`, `parse_stl`, `parse_glb`, `parse_gltf_with_options`, `parse_blend`,
-//!    and `parse_blend_scene_with_options` guarantee `valid_mesh` (every emitted triangle index
-//!    satisfies `idx < positions.len()` and `normals.len() == positions.len()`).
+//!    `parse_blend_scene_with_options`, `parse_fbx`, `parse_fbx_with_options`, and
+//!    `filter_mesh_by_object` guarantee `valid_mesh` (every emitted triangle index satisfies
+//!    `idx < positions.len()` and `normals.len() == positions.len()`).
 
 #![targets("x86_64-linux")]
 #![total(derives)]
 
 mod blend;
 mod blend_sdna;
+mod fbx;
 mod glb;
 mod json;
 mod obj;
@@ -23,11 +25,12 @@ mod types;
 mod tests;
 
 pub use blend::{BlendScene, parse_blend, parse_blend_scene_with_options, parse_blend_with_options};
+pub use fbx::{parse_fbx, parse_fbx_with_options};
 pub use glb::{parse_glb, parse_glb_with_threads, parse_gltf_with_options};
 pub use json::{JsonDoc, JsonVal, parse_json};
 pub use obj::parse_obj;
 pub use ply::parse_ply;
-pub use stats::{compute_diagnostics, compute_stats};
+pub use stats::{compute_diagnostics, compute_stats, compute_triangle_islands, filter_mesh_by_object};
 pub use stl::parse_stl;
 pub use types::{
     AlphaMode, Material, Mesh, MeshDiagnostics, MeshStats, ParseError, SceneCamera, Texture,

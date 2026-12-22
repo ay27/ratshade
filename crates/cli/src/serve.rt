@@ -1,0 +1,938 @@
+//! Persistent newline-delimited JSON (`--serve-jsonl`) daemon mode for `ratshade`.
+
+use std::io::{BufRead, BufReader, Write};
+
+use crate::args::{
+    self, BgSpec, CameraSpec, CliOptions, DEFAULT_DIFF_HEIGHT, DEFAULT_DIFF_OUT,
+    DEFAULT_DIFF_WIDTH, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_SHADER, DEFAULT_WIDTH, DiffOptions,
+    MAX_DIMENSION, RawParam, ViewMode,
+};
+use crate::batch::{
+    format_opt_json_str, j_extract_obj_params, read_json_bool, read_json_f32, read_json_fail_on,
+    read_json_light_dir, read_json_ssaa, read_json_string, read_json_turntable, read_json_views,
+};
+use crate::gate::{GateRule, evaluate_gates};
+use crate::stats_json::{
+    format_diagnostics_json_compact, format_diff_json_compact, format_objects_array_json,
+    format_stats_json_compact, format_string_array, json_escape_str,
+};
+use crate::{
+    apply_only_object, compute_object_summaries, execute_diff_job, execute_render_job,
+    list_shader_params, parse_mesh, ty_name,
+};
+use mesh_io::{JsonDoc, JsonVal, ParseError, parse_json};
+use rasterizer::UpAxis;
+
+const SERVE_VERSION: &str = "1.1.0";
+
+fn is_blank_line(line: &[u8]) -> bool {
+    let mut i: usize = 0;
+    while i < line.len() {
+        let b = line[i];
+        if b != b' ' && b != b'\t' && b != b'\r' && b != b'\n' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_error_label(err: ParseError) -> &'static str {
+    match err {
+        ParseError::EmptyInput => "empty JSON request",
+        ParseError::UnsupportedFormat => "unsupported JSON format",
+        ParseError::InvalidHeader => "invalid JSON request",
+        ParseError::MalformedData => "malformed JSON request",
+    }
+}
+
+fn extract_request_id(doc: &JsonDoc, obj_id: usize) -> Option<String> {
+    let v = doc.obj_get(obj_id, b"id")?;
+    match doc.val(v) {
+        Some(JsonVal::Str(_, _)) => {
+            let raw = doc.as_str_unescaped(v)?;
+            let s = std::str::from_utf8(raw.as_slice()).ok()?;
+            Some(format!("\"{}\"", json_escape_str(s)))
+        }
+        Some(JsonVal::Num(n)) => {
+            if !n.is_finite() {
+                return None;
+            }
+            if let Some(u) = doc.as_usize(v) {
+                Some(format!("{u}"))
+            } else {
+                Some(format!("{n}"))
+            }
+        }
+        _ => None,
+    }
+}
+
+fn id_prefix(req_id: &Option<String>) -> String {
+    match req_id {
+        Some(id_lit) => format!("\"id\":{id_lit},"),
+        None => String::new(),
+    }
+}
+
+fn format_err_line(req_id: &Option<String>, msg: &str) -> String {
+    format!(
+        "{{{}\"ok\":false,\"error\":\"{}\"}}\n",
+        id_prefix(req_id),
+        json_escape_str(msg)
+    )
+}
+
+fn resolve_req_threads(
+    doc: &JsonDoc,
+    obj_id: usize,
+    default_threads: usize,
+) -> Result<usize, String> {
+    match doc.obj_get(obj_id, b"threads") {
+        Some(v) => match doc.val(v) {
+            Some(JsonVal::Num(_)) => match doc.as_usize(v) {
+                Some(0) => Ok(default_threads),
+                Some(n) => Ok(n),
+                None => Err(String::from(
+                    "field 'threads' must be a non-negative integer",
+                )),
+            },
+            _ => Err(String::from(
+                "field 'threads' must be a non-negative integer",
+            )),
+        },
+        None => Ok(default_threads),
+    }
+}
+
+fn read_req_dims(
+    doc: &JsonDoc,
+    obj_id: usize,
+    default_w: usize,
+    default_h: usize,
+) -> Result<(usize, usize), String> {
+    let has_size = doc.obj_get(obj_id, b"size");
+    let has_w = doc.obj_get(obj_id, b"width");
+    let has_h = doc.obj_get(obj_id, b"height");
+    if has_size.is_some() && (has_w.is_some() || has_h.is_some()) {
+        return Err(String::from(
+            "specify either 'size' or 'width'/'height', not both",
+        ));
+    }
+    if let Some(v) = has_size {
+        let s = read_json_string(doc, v, "size")?;
+        return args::parse_size(s.as_str());
+    }
+    let w = match has_w {
+        Some(v) => match doc.val(v) {
+            Some(JsonVal::Num(_)) => match doc.as_usize(v) {
+                Some(n) if n >= 1 && n <= MAX_DIMENSION => n,
+                _ => {
+                    return Err(format!(
+                        "field 'width' must be an integer in 1..={MAX_DIMENSION}"
+                    ));
+                }
+            },
+            _ => {
+                return Err(format!(
+                    "field 'width' must be an integer in 1..={MAX_DIMENSION}"
+                ));
+            }
+        },
+        None => default_w,
+    };
+    let h = match has_h {
+        Some(v) => match doc.val(v) {
+            Some(JsonVal::Num(_)) => match doc.as_usize(v) {
+                Some(n) if n >= 1 && n <= MAX_DIMENSION => n,
+                _ => {
+                    return Err(format!(
+                        "field 'height' must be an integer in 1..={MAX_DIMENSION}"
+                    ));
+                }
+            },
+            _ => {
+                return Err(format!(
+                    "field 'height' must be an integer in 1..={MAX_DIMENSION}"
+                ));
+            }
+        },
+        None => default_h,
+    };
+    Ok((w, h))
+}
+
+fn read_req_bg(doc: &JsonDoc, obj_id: usize, allow_transparent: bool) -> Result<Option<BgSpec>, String> {
+    let has_bg = doc.obj_get(obj_id, b"bg");
+    let has_bg_grad = doc.obj_get(obj_id, b"bg_gradient");
+    if has_bg.is_some() && has_bg_grad.is_some() {
+        return Err(String::from(
+            "fields 'bg' and 'bg_gradient' cannot both be set",
+        ));
+    }
+    if let Some(v) = has_bg {
+        let s = read_json_string(doc, v, "bg")?;
+        let parsed = args::parse_bg(s.as_str())?;
+        if parsed.transparent && !allow_transparent {
+            return Err(String::from(
+                "bg 'transparent' is not supported for 'diff'",
+            ));
+        }
+        return Ok(Some(parsed));
+    }
+    if let Some(v) = has_bg_grad {
+        let s = read_json_string(doc, v, "bg_gradient")?;
+        return Ok(Some(args::parse_bg_gradient(s.as_str())?));
+    }
+    Ok(None)
+}
+
+fn read_req_params(line: &[u8]) -> Result<Vec<RawParam>, String> {
+    let mut pos: usize = 0;
+    match j_extract_obj_params(line, &mut pos, "params")? {
+        Some(p) => Ok(p),
+        None => Ok(Vec::new()),
+    }
+}
+
+fn read_req_opt_nonempty(doc: &JsonDoc, obj_id: usize, key: &[u8], field: &str) -> Result<Option<String>, String> {
+    match doc.obj_get(obj_id, key) {
+        Some(v) => {
+            let s = read_json_string(doc, v, field)?;
+            if s.is_empty() {
+                return Err(format!("field '{field}' must not be empty"));
+            }
+            Ok(Some(s))
+        }
+        None => Ok(None),
+    }
+}
+
+fn read_req_required_nonempty(doc: &JsonDoc, obj_id: usize, key: &[u8], field: &str) -> Result<String, String> {
+    match read_req_opt_nonempty(doc, obj_id, key, field)? {
+        Some(s) => Ok(s),
+        None => Err(format!("missing required field '{field}'")),
+    }
+}
+
+fn read_req_up(doc: &JsonDoc, obj_id: usize) -> Result<Option<UpAxis>, String> {
+    match doc.obj_get(obj_id, b"up") {
+        Some(v) => {
+            let s = read_json_string(doc, v, "up")?;
+            Ok(Some(args::parse_up_axis(s.as_str())?))
+        }
+        None => Ok(None),
+    }
+}
+
+fn read_req_fov(doc: &JsonDoc, obj_id: usize) -> Result<Option<f32>, String> {
+    match doc.obj_get(obj_id, b"fov") {
+        Some(v) => {
+            let fov = read_json_f32(doc, v, "fov")?;
+            if !(fov > 1.0 && fov < 179.0) {
+                return Err(format!(
+                    "invalid 'fov' value {fov}: expected degrees strictly between 1 and 179"
+                ));
+            }
+            Ok(Some(fov))
+        }
+        None => Ok(None),
+    }
+}
+
+fn read_req_ssao(doc: &JsonDoc, obj_id: usize) -> Result<Option<f32>, String> {
+    match doc.obj_get(obj_id, b"ssao") {
+        Some(v) => {
+            let s = read_json_f32(doc, v, "ssao")?;
+            if !(s >= 0.0 && s <= 1.0) {
+                return Err(format!(
+                    "invalid 'ssao' value {s}: expected finite value in 0..=1"
+                ));
+            }
+            Ok(Some(s))
+        }
+        None => Ok(None),
+    }
+}
+
+fn handle_list_params(doc: &JsonDoc, obj_id: usize, req_id: &Option<String>) -> String {
+    let shader = match read_req_opt_nonempty(doc, obj_id, b"shader", "shader") {
+        Ok(Some(s)) => s,
+        Ok(None) => String::from(DEFAULT_SHADER),
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    match list_shader_params(shader.as_str()) {
+        Ok(specs) => {
+            let mut arr = String::from("[");
+            let mut i: usize = 0;
+            while i < specs.len() {
+                if i > 0 {
+                    arr.push(',');
+                }
+                let escaped_name = json_escape_str(specs[i].name.as_str());
+                arr.push_str(&format!(
+                    "{{\"name\":\"{escaped_name}\",\"type\":\"{}\"}}",
+                    ty_name(specs[i].ty)
+                ));
+                i += 1;
+            }
+            arr.push(']');
+            format!(
+                "{{{}\"ok\":true,\"action\":\"list_params\",\"shader\":\"{}\",\"params\":{arr}}}\n",
+                id_prefix(req_id),
+                json_escape_str(shader.as_str()),
+            )
+        }
+        Err(e) => format_err_line(req_id, e.as_str()),
+    }
+}
+
+fn handle_list_objects(
+    doc: &JsonDoc,
+    obj_id: usize,
+    req_id: &Option<String>,
+    default_threads: usize,
+) -> String {
+    let input = match read_req_required_nonempty(doc, obj_id, b"input", "input") {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let threads = match resolve_req_threads(doc, obj_id, default_threads) {
+        Ok(t) => t,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let bytes = match std::fs::read(input.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            return format_err_line(req_id, &format!("failed to read mesh '{input}': {e}"));
+        }
+    };
+    let (mesh, _, _) = match parse_mesh(input.as_str(), bytes.as_slice(), threads, false, 1.0) {
+        Ok(v) => v,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let objects = compute_object_summaries(&mesh);
+    format!(
+        "{{{}\"ok\":true,\"action\":\"list_objects\",\"input\":\"{}\",\"objects\":{}}}\n",
+        id_prefix(req_id),
+        json_escape_str(input.as_str()),
+        format_objects_array_json(objects.as_slice()),
+    )
+}
+
+fn handle_stats(
+    doc: &JsonDoc,
+    obj_id: usize,
+    req_id: &Option<String>,
+    default_threads: usize,
+) -> String {
+    let input = match read_req_required_nonempty(doc, obj_id, b"input", "input") {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let only_object = match read_req_opt_nonempty(doc, obj_id, b"only_object", "only_object") {
+        Ok(o) => o,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let diagnostics = match doc.obj_get(obj_id, b"diagnostics") {
+        Some(v) => match read_json_bool(doc, v, "diagnostics") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => true,
+    };
+    if let Err(e) = read_req_up(doc, obj_id) {
+        return format_err_line(req_id, e.as_str());
+    }
+    let fail_on: Vec<GateRule> = match doc.obj_get(obj_id, b"fail_on") {
+        Some(v) => match read_json_fail_on(doc, v) {
+            Ok(r) => r,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => Vec::new(),
+    };
+    let threads = match resolve_req_threads(doc, obj_id, default_threads) {
+        Ok(t) => t,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let bytes = match std::fs::read(input.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            return format_err_line(req_id, &format!("failed to read mesh '{input}': {e}"));
+        }
+    };
+    let (raw_mesh, _, _) = match parse_mesh(input.as_str(), bytes.as_slice(), threads, false, 1.0) {
+        Ok(v) => v,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let mesh = match apply_only_object(raw_mesh, input.as_str(), &only_object) {
+        Ok(m) => m,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let diag = mesh_io::compute_diagnostics(&mesh);
+    let violations = evaluate_gates(&diag, fail_on.as_slice());
+    let passed = violations.is_empty();
+    let passed_str = if passed { "true" } else { "false" };
+    let viol_json = format_string_array(violations.as_slice());
+    let gate_violations_opt = if fail_on.is_empty() {
+        None
+    } else {
+        Some(violations.as_slice())
+    };
+    let stats_json = if diagnostics {
+        format_diagnostics_json_compact(&diag, gate_violations_opt)
+    } else {
+        format_stats_json_compact(&diag.stats)
+    };
+    format!(
+        "{{{}\"ok\":true,\"action\":\"stats\",\"input\":\"{}\",\"stats\":{stats_json},\"passed\":{passed_str},\"gate\":{{\"passed\":{passed_str},\"violations\":{viol_json}}}}}\n",
+        id_prefix(req_id),
+        json_escape_str(input.as_str()),
+    )
+}
+
+fn handle_diff(
+    doc: &JsonDoc,
+    obj_id: usize,
+    line: &[u8],
+    req_id: &Option<String>,
+    default_threads: usize,
+) -> String {
+    let mesh_a = match doc.obj_get(obj_id, b"input_a") {
+        Some(v) => match read_json_string(doc, v, "input_a") {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return format_err_line(req_id, "field 'input_a' must not be empty"),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => match read_req_required_nonempty(doc, obj_id, b"a", "input_a") {
+            Ok(s) => s,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+    };
+    let mesh_b = match doc.obj_get(obj_id, b"input_b") {
+        Some(v) => match read_json_string(doc, v, "input_b") {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => return format_err_line(req_id, "field 'input_b' must not be empty"),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => match read_req_required_nonempty(doc, obj_id, b"b", "input_b") {
+            Ok(s) => s,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+    };
+    let out_path = match read_req_opt_nonempty(doc, obj_id, b"out", "out") {
+        Ok(Some(s)) if s.as_str() == "-" => {
+            return format_err_line(
+                req_id,
+                "field 'out' cannot be '-' in --serve-jsonl mode (stdout is reserved for JSONL)",
+            );
+        }
+        Ok(Some(s)) => s,
+        Ok(None) => String::from(DEFAULT_DIFF_OUT),
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    if let Some(v) = doc.obj_get(obj_id, b"views") {
+        match read_json_views(doc, v) {
+            Ok(ViewMode::Single) => {}
+            Ok(_) => {
+                return format_err_line(
+                    req_id,
+                    "multi-view layouts are not supported for 'diff' action",
+                );
+            }
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        }
+    }
+    if doc.obj_get(obj_id, b"camera").is_some() {
+        return format_err_line(
+            req_id,
+            "field 'camera' is not supported for 'diff' action (uses shared union auto-framing)",
+        );
+    }
+    let (width, height) = match read_req_dims(doc, obj_id, DEFAULT_DIFF_WIDTH, DEFAULT_DIFF_HEIGHT) {
+        Ok(d) => d,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let shader = match read_req_opt_nonempty(doc, obj_id, b"shader", "shader") {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let bg = match read_req_bg(doc, obj_id, false) {
+        Ok(b) => b,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let light_dir = match doc.obj_get(obj_id, b"light_dir") {
+        Some(v) => match read_json_light_dir(doc, v, "light_dir") {
+            Ok(d) => Some(d),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let ambient = match doc.obj_get(obj_id, b"ambient") {
+        Some(v) => match read_json_f32(doc, v, "ambient") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let exposure = match doc.obj_get(obj_id, b"exposure") {
+        Some(v) => match read_json_f32(doc, v, "exposure") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let params = match read_req_params(line) {
+        Ok(p) => p,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let up_axis = match read_req_up(doc, obj_id) {
+        Ok(u) => u,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let ssaa = match doc.obj_get(obj_id, b"ssaa") {
+        Some(v) => match read_json_ssaa(doc, v) {
+            Ok(s) => s,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => 1,
+    };
+    let yaw_deg = match doc.obj_get(obj_id, b"yaw") {
+        Some(v) => match read_json_f32(doc, v, "yaw") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let pitch_deg = match doc.obj_get(obj_id, b"pitch") {
+        Some(v) => match read_json_f32(doc, v, "pitch") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let fov_y_deg = match read_req_fov(doc, obj_id) {
+        Ok(f) => f,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let ortho = match doc.obj_get(obj_id, b"ortho") {
+        Some(v) => match read_json_bool(doc, v, "ortho") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => false,
+    };
+    let ssao = match read_req_ssao(doc, obj_id) {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let no_ssao = match doc.obj_get(obj_id, b"no_ssao") {
+        Some(v) => match read_json_bool(doc, v, "no_ssao") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => false,
+    };
+    let diff_json_path = match read_req_opt_nonempty(doc, obj_id, b"diff_json", "diff_json") {
+        Ok(Some(s)) if s.as_str() == "-" => {
+            return format_err_line(
+                req_id,
+                "field 'diff_json' cannot be '-' in --serve-jsonl mode (stdout is reserved for JSONL)",
+            );
+        }
+        Ok(o) => o,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let fail_on_diff = match doc.obj_get(obj_id, b"fail_on_diff") {
+        Some(v) => match read_json_f32(doc, v, "fail_on_diff") {
+            Ok(t) if t >= 0.0 && t <= 1.0 => Some(t),
+            Ok(t) => {
+                return format_err_line(
+                    req_id,
+                    &format!("invalid 'fail_on_diff' value {t}: expected finite value in 0..=1"),
+                );
+            }
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let threads = match resolve_req_threads(doc, obj_id, default_threads) {
+        Ok(t) => t,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+
+    let opts = DiffOptions {
+        mesh_a: String::from(mesh_a.as_str()),
+        mesh_b: String::from(mesh_b.as_str()),
+        out_path: String::from(out_path.as_str()),
+        diff_json_path,
+        shader,
+        bg,
+        light_dir,
+        ambient,
+        exposure,
+        params,
+        width,
+        height,
+        up_axis,
+        ssaa,
+        threads,
+        yaw_deg,
+        pitch_deg,
+        fov_y_deg,
+        ortho,
+        ssao,
+        no_ssao,
+        fail_on_diff,
+    };
+    match execute_diff_job(&opts, threads, true) {
+        Ok(report) => {
+            let passed_str = if report.gate_passed { "true" } else { "false" };
+            let gate_opt = if opts.fail_on_diff.is_some() {
+                Some(report.gate_passed)
+            } else {
+                None
+            };
+            let metrics_json = match (&report.diag_a, &report.diag_b) {
+                (Some(da), Some(db)) => format_diff_json_compact(
+                    da,
+                    db,
+                    &report.metrics,
+                    opts.fail_on_diff,
+                    gate_opt,
+                ),
+                _ => String::from("{}"),
+            };
+            format!(
+                "{{{}\"ok\":true,\"action\":\"diff\",\"input_a\":\"{}\",\"input_b\":\"{}\",\"out\":\"{}\",\"png_bytes\":{},\"passed\":{passed_str},\"gate_passed\":{passed_str},\"metrics\":{metrics_json}}}\n",
+                id_prefix(req_id),
+                json_escape_str(mesh_a.as_str()),
+                json_escape_str(mesh_b.as_str()),
+                json_escape_str(out_path.as_str()),
+                report.png_bytes,
+            )
+        }
+        Err(e) => format_err_line(req_id, e.as_str()),
+    }
+}
+
+fn handle_render(
+    doc: &JsonDoc,
+    obj_id: usize,
+    line: &[u8],
+    req_id: &Option<String>,
+    default_threads: usize,
+) -> String {
+    let input = match read_req_required_nonempty(doc, obj_id, b"input", "input") {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let out_path = match read_req_opt_nonempty(doc, obj_id, b"out", "out") {
+        Ok(Some(s)) => s,
+        Ok(None) => String::from(DEFAULT_OUT),
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let stats_only = match doc.obj_get(obj_id, b"stats_only") {
+        Some(v) => match read_json_bool(doc, v, "stats_only") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => false,
+    };
+    if !stats_only && out_path.as_str() == "-" {
+        return format_err_line(
+            req_id,
+            "field 'out' cannot be '-' in --serve-jsonl mode (stdout is reserved for JSONL)",
+        );
+    }
+    let stats_json_path = match read_req_opt_nonempty(doc, obj_id, b"stats_json", "stats_json") {
+        Ok(Some(s)) if s.as_str() == "-" => {
+            return format_err_line(
+                req_id,
+                "field 'stats_json' cannot be '-' in --serve-jsonl mode (stdout is reserved for JSONL)",
+            );
+        }
+        Ok(o) => o,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let shader = match read_req_opt_nonempty(doc, obj_id, b"shader", "shader") {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let bg = match read_req_bg(doc, obj_id, true) {
+        Ok(b) => b,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let light_dir = match doc.obj_get(obj_id, b"light_dir") {
+        Some(v) => match read_json_light_dir(doc, v, "light_dir") {
+            Ok(d) => Some(d),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let ambient = match doc.obj_get(obj_id, b"ambient") {
+        Some(v) => match read_json_f32(doc, v, "ambient") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let exposure = match doc.obj_get(obj_id, b"exposure") {
+        Some(v) => match read_json_f32(doc, v, "exposure") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let params = match read_req_params(line) {
+        Ok(p) => p,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let (width, height) = match read_req_dims(doc, obj_id, DEFAULT_WIDTH, DEFAULT_HEIGHT) {
+        Ok(d) => d,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let has_views = doc.obj_get(obj_id, b"views");
+    let has_turntable = doc.obj_get(obj_id, b"turntable");
+    if has_views.is_some() && has_turntable.is_some() {
+        return format_err_line(
+            req_id,
+            "fields 'views' and 'turntable' cannot both be set",
+        );
+    }
+    let (views, views_explicit) = if let Some(v) = has_views {
+        match read_json_views(doc, v) {
+            Ok(vm) => (vm, true),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        }
+    } else if let Some(v) = has_turntable {
+        match read_json_turntable(doc, v) {
+            Ok(n) => (ViewMode::Turntable(n), true),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        }
+    } else {
+        (ViewMode::Single, false)
+    };
+    let ortho = match doc.obj_get(obj_id, b"ortho") {
+        Some(v) => match read_json_bool(doc, v, "ortho") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => false,
+    };
+    let camera: Option<CameraSpec> = match doc.obj_get(obj_id, b"camera") {
+        Some(v) => {
+            let s = match read_json_string(doc, v, "camera") {
+                Ok(s) => s,
+                Err(e) => return format_err_line(req_id, e.as_str()),
+            };
+            match args::parse_camera(s.as_str()) {
+                Ok(c) => Some(c),
+                Err(e) => return format_err_line(req_id, e.as_str()),
+            }
+        }
+        None => None,
+    };
+    if camera.is_some() && views != ViewMode::Single {
+        return format_err_line(
+            req_id,
+            "field 'camera' can only be used with single view (views=1)",
+        );
+    }
+    let only_object = match read_req_opt_nonempty(doc, obj_id, b"only_object", "only_object") {
+        Ok(o) => o,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let up_axis = match read_req_up(doc, obj_id) {
+        Ok(u) => u,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let ssaa = match doc.obj_get(obj_id, b"ssaa") {
+        Some(v) => match read_json_ssaa(doc, v) {
+            Ok(s) => s,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => 1,
+    };
+    let yaw_deg = match doc.obj_get(obj_id, b"yaw") {
+        Some(v) => match read_json_f32(doc, v, "yaw") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let pitch_deg = match doc.obj_get(obj_id, b"pitch") {
+        Some(v) => match read_json_f32(doc, v, "pitch") {
+            Ok(x) => Some(x),
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => None,
+    };
+    let fov_y_deg = match read_req_fov(doc, obj_id) {
+        Ok(f) => f,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let use_blend_camera = match doc.obj_get(obj_id, b"use_blend_camera") {
+        Some(v) => match read_json_bool(doc, v, "use_blend_camera") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => false,
+    };
+    let ssao = match read_req_ssao(doc, obj_id) {
+        Ok(s) => s,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+    let no_ssao = match doc.obj_get(obj_id, b"no_ssao") {
+        Some(v) => match read_json_bool(doc, v, "no_ssao") {
+            Ok(b) => b,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => false,
+    };
+    let fail_on = match doc.obj_get(obj_id, b"fail_on") {
+        Some(v) => match read_json_fail_on(doc, v) {
+            Ok(r) => r,
+            Err(e) => return format_err_line(req_id, e.as_str()),
+        },
+        None => Vec::new(),
+    };
+    let threads = match resolve_req_threads(doc, obj_id, default_threads) {
+        Ok(t) => t,
+        Err(e) => return format_err_line(req_id, e.as_str()),
+    };
+
+    let out_opt = if stats_only {
+        None
+    } else {
+        Some(String::from(out_path.as_str()))
+    };
+    let opts = CliOptions {
+        input: String::from(input.as_str()),
+        out_path,
+        shader,
+        bg,
+        light_dir,
+        ambient,
+        exposure,
+        params,
+        width,
+        height,
+        views,
+        views_explicit,
+        up_axis,
+        ssaa,
+        threads,
+        yaw_deg,
+        pitch_deg,
+        fov_y_deg,
+        ortho,
+        camera,
+        only_object,
+        stats_json_path,
+        use_blend_camera,
+        ssao,
+        no_ssao,
+        stats_only,
+        fail_on,
+    };
+    match execute_render_job(&opts, threads, false) {
+        Ok((report, gate_passed)) => {
+            let passed_str = if gate_passed { "true" } else { "false" };
+            let viol_json = format_string_array(report.violations.as_slice());
+            let out_json = format_opt_json_str(&out_opt);
+            format!(
+                "{{{}\"ok\":true,\"action\":\"render\",\"input\":\"{}\",\"out\":{out_json},\"vertices\":{},\"triangles\":{},\"png_bytes\":{},\"passed\":{passed_str},\"gate_passed\":{passed_str},\"violations\":{viol_json}}}\n",
+                id_prefix(req_id),
+                json_escape_str(input.as_str()),
+                report.vertices,
+                report.triangles,
+                report.png_bytes,
+            )
+        }
+        Err(e) => format_err_line(req_id, e.as_str()),
+    }
+}
+
+/// Processes a single non-blank JSONL request line, returning `(response_line_with_nl, should_quit)`.
+pub(crate) fn handle_serve_line(line: &[u8], default_threads: usize) -> (String, bool) {
+    let doc = match parse_json(line) {
+        Ok(d) => d,
+        Err(e) => return (format_err_line(&None, parse_error_label(e)), false),
+    };
+    let root = doc.root;
+    match doc.val(root) {
+        Some(JsonVal::Obj(_, _)) => {}
+        _ => {
+            return (
+                format_err_line(&None, "JSONL request must be a JSON object"),
+                false,
+            );
+        }
+    }
+    let req_id = extract_request_id(&doc, root);
+    let action = match doc.obj_get(root, b"action") {
+        Some(v) => match read_json_string(&doc, v, "action") {
+            Ok(s) => s,
+            Err(e) => return (format_err_line(&req_id, e.as_str()), false),
+        },
+        None => String::from("render"),
+    };
+    match action.as_str() {
+        "ping" => (
+            format!(
+                "{{{}\"ok\":true,\"action\":\"ping\",\"version\":\"{SERVE_VERSION}\"}}\n",
+                id_prefix(&req_id)
+            ),
+            false,
+        ),
+        "quit" => (
+            format!(
+                "{{{}\"ok\":true,\"action\":\"quit\",\"quit\":true}}\n",
+                id_prefix(&req_id)
+            ),
+            true,
+        ),
+        "list_params" => (handle_list_params(&doc, root, &req_id), false),
+        "list_objects" => (handle_list_objects(&doc, root, &req_id, default_threads), false),
+        "stats" | "inspect" => (handle_stats(&doc, root, &req_id, default_threads), false),
+        "diff" => (handle_diff(&doc, root, line, &req_id, default_threads), false),
+        "render" => (handle_render(&doc, root, line, &req_id, default_threads), false),
+        other => (
+            format_err_line(&req_id, &format!("unknown action: '{other}'")),
+            false,
+        ),
+    }
+}
+
+/// Runs the persistent `--serve-jsonl` daemon loop over `stdin`/`stdout`.
+pub fn run_serve_jsonl(default_threads: usize) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::new(stdin.lock());
+    let mut stdout = std::io::stdout();
+    let mut line_buf: Vec<u8> = Vec::new();
+    loop {
+        line_buf.clear();
+        let n = match reader.read_until(b'\n', &mut line_buf) {
+            Ok(v) => v,
+            Err(e) => return Err(format!("failed to read stdin: {e}")),
+        };
+        if n == 0 {
+            break;
+        }
+        if is_blank_line(line_buf.as_slice()) {
+            continue;
+        }
+        let (resp, should_quit) = handle_serve_line(line_buf.as_slice(), default_threads);
+        if let Err(e) = stdout.write_all(resp.as_bytes()) {
+            return Err(format!("failed to write response to stdout: {e}"));
+        }
+        if let Err(e) = stdout.flush() {
+            return Err(format!("failed to flush stdout: {e}"));
+        }
+        if should_quit {
+            break;
+        }
+    }
+    Ok(())
+}

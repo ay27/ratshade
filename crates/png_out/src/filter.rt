@@ -1,6 +1,7 @@
-//! Adaptive PNG scanline filtering for RGB8 (bpp = 3): None (0), Sub (1), Up (2), Paeth (4).
+//! Adaptive PNG scanline filtering for RGB8 (bpp = 3) and RGBA8 (bpp = 4): None (0), Sub (1), Up (2), Paeth (4).
 
 const RGB_BPP: usize = 3;
+const RGBA_BPP: usize = 4;
 
 #[total]
 fn abs_diff_u32(x: u32, y: u32) -> u32 {
@@ -44,14 +45,16 @@ fn sub_byte(x: u8, pred: u8) -> u8 {
 
 #[total]
 fn choose_row_filter(
-    rgb: &[u8],
+    pixels: &[u8],
     row_start: usize,
     prev_start: usize,
     has_prev: bool,
     row_bytes: usize,
+    bpp: usize,
 ) -> u8
-    requires cur_ok { row_start + row_bytes ≤ length rgb.now }
-    requires prev_ok { prev_start + row_bytes ≤ length rgb.now }
+    requires bpp_ok { (bpp ≡ 3) ⊎ (bpp ≡ 4) }
+    requires cur_ok { row_start + row_bytes ≤ length pixels.now }
+    requires prev_ok { prev_start + row_bytes ≤ length pixels.now }
 {
     let mut s_none: u64 = 0;
     let mut s_sub: u64 = 0;
@@ -59,11 +62,11 @@ fn choose_row_filter(
     let mut s_paeth: u64 = 0;
     let mut x: usize = 0;
     'score_col: while x < row_bytes {
-        let cur = rgb[row_start + x];
-        let a = if x >= RGB_BPP { rgb[row_start + x - RGB_BPP] } else { 0 };
-        let b = if has_prev { rgb[prev_start + x] } else { 0 };
-        let c = if has_prev && x >= RGB_BPP {
-            rgb[prev_start + x - RGB_BPP]
+        let cur = pixels[row_start + x];
+        let a = if x >= bpp { pixels[row_start + x - bpp] } else { 0 };
+        let b = if has_prev { pixels[prev_start + x] } else { 0 };
+        let c = if has_prev && x >= bpp {
+            pixels[prev_start + x - bpp]
         } else {
             0
         };
@@ -94,32 +97,34 @@ fn choose_row_filter(
 #[total]
 fn emit_filtered_row(
     out: &mut Vec<u8>,
-    rgb: &[u8],
+    pixels: &[u8],
     row_start: usize,
     prev_start: usize,
     has_prev: bool,
     row_bytes: usize,
+    bpp: usize,
     filter: u8,
 )
-    requires cur_ok { row_start + row_bytes ≤ length rgb.now }
-    requires prev_ok { prev_start + row_bytes ≤ length rgb.now }
+    requires bpp_ok { (bpp ≡ 3) ⊎ (bpp ≡ 4) }
+    requires cur_ok { row_start + row_bytes ≤ length pixels.now }
+    requires prev_ok { prev_start + row_bytes ≤ length pixels.now }
 {
     let mut x: usize = 0;
     'emit_col: while x < row_bytes {
-        let cur = rgb[row_start + x];
+        let cur = pixels[row_start + x];
         let out_byte = if filter == 0 {
             cur
         } else if filter == 1 {
-            let a = if x >= RGB_BPP { rgb[row_start + x - RGB_BPP] } else { 0 };
+            let a = if x >= bpp { pixels[row_start + x - bpp] } else { 0 };
             sub_byte(cur, a)
         } else if filter == 2 {
-            let b = if has_prev { rgb[prev_start + x] } else { 0 };
+            let b = if has_prev { pixels[prev_start + x] } else { 0 };
             sub_byte(cur, b)
         } else {
-            let a = if x >= RGB_BPP { rgb[row_start + x - RGB_BPP] } else { 0 };
-            let b = if has_prev { rgb[prev_start + x] } else { 0 };
-            let c = if has_prev && x >= RGB_BPP {
-                rgb[prev_start + x - RGB_BPP]
+            let a = if x >= bpp { pixels[row_start + x - bpp] } else { 0 };
+            let b = if has_prev { pixels[prev_start + x] } else { 0 };
+            let c = if has_prev && x >= bpp {
+                pixels[prev_start + x - bpp]
             } else {
                 0
             };
@@ -128,6 +133,38 @@ fn emit_filtered_row(
         out.push(out_byte);
         x += 1;
     }
+}
+
+/// Filters all RGB8 or RGBA8 scanlines into a flat PNG image buffer (1 filter byte + `row_bytes` per row).
+#[total]
+pub(crate) fn filter_scanlines(
+    pixels: &[u8],
+    height: usize,
+    row_bytes: usize,
+    raw_len: usize,
+    bpp: usize,
+) -> Vec<u8>
+    requires bpp_ok { (bpp ≡ 3) ⊎ (bpp ≡ 4) }
+    requires h_pos { 1 ≤ height }
+    requires rb_pos { bpp ≤ row_bytes }
+    requires pixels_len { length pixels.now ≡ height * row_bytes }
+    requires pixels_bound { height * row_bytes ≤ 0x7FFF_FFFF }
+    requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
+{
+    let mut out: Vec<u8> = Vec::with_capacity(raw_len);
+    let mut y: usize = 0;
+    let mut row_start: usize = 0;
+    let mut prev_start: usize = 0;
+    'rows: while y < height {
+        let has_prev = y > 0;
+        let best = choose_row_filter(pixels, row_start, prev_start, has_prev, row_bytes, bpp);
+        out.push(best);
+        emit_filtered_row(&mut out, pixels, row_start, prev_start, has_prev, row_bytes, bpp, best);
+        prev_start = row_start;
+        row_start += row_bytes;
+        y += 1;
+    }
+    out
 }
 
 /// Filters all RGB8 scanlines into a flat PNG image buffer (1 filter byte + `row_bytes` per row).
@@ -144,18 +181,22 @@ pub(crate) fn filter_rgb_scanlines(
     requires rgb_bound { height * row_bytes ≤ 0x7FFF_FFFF }
     requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
 {
-    let mut out: Vec<u8> = Vec::with_capacity(raw_len);
-    let mut y: usize = 0;
-    let mut row_start: usize = 0;
-    let mut prev_start: usize = 0;
-    'rows: while y < height {
-        let has_prev = y > 0;
-        let best = choose_row_filter(rgb, row_start, prev_start, has_prev, row_bytes);
-        out.push(best);
-        emit_filtered_row(&mut out, rgb, row_start, prev_start, has_prev, row_bytes, best);
-        prev_start = row_start;
-        row_start += row_bytes;
-        y += 1;
-    }
-    out
+    filter_scanlines(rgb, height, row_bytes, raw_len, RGB_BPP)
+}
+
+/// Filters all RGBA8 scanlines into a flat PNG image buffer (1 filter byte + `row_bytes` per row).
+#[total]
+pub(crate) fn filter_rgba_scanlines(
+    rgba: &[u8],
+    height: usize,
+    row_bytes: usize,
+    raw_len: usize,
+) -> Vec<u8>
+    requires h_pos { 1 ≤ height }
+    requires rb_pos { 4 ≤ row_bytes }
+    requires rgba_len { length rgba.now ≡ height * row_bytes }
+    requires rgba_bound { height * row_bytes ≤ 0x7FFF_FFFF }
+    requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
+{
+    filter_scanlines(rgba, height, row_bytes, raw_len, RGBA_BPP)
 }

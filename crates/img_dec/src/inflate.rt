@@ -39,26 +39,40 @@ const CL_ORDER: [usize; 19] = [
 #[derive(Drop)]
 struct BitReader<'a> {
     data: &'a [u8],
+    data_len: usize,
     pos: usize,
     bit_buf: u64,
     bit_count: u32,
 }
 
 impl<'a> BitReader<'a> {
-    fn new(data: &'a [u8], start: usize) -> BitReader<'a> {
+    #[total]
+    fn new(data: &'a [u8], start: usize) -> BitReader<'a>
+        requires start_ok { start ≤ length data.now }
+        ensures init_ok { result.pos ≤ result.data_len }
+    {
         BitReader {
             data,
+            data_len: data.len(),
             pos: start,
             bit_buf: 0,
             bit_count: 0,
         }
     }
 
+    #[total]
     fn ensure_bits(&mut self, n: u32) -> Result<(), DecodeError>
         requires n_ok { n ≤ 24 }
+        requires pos_ok { self.old.pos ≤ self.old.data_len }
+        ensures preserved {
+            (self.new.pos ≤ self.new.data_len)
+            × (self.new.data_len ≡ self.old.data_len)
+            × ((self.new.data_len - self.new.pos) * 8 + self.new.bit_count
+                ≡ (self.old.data_len - self.old.pos) * 8 + self.old.bit_count)
+        }
     {
-        while self.bit_count < n && self.bit_count <= 55 {
-            if self.pos >= self.data.len() {
+        'ensure_loop: while self.bit_count < n && self.bit_count <= 55 {
+            if self.pos >= self.data.len() || self.pos >= self.data_len {
                 return Err(DecodeError::CorruptData);
             }
             let b = self.data[self.pos] as u64;
@@ -72,7 +86,17 @@ impl<'a> BitReader<'a> {
         Ok(())
     }
 
-    fn read_bits(&mut self, n: u32) -> Result<u32, DecodeError> {
+    #[total]
+    fn read_bits(&mut self, n: u32) -> Result<u32, DecodeError>
+        requires pos_ok { self.old.pos ≤ self.old.data_len }
+        ensures mono {
+            (v : _) → result ≡ Ok v →
+                (self.new.pos ≤ self.new.data_len)
+                × (self.new.data_len ≡ self.old.data_len)
+                × ((self.new.data_len - self.new.pos) * 8 + self.new.bit_count
+                    ≤ (self.old.data_len - self.old.pos) * 8 + self.old.bit_count)
+        }
+    {
         if n == 0 {
             return Ok(0);
         }
@@ -98,9 +122,19 @@ impl<'a> BitReader<'a> {
         Ok(val)
     }
 
-    fn read_bit(&mut self) -> Result<u32, DecodeError> {
+    #[total]
+    fn read_bit(&mut self) -> Result<u32, DecodeError>
+        requires pos_ok { self.old.pos ≤ self.old.data_len }
+        ensures dec {
+            (v : _) → result ≡ Ok v →
+                (self.new.pos ≤ self.new.data_len)
+                × (self.new.data_len ≡ self.old.data_len)
+                × ((self.new.data_len - self.new.pos) * 8 + self.new.bit_count
+                    < (self.old.data_len - self.old.pos) * 8 + self.old.bit_count)
+        }
+    {
         if self.bit_count == 0 {
-            if self.pos >= self.data.len() {
+            if self.pos >= self.data.len() || self.pos >= self.data_len {
                 return Err(DecodeError::CorruptData);
             }
             self.bit_buf = self.data[self.pos] as u64;
@@ -113,21 +147,40 @@ impl<'a> BitReader<'a> {
         Ok(bit)
     }
 
-    fn align_byte(&mut self) {
-        let drop_bits = self.bit_count & 7;
-        if drop_bits > 0 {
+    #[total]
+    fn align_byte(&mut self)
+        requires pos_ok { self.old.pos ≤ self.old.data_len }
+        ensures mono {
+            (self.new.pos ≤ self.new.data_len)
+            × (self.new.data_len ≡ self.old.data_len)
+            × ((self.new.data_len - self.new.pos) * 8 + self.new.bit_count
+                ≤ (self.old.data_len - self.old.pos) * 8 + self.old.bit_count)
+        }
+    {
+        let drop_bits = self.bit_count % 8;
+        if drop_bits > 0 && drop_bits <= self.bit_count {
             self.bit_buf = self.bit_buf >> drop_bits;
             self.bit_count -= drop_bits;
         }
     }
 
-    fn read_aligned_byte(&mut self) -> Result<u8, DecodeError> {
+    #[total]
+    fn read_aligned_byte(&mut self) -> Result<u8, DecodeError>
+        requires pos_ok { self.old.pos ≤ self.old.data_len }
+        ensures mono {
+            (v : _) → result ≡ Ok v →
+                (self.new.pos ≤ self.new.data_len)
+                × (self.new.data_len ≡ self.old.data_len)
+                × ((self.new.data_len - self.new.pos) * 8 + self.new.bit_count
+                    ≤ (self.old.data_len - self.old.pos) * 8 + self.old.bit_count)
+        }
+    {
         if self.bit_count >= 8 {
             let b = (self.bit_buf & 0xff) as u8;
             self.bit_buf = self.bit_buf >> 8;
             self.bit_count -= 8;
             Ok(b)
-        } else if self.pos < self.data.len() {
+        } else if self.pos < self.data.len() && self.pos < self.data_len {
             let b = self.data[self.pos];
             self.pos += 1;
             Ok(b)
@@ -136,7 +189,17 @@ impl<'a> BitReader<'a> {
         }
     }
 
-    fn read_aligned_u16_le(&mut self) -> Result<u16, DecodeError> {
+    #[total]
+    fn read_aligned_u16_le(&mut self) -> Result<u16, DecodeError>
+        requires pos_ok { self.old.pos ≤ self.old.data_len }
+        ensures mono {
+            (v : _) → result ≡ Ok v →
+                (self.new.pos ≤ self.new.data_len)
+                × (self.new.data_len ≡ self.old.data_len)
+                × ((self.new.data_len - self.new.pos) * 8 + self.new.bit_count
+                    ≤ (self.old.data_len - self.old.pos) * 8 + self.old.bit_count)
+        }
+    {
         let b0 = self.read_aligned_byte()? as u16;
         let b1 = self.read_aligned_byte()? as u16;
         Ok(b0 | (b1 << 8))
@@ -150,10 +213,11 @@ struct HuffTable {
 }
 
 impl HuffTable {
+    #[total]
     fn build(lengths: &[u8]) -> Result<HuffTable, DecodeError> {
         let mut counts = [0_u16; 16];
         let mut i: usize = 0;
-        while i < lengths.len() {
+        'count_lens: while i < lengths.len() {
             let len = lengths[i] as usize;
             if len > MAX_CODE_BITS {
                 return Err(DecodeError::CorruptData);
@@ -170,7 +234,7 @@ impl HuffTable {
         // Check for oversubscribed Huffman tree.
         let mut left: i32 = 1;
         let mut bits: usize = 1;
-        while bits <= MAX_CODE_BITS {
+        'check_tree: while bits <= MAX_CODE_BITS {
             if left < 0 || left > 1_000_000 {
                 return Err(DecodeError::CorruptData);
             }
@@ -186,7 +250,7 @@ impl HuffTable {
         let mut offsets = [0_usize; 16];
         let mut total: usize = 0;
         bits = 1;
-        while bits <= MAX_CODE_BITS {
+        'prefix_sum: while bits <= MAX_CODE_BITS {
             offsets[bits] = total;
             total = match total.checked_add(counts[bits] as usize) {
                 Some(t) => t,
@@ -198,7 +262,7 @@ impl HuffTable {
         let mut symbols: Vec<u16> = Vec::with_capacity(total);
         symbols.resize(total, 0);
         i = 0;
-        while i < lengths.len() {
+        'fill_syms: while i < lengths.len() {
             let len = lengths[i] as usize;
             if len > 0 && len <= MAX_CODE_BITS {
                 let dst = offsets[len];
@@ -215,12 +279,22 @@ impl HuffTable {
         Ok(HuffTable { counts, symbols })
     }
 
-    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, DecodeError> {
+    #[total]
+    fn decode(&self, br: &mut BitReader<'_>) -> Result<u16, DecodeError>
+        requires pos_ok { br.old.pos ≤ br.old.data_len }
+        ensures dec {
+            (v : _) → result ≡ Ok v →
+                (br.new.pos ≤ br.new.data_len)
+                × (br.new.data_len ≡ br.old.data_len)
+                × ((br.new.data_len - br.new.pos) * 8 + br.new.bit_count
+                    < (br.old.data_len - br.old.pos) * 8 + br.old.bit_count)
+        }
+    {
         let mut code: u32 = 0;
         let mut first: u32 = 0;
         let mut index: usize = 0;
         let mut len: usize = 1;
-        while len <= MAX_CODE_BITS {
+        'huff_dec: while len <= MAX_CODE_BITS {
             let bit = br.read_bit()?;
             code = (code << 1) | bit;
             let count = self.counts[len] as u32;
@@ -252,22 +326,23 @@ impl HuffTable {
     }
 }
 
+#[total]
 fn build_fixed_tables() -> Result<(HuffTable, HuffTable), DecodeError> {
     let mut lit_lens = [0_u8; 288];
     let mut i: usize = 0;
-    while i < 144 {
+    'fix1: while i < 144 {
         lit_lens[i] = 8;
         i += 1;
     }
-    while i < 256 {
+    'fix2: while i < 256 {
         lit_lens[i] = 9;
         i += 1;
     }
-    while i < 280 {
+    'fix3: while i < 280 {
         lit_lens[i] = 7;
         i += 1;
     }
-    while i < 288 {
+    'fix4: while i < 288 {
         lit_lens[i] = 8;
         i += 1;
     }
@@ -277,7 +352,17 @@ fn build_fixed_tables() -> Result<(HuffTable, HuffTable), DecodeError> {
     Ok((lit, dist))
 }
 
-fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable), DecodeError> {
+#[total]
+fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable), DecodeError>
+    requires pos_ok { br.old.pos ≤ br.old.data_len }
+    ensures mono {
+        (v : _) → result ≡ Ok v →
+            (br.new.pos ≤ br.new.data_len)
+            × (br.new.data_len ≡ br.old.data_len)
+            × ((br.new.data_len - br.new.pos) * 8 + br.new.bit_count
+                ≤ (br.old.data_len - br.old.pos) * 8 + br.old.bit_count)
+    }
+{
     let hlit = (br.read_bits(5)? as usize) + 257;
     let hdist = (br.read_bits(5)? as usize) + 1;
     let hclen = (br.read_bits(4)? as usize) + 4;
@@ -287,7 +372,7 @@ fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)
 
     let mut cl_lens = [0_u8; 19];
     let mut i: usize = 0;
-    while i < hclen {
+    'read_cl: while i < hclen {
         let cl_v = br.read_bits(3)?;
         if cl_v > 7 {
             return Err(DecodeError::CorruptData);
@@ -299,7 +384,7 @@ fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)
 
     let total_lens = hlit + hdist;
     let mut all_lens: Vec<u8> = Vec::with_capacity(total_lens);
-    while all_lens.len() < total_lens {
+    'read_all_lens: while all_lens.len() < total_lens {
         let sym = cl_table.decode(br)?;
         if sym < 16 {
             all_lens.push(sym as u8);
@@ -313,7 +398,7 @@ fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)
                 return Err(DecodeError::CorruptData);
             }
             let mut r: usize = 0;
-            while r < repeat {
+            'rep16: while r < repeat {
                 all_lens.push(prev);
                 r += 1;
             }
@@ -323,7 +408,7 @@ fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)
                 return Err(DecodeError::CorruptData);
             }
             let mut r: usize = 0;
-            while r < repeat {
+            'rep17: while r < repeat {
                 all_lens.push(0);
                 r += 1;
             }
@@ -333,7 +418,7 @@ fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)
                 return Err(DecodeError::CorruptData);
             }
             let mut r: usize = 0;
-            while r < repeat {
+            'rep18: while r < repeat {
                 all_lens.push(0);
                 r += 1;
             }
@@ -347,14 +432,24 @@ fn build_dynamic_tables(br: &mut BitReader<'_>) -> Result<(HuffTable, HuffTable)
     Ok((lit, dist))
 }
 
+#[total]
 fn decode_huffman_block(
     br: &mut BitReader<'_>,
     lit_table: &HuffTable,
     dist_table: &HuffTable,
     out: &mut Vec<u8>,
     max_out: usize,
-) -> Result<(), DecodeError> {
-    loop {
+) -> Result<(), DecodeError>
+    requires pos_ok { br.old.pos ≤ br.old.data_len }
+    ensures mono {
+        (v : _) → result ≡ Ok v →
+            (br.new.pos ≤ br.new.data_len)
+            × (br.new.data_len ≡ br.old.data_len)
+            × ((br.new.data_len - br.new.pos) * 8 + br.new.bit_count
+                ≤ (br.old.data_len - br.old.pos) * 8 + br.old.bit_count)
+    }
+{
+    'huff_blk: loop {
         let sym = lit_table.decode(br)?;
         if sym < 256 {
             if out.len() >= max_out {
@@ -393,7 +488,7 @@ fn decode_huffman_block(
             }
 
             let mut k: usize = 0;
-            while k < copy_len {
+            'lz_copy: while k < copy_len {
                 let cur_len = out.len();
                 if dist == 0 || dist > cur_len {
                     return Err(DecodeError::CorruptData);
@@ -409,11 +504,12 @@ fn decode_huffman_block(
     }
 }
 
+#[total]
 fn adler32_bytes(data: &[u8]) -> u32 {
     let mut s1: u32 = 1;
     let mut s2: u32 = 0;
     let mut i: usize = 0;
-    while i < data.len() {
+    'adler_loop: while i < data.len() {
         s1 = (s1.wrapping_add(data[i] as u32)) % 65521;
         s2 = (s2.wrapping_add(s1)) % 65521;
         i += 1;
@@ -421,13 +517,14 @@ fn adler32_bytes(data: &[u8]) -> u32 {
     (s2 << 16) | s1
 }
 
+#[total]
 fn crc32_ieee(bytes: &[u8]) -> u32 {
     let mut crc: u32 = 0xffff_ffff;
     let mut i: usize = 0;
-    while i < bytes.len() {
+    'crc_bytes: while i < bytes.len() {
         crc ^= bytes[i] as u32;
         let mut b: usize = 0;
-        while b < 8 {
+        'crc_bits: while b < 8 {
             if (crc & 1) != 0 {
                 crc = (crc >> 1) ^ 0xedb8_8320;
             } else {
@@ -440,10 +537,14 @@ fn crc32_ieee(bytes: &[u8]) -> u32 {
     !crc
 }
 
-fn inflate_deflate_stream(br: &mut BitReader<'_>, max_out: usize) -> Result<Vec<u8>, DecodeError> {
+#[total]
+fn inflate_deflate_stream(br: &mut BitReader<'_>, max_out: usize) -> Result<Vec<u8>, DecodeError>
+    requires pos_ok { br.old.pos ≤ br.old.data_len }
+    ensures pos_ok_out { (v : _) → result ≡ Ok v → br.new.pos ≤ br.new.data_len }
+{
     let mut out: Vec<u8> = Vec::with_capacity(if max_out < 65536 { max_out } else { 65536 });
 
-    loop {
+    'deflate_blocks: loop {
         let bfinal = br.read_bit()?;
         let btype = br.read_bits(2)?;
         if btype == 0 {
@@ -457,7 +558,7 @@ fn inflate_deflate_stream(br: &mut BitReader<'_>, max_out: usize) -> Result<Vec<
                 return Err(DecodeError::ImageTooLarge);
             }
             let mut k: usize = 0;
-            while k < len {
+            'stored_copy: while k < len {
                 let b = br.read_aligned_byte()?;
                 out.push(b);
                 k += 1;
@@ -480,7 +581,8 @@ fn inflate_deflate_stream(br: &mut BitReader<'_>, max_out: usize) -> Result<Vec<
 }
 
 /// Decompresses an RFC 1950 zlib stream, rejecting outputs exceeding `max_out`.
-pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeError> {
+#[total]
+pub fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeError> {
     if input.len() < 6 {
         return Err(DecodeError::CorruptData);
     }
@@ -516,6 +618,7 @@ pub(crate) fn zlib_decompress(input: &[u8], max_out: usize) -> Result<Vec<u8>, D
 }
 
 /// Decompresses an RFC 1952 Gzip stream (single member), rejecting outputs exceeding `max_out`.
+#[total]
 pub fn decompress_gzip(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeError> {
     if input.len() < 18 {
         return Err(DecodeError::CorruptData);
@@ -533,13 +636,21 @@ pub fn decompress_gzip(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeEr
             return Err(DecodeError::CorruptData);
         }
         let xlen = (input[pos] as usize) | ((input[pos + 1] as usize) << 8);
-        pos = match pos.checked_add(2).and_then(|p| p.checked_add(xlen)) {
-            Some(p) if p <= input.len() => p,
-            _ => return Err(DecodeError::CorruptData),
+        let p2 = match pos.checked_add(2) {
+            Some(v) => v,
+            None => return Err(DecodeError::CorruptData),
         };
+        let p3 = match p2.checked_add(xlen) {
+            Some(v) => v,
+            None => return Err(DecodeError::CorruptData),
+        };
+        if p3 > input.len() {
+            return Err(DecodeError::CorruptData);
+        }
+        pos = p3;
     }
     if (flg & 0x08) != 0 {
-        while pos < input.len() && input[pos] != 0 {
+        'gz_fname: while pos < input.len() && input[pos] != 0 {
             pos += 1;
         }
         if pos >= input.len() {
@@ -548,7 +659,7 @@ pub fn decompress_gzip(input: &[u8], max_out: usize) -> Result<Vec<u8>, DecodeEr
         pos += 1;
     }
     if (flg & 0x10) != 0 {
-        while pos < input.len() && input[pos] != 0 {
+        'gz_fcomment: while pos < input.len() && input[pos] != 0 {
             pos += 1;
         }
         if pos >= input.len() {

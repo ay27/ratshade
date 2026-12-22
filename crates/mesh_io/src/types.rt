@@ -96,6 +96,8 @@ pub struct Mesh {
     pub triangles: Vec<Triangle>,
     pub materials: Vec<Material>,
     pub textures: Vec<Texture>,
+    pub object_names: Vec<String>,
+    pub triangle_objects: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Drop)]
@@ -460,6 +462,21 @@ pub(crate) fn eq_bytes(a: &[u8], b: &[u8]) -> bool {
         i += 1;
     }
     true
+}
+
+#[total]
+pub(crate) fn intern_object_name(names: &mut Vec<String>, name: &str) -> usize {
+    let target = name.as_bytes();
+    let mut i: usize = 0;
+    while i < names.len() {
+        if eq_bytes(names[i].as_bytes(), target) {
+            return i;
+        }
+        i += 1;
+    }
+    let idx = names.len();
+    names.push(String::from(name));
+    idx
 }
 
 #[total]

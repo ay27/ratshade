@@ -40,6 +40,70 @@ pub struct Program {
     pub code: Vec<Instr>,
 }
 
+#[inline]
+#[total]
+fn input_kind_eq(a: InputKind, b: InputKind) -> bool {
+    match (a, b) {
+        (InputKind::Pos, InputKind::Pos) => true,
+        (InputKind::Normal, InputKind::Normal) => true,
+        (InputKind::FaceNormal, InputKind::FaceNormal) => true,
+        (InputKind::ViewNormal, InputKind::ViewNormal) => true,
+        (InputKind::ViewFaceNormal, InputKind::ViewFaceNormal) => true,
+        (InputKind::ViewDir, InputKind::ViewDir) => true,
+        (InputKind::Uv, InputKind::Uv) => true,
+        (InputKind::Bary, InputKind::Bary) => true,
+        (InputKind::Depth, InputKind::Depth) => true,
+        (InputKind::FrontFacing, InputKind::FrontFacing) => true,
+        (InputKind::FaceId, InputKind::FaceId) => true,
+        (InputKind::TriQuality, InputKind::TriQuality) => true,
+        (InputKind::Albedo, InputKind::Albedo) => true,
+        (InputKind::Alpha, InputKind::Alpha) => true,
+        (InputKind::Metallic, InputKind::Metallic) => true,
+        (InputKind::Roughness, InputKind::Roughness) => true,
+        (InputKind::Ao, InputKind::Ao) => true,
+        (InputKind::Emissive, InputKind::Emissive) => true,
+        (InputKind::HasTexture, InputKind::HasTexture) => true,
+        (InputKind::MaterialId, InputKind::MaterialId) => true,
+        (InputKind::IslandId, InputKind::IslandId) => true,
+        _ => false,
+    }
+}
+
+impl Program {
+    /// Return `true` if the compiled bytecode loads `kind` from `FragCtx`.
+    #[total]
+    pub fn uses_input(&self, kind: InputKind) -> bool {
+        let len = self.code.len();
+        let mut i: usize = 0;
+        while i < len {
+            match self.code[i] {
+                Instr::LoadInput(_, k) => {
+                    if input_kind_eq(k, kind) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Return `true` if the compiled bytecode reads `front_facing`.
+    #[inline]
+    #[total]
+    pub fn uses_front_facing(&self) -> bool {
+        self.uses_input(InputKind::FrontFacing)
+    }
+
+    /// Return `true` if the compiled bytecode reads `island_id`.
+    #[inline]
+    #[total]
+    pub fn uses_island_id(&self) -> bool {
+        self.uses_input(InputKind::IslandId)
+    }
+}
+
 struct Compiler {
     code: Vec<Instr>,
     next_reg: usize,

@@ -21,10 +21,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -42,25 +42,32 @@ jobs:
           import ast, pathlib, re
 
           presets_src = pathlib.Path("crates/cli/src/presets.rt").read_text(encoding="utf-8")
-          mapping = {
-              "CLAY_RSL": "clay.rsl",
-              "WIREFRAME_RSL": "wireframe.rsl",
-              "BACKFACE_RSL": "backface.rsl",
-              "NORMAL_RSL": "normal.rsl",
-              "UV_CHECKER_RSL": "uv_checker.rsl",
-              "DEPTH_RSL": "depth.rsl",
-              "PBR_RSL": "pbr.rsl",
-              "ALBEDO_RSL": "albedo.rsl",
-          }
-          for const_name, rsl_file in mapping.items():
-              m = re.search(rf"pub const {const_name}: &\[u8\] = (b\"(?:\\.|[^\"\\])*\");", presets_src)
+          rsl_files = sorted(pathlib.Path("shaders").glob("*.rsl"))
+          if not rsl_files:
+              raise SystemExit("No shader files found in shaders/*.rsl")
+          expected_consts = set()
+          checked = []
+          for rsl_path in rsl_files:
+              const_name = f"{rsl_path.stem.upper()}_RSL"
+              expected_consts.add(const_name)
+              m = re.search(
+                  rf"pub const {re.escape(const_name)}: &\[u8\] = (b\"(?:\\.|[^\"\\])*\");",
+                  presets_src,
+              )
               if not m:
-                  raise SystemExit(f"Missing constant {const_name} in presets.rt")
+                  raise SystemExit(f"Missing constant {const_name} in presets.rt for {rsl_path}")
               embedded = ast.literal_eval(m.group(1))
-              expected = (pathlib.Path("shaders") / rsl_file).read_bytes()
+              expected = rsl_path.read_bytes()
               if embedded != expected:
-                  raise SystemExit(f"Preset mismatch for {rsl_file}: embedded={len(embedded)}B expected={len(expected)}B")
-          print(f"All {len(mapping)} shader presets match presets.rt byte-for-byte.")
+                  raise SystemExit(
+                      f"Preset mismatch for {rsl_path.name}: embedded={len(embedded)}B expected={len(expected)}B"
+                  )
+              checked.append(rsl_path.name)
+          declared = set(re.findall(r"pub const ([A-Z0-9_]+_RSL): &\[u8\] =", presets_src))
+          extras = sorted(declared - expected_consts)
+          if extras:
+              raise SystemExit(f"Extra preset constants without shaders/*.rsl: {', '.join(extras)}")
+          print(f"All {len(checked)} shader presets match presets.rt byte-for-byte: {', '.join(checked)}")
           PY
 
       - name: Shell syntax & installer tests
@@ -132,15 +139,122 @@ jobs:
           print("Installer mock tests passed.")
           PY
 
-      - name: Python compile, MCP stub tests & mesh generator smoke test
+      - name: Python compile, MCP stub tests, action mock tests & mesh generator smoke test
         run: |
           python3 -m py_compile \
             integrations/mcp/ratshade_mcp.py \
             integrations/mcp/test_mcp.py \
             bench/gen_mesh.py \
             bench/bench_compare.py \
-            bench/bench_crates.py
+            bench/bench_crates.py \
+            scripts/action_mesh_check.py
           python3 integrations/mcp/test_mcp.py
+          python3 - <<'PY'
+          import json, os, stat, subprocess, sys, tempfile
+          from pathlib import Path
+
+          script = Path("scripts/action_mesh_check.py").resolve()
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              mock_bin = root / "mock_ratshade"
+              mock_bin.write_text("""#!/usr/bin/env python3
+          import json, os, sys
+          from pathlib import Path
+
+          args = sys.argv[1:]
+          if args and args[0] == "diff":
+              out = args[args.index("--out") + 1]
+              dj = args[args.index("--diff-json") + 1]
+              Path(out).write_bytes(b"\\x89PNG\\r\\n\\x1a\\nmock")
+              ratio = float(os.environ.get("MOCK_DIFF_RATIO", "0.005"))
+              thresh = float(args[args.index("--fail-on-diff") + 1]) if "--fail-on-diff" in args else None
+              passed = True if thresh is None else (ratio <= thresh)
+              Path(dj).write_text(json.dumps({
+                  "total_pixels": 1000, "changed_pixels": int(1000 * ratio),
+                  "silhouette_diff_pixels": 0, "mean_rgb_delta": ratio,
+                  "max_rgb_delta": ratio, "mean_depth_delta": 0.0,
+                  "max_depth_delta": 0.0, "changed_ratio": ratio,
+                  "gate_passed": passed,
+              }))
+              if not passed:
+                  print(f"ratshade: gate failed: diff changed_ratio {ratio} exceeds --fail-on-diff {thresh}", file=sys.stderr)
+                  sys.exit(2)
+              sys.exit(0)
+
+          sj = args[args.index("--stats-json") + 1]
+          mesh = args[0]
+          fail_target = os.environ.get("MOCK_FAIL_MESH", "")
+          fail = bool(fail_target) and (fail_target in mesh) and ("--fail-on" in args)
+          data = {
+              "vertex_count": 8, "triangle_count": 12,
+              "degenerate_triangles": 1 if fail else 0,
+              "boundary_edges": 0, "non_manifold_edges": 0,
+              "connected_components": 1,
+              "gate_passed": not fail,
+              "violations": ["degenerate triangles: 1"] if fail else [],
+          }
+          Path(sj).write_text(json.dumps(data))
+          if fail:
+              print("ratshade: gate failed: degenerate triangles: 1", file=sys.stderr)
+              sys.exit(2)
+          sys.exit(0)
+          """)
+              mock_bin.chmod(mock_bin.stat().st_mode | stat.S_IXUSR)
+
+              repo = root / "repo"
+              repo.mkdir()
+              subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+              subprocess.run(["git", "config", "user.email", "ci@example.com"], cwd=repo, check=True)
+              subprocess.run(["git", "config", "user.name", "CI"], cwd=repo, check=True)
+              (repo / "model.obj").write_text("v 0 0 0\n")
+              subprocess.run(["git", "add", "model.obj"], cwd=repo, check=True)
+              subprocess.run(["git", "commit", "-q", "-m", "base"], cwd=repo, check=True)
+              base_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+              (repo / "model.obj").write_text("v 1 0 0\n")
+              (repo / "added.fbx").write_text("dummy")
+              subprocess.run(["git", "add", "model.obj", "added.fbx"], cwd=repo, check=True)
+              subprocess.run(["git", "commit", "-q", "-m", "head"], cwd=repo, check=True)
+
+              env = dict(os.environ)
+              summary_md = root / "gh_summary.md"
+              gh_out = root / "gh_out.txt"
+              env["GITHUB_STEP_SUMMARY"] = str(summary_md)
+              env["GITHUB_OUTPUT"] = str(gh_out)
+              rep_ok = root / "report_ok"
+              r_ok = subprocess.run(
+                  [sys.executable, str(script), "--ratshade-bin", str(mock_bin),
+                   "--base-ref", base_sha, "--fail-on", "degenerate",
+                   "--fail-on-diff", "0.02", "--artifact-dir", str(rep_ok)],
+                  cwd=repo, env=env, capture_output=True, text=True,
+              )
+              assert r_ok.returncode == 0, f"expected pass: {r_ok.stdout} {r_ok.stderr}"
+              data_ok = json.loads((rep_ok / "summary.json").read_text())
+              assert data_ok["passed"] is True and data_ok["checked_count"] == 2 and data_ok["failed_count"] == 0
+              assert "passed=true" in gh_out.read_text()
+              assert "model.obj" in summary_md.read_text() and "added.fbx" in summary_md.read_text()
+
+              rep_gate = root / "report_gate"
+              env_gate = dict(env, MOCK_FAIL_MESH="model.obj")
+              r_gate = subprocess.run(
+                  [sys.executable, str(script), "--ratshade-bin", str(mock_bin),
+                   "--files", "model.obj", "--fail-on", "degenerate",
+                   "--artifact-dir", str(rep_gate)],
+                  cwd=repo, env=env_gate, capture_output=True, text=True,
+              )
+              assert r_gate.returncode == 2, f"expected gate fail exit 2, got {r_gate.returncode}"
+              assert json.loads((rep_gate / "summary.json").read_text())["failed_count"] == 1
+
+              rep_diff = root / "report_diff"
+              env_diff = dict(env, MOCK_DIFF_RATIO="0.25")
+              r_diff = subprocess.run(
+                  [sys.executable, str(script), "--ratshade-bin", str(mock_bin),
+                   "--files", "model.obj", "--base-ref", base_sha,
+                   "--fail-on-diff", "0.01", "--artifact-dir", str(rep_diff)],
+                  cwd=repo, env=env_diff, capture_output=True, text=True,
+              )
+              assert r_diff.returncode == 2, f"expected diff fail exit 2, got {r_diff.returncode}"
+          print("Action mock smoke tests passed.")
+          PY
           mkdir -p /tmp/ratshade-gen
           python3 bench/gen_mesh.py --shape torus --format obj --triangles 200 --out /tmp/ratshade-gen/torus.obj
           python3 bench/gen_mesh.py --shape torus --format ply-bin --triangles 200 --out /tmp/ratshade-gen/torus.ply
@@ -156,10 +270,10 @@ jobs:
     if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -221,6 +335,14 @@ jobs:
           test -s /tmp/ratshade-smoke/b_clay.png
           test -s /tmp/ratshade-smoke/b_wire.png
 
-      - name: Run live MCP test suite
+      - name: Run live MCP and action script smoke tests
         if: steps.rel.outputs.exists == 'true'
-        run: python3 integrations/mcp/test_mcp.py --ratshade-bin /tmp/ratshade-bin/ratshade
+        run: |
+          python3 integrations/mcp/test_mcp.py --ratshade-bin /tmp/ratshade-bin/ratshade
+          python3 scripts/action_mesh_check.py \
+            --ratshade-bin /tmp/ratshade-bin/ratshade \
+            --files "/tmp/ratshade-smoke/a.obj /tmp/ratshade-smoke/b.ply" \
+            --fail-on non-manifold,degenerate \
+            --artifact-dir /tmp/ratshade-smoke/action-report
+          test -s /tmp/ratshade-smoke/action-report/summary.json
+          test -s /tmp/ratshade-smoke/action-report/summary.md

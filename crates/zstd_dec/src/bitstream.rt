@@ -4,6 +4,7 @@
 use crate::types::ZstdError;
 
 #[inline]
+#[total]
 fn low_mask_u64(n: u32) -> u64 {
     if n == 0 {
         0
@@ -24,6 +25,7 @@ pub(crate) struct ForwardBits<'a> {
 }
 
 impl<'a> ForwardBits<'a> {
+    #[total]
     pub(crate) fn new(data: &'a [u8], start: usize) -> ForwardBits<'a> {
         ForwardBits {
             data,
@@ -33,16 +35,18 @@ impl<'a> ForwardBits<'a> {
         }
     }
 
+    #[total]
     pub(crate) fn fill(&mut self) {
-        while self.bits <= 56 && self.pos < self.data.len() {
+        'fill_loop: while self.bits <= 56 && self.pos < self.data.len() {
             let b = self.data[self.pos] as u64;
             let sh = self.bits & 63;
             self.buf |= b << sh;
-            self.bits = self.bits.saturating_add(8);
+            self.bits += 8;
             self.pos += 1;
         }
     }
 
+    #[total]
     pub(crate) fn peek(&mut self, n: u32) -> u32 {
         self.fill();
         if n == 0 || n > 24 {
@@ -52,6 +56,7 @@ impl<'a> ForwardBits<'a> {
         ((self.buf & mask) & 0xffff_ffff) as u32
     }
 
+    #[total]
     pub(crate) fn consume(&mut self, n: u32) -> Result<(), ZstdError> {
         self.fill();
         if n > 32 {
@@ -72,6 +77,7 @@ impl<'a> ForwardBits<'a> {
         Ok(())
     }
 
+    #[total]
     pub(crate) fn bytes_consumed(&self) -> usize {
         let unused_bytes = (self.bits / 8) as usize;
         self.pos.saturating_sub(unused_bytes)
@@ -91,6 +97,7 @@ pub(crate) struct ReverseBits<'a> {
 }
 
 impl<'a> ReverseBits<'a> {
+    #[total]
     pub(crate) fn new(data: &'a [u8]) -> Result<ReverseBits<'a>, ZstdError> {
         if data.is_empty() {
             return Err(ZstdError::CorruptData);
@@ -100,7 +107,7 @@ impl<'a> ReverseBits<'a> {
             return Err(ZstdError::CorruptData);
         }
         let mut sentinel_bit: u32 = 7;
-        while sentinel_bit > 0 && ((last >> sentinel_bit) & 1) == 0 {
+        'sentinel_loop: while sentinel_bit > 0 && ((last >> sentinel_bit) & 1) == 0 {
             sentinel_bit -= 1;
         }
         let init_bits = sentinel_bit;
@@ -115,17 +122,19 @@ impl<'a> ReverseBits<'a> {
         Ok(r)
     }
 
+    #[total]
     pub(crate) fn refill(&mut self) {
-        while self.bits_in_buf <= 56 && self.pos > 0 && self.pos <= self.data.len() {
+        'refill_loop: while self.bits_in_buf <= 56 && self.pos > 0 && self.pos <= self.data.len() {
             self.pos -= 1;
             let b = self.data[self.pos] as u64;
             self.buf = (self.buf << 8) | b;
-            self.bits_in_buf = self.bits_in_buf.saturating_add(8);
+            self.bits_in_buf += 8;
         }
     }
 
     /// Reads `n` bits (0..=24) MSB-first from the remaining reverse stream.
     /// Fails if more bits are requested than remain in the stream.
+    #[total]
     pub(crate) fn read_bits(&mut self, n: u32) -> Result<u32, ZstdError> {
         if n == 0 {
             return Ok(0);
@@ -147,6 +156,7 @@ impl<'a> ReverseBits<'a> {
     }
 
     /// Reads `n` bits (0..=24) MSB-first, zero-padding past stream exhaustion (for FSE/Huffman tail).
+    #[total]
     pub(crate) fn read_bits_pad(&mut self, n: u32) -> u32 {
         if n == 0 || n > 24 {
             return 0;
@@ -170,6 +180,7 @@ impl<'a> ReverseBits<'a> {
     }
 
     /// Peeks `n` bits (1..=16) MSB-first, zero-padding past stream exhaustion.
+    #[total]
     pub(crate) fn peek_bits_pad(&mut self, n: u32) -> u32 {
         if n == 0 || n > 16 {
             return 0;
@@ -186,6 +197,7 @@ impl<'a> ReverseBits<'a> {
     }
 
     /// Consumes `n` bits previously peeked via `peek_bits_pad`.
+    #[total]
     pub(crate) fn consume_pad(&mut self, n: u32) {
         if n >= self.bits_in_buf {
             self.buf = 0;
@@ -199,11 +211,13 @@ impl<'a> ReverseBits<'a> {
     }
 
     /// Returns true if zero unread bits remain in the stream.
+    #[total]
     pub(crate) fn is_empty(&self) -> bool {
         self.pos == 0 && self.bits_in_buf == 0
     }
 
     /// Total unread bits remaining in the stream.
+    #[total]
     pub(crate) fn remaining_bits(&self) -> usize {
         self.pos.saturating_mul(8).saturating_add(self.bits_in_buf as usize)
     }

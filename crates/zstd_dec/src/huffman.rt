@@ -18,6 +18,7 @@ pub(crate) struct HuffTable {
 }
 
 impl HuffTable {
+    #[total]
     pub(crate) fn empty() -> HuffTable {
         HuffTable {
             max_bits: 0,
@@ -25,10 +26,12 @@ impl HuffTable {
         }
     }
 
+    #[total]
     pub(crate) fn is_valid(&self) -> bool {
         self.max_bits > 0 && self.max_bits <= MAX_HUFF_BITS && self.entries.len() == (1_usize << self.max_bits)
     }
 
+    #[total]
     fn decode_one(&self, rb: &mut ReverseBits<'_>) -> Result<u8, ZstdError> {
         let mb = self.max_bits;
         if mb == 0 || mb > MAX_HUFF_BITS {
@@ -47,13 +50,14 @@ impl HuffTable {
     }
 }
 
+#[total]
 fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
     if weights.is_empty() || weights.len() > 255 {
         return Err(ZstdError::CorruptData);
     }
     let mut sum: u64 = 0;
     let mut i: usize = 0;
-    while i < weights.len() {
+    'sum_weights: while i < weights.len() {
         let w = weights[i] as u32;
         if w > MAX_HUFF_BITS {
             return Err(ZstdError::CorruptData);
@@ -68,7 +72,7 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
     }
 
     let mut max_bits: u32 = 1;
-    while max_bits <= MAX_HUFF_BITS && (1_u64 << max_bits) <= sum {
+    'find_max_bits: while max_bits <= MAX_HUFF_BITS && (1_u64 << max_bits) <= sum {
         max_bits += 1;
     }
     if max_bits > MAX_HUFF_BITS {
@@ -81,9 +85,9 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
     }
     let mut last_w: u32 = 1;
     let mut rv = rem;
-    while rv > 1 {
+    'find_last_w: while rv > 1 && last_w <= 64 {
         rv >>= 1;
-        last_w = last_w.saturating_add(1);
+        last_w += 1;
     }
     if last_w > max_bits {
         return Err(ZstdError::CorruptData);
@@ -93,7 +97,7 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
     let mut sym_bits: Vec<u32> = Vec::with_capacity(num_syms);
     let mut rank_count = [0_usize; 12];
     i = 0;
-    while i < weights.len() {
+    'fill_sym_bits: while i < weights.len() {
         let w = weights[i] as u32;
         if w == 0 {
             sym_bits.push(0);
@@ -121,7 +125,7 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
     let mut rank_start = [0_usize; 12];
     let mut cur: usize = 0;
     let mut nb_i: usize = max_bits as usize;
-    while nb_i >= 1 {
+    'rank_offsets: while nb_i >= 1 {
         rank_start[nb_i] = cur;
         let shift = max_bits - (nb_i as u32);
         let add = rank_count[nb_i]
@@ -144,7 +148,7 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
     );
 
     let mut sym: usize = 0;
-    while sym < num_syms {
+    'fill_syms: while sym < num_syms {
         if sym >= sym_bits.len() {
             return Err(ZstdError::CorruptData);
         }
@@ -161,7 +165,7 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
                 num_bits: nb as u8,
             };
             let mut k = start;
-            while k < end {
+            'fill_span: while k < end {
                 if k >= entries.len() {
                     return Err(ZstdError::CorruptData);
                 }
@@ -177,6 +181,7 @@ fn build_huff_from_weights(weights: &[u8]) -> Result<HuffTable, ZstdError> {
 }
 
 /// Parses a Zstd Huffman tree description, returning `(table, bytes_consumed)`.
+#[total]
 pub(crate) fn read_huffman_table(data: &[u8]) -> Result<(HuffTable, usize), ZstdError> {
     if data.is_empty() {
         return Err(ZstdError::CorruptData);
@@ -193,7 +198,7 @@ pub(crate) fn read_huffman_table(data: &[u8]) -> Result<(HuffTable, usize), Zstd
             return Err(ZstdError::CorruptData);
         }
         let mut i: usize = 0;
-        while i < num_weights {
+        'direct_weights: while i < num_weights {
             let b = data[1 + i / 2];
             let w = if (i & 1) == 0 { b >> 4 } else { b & 0x0f };
             weights.push(w);
@@ -217,7 +222,7 @@ pub(crate) fn read_huffman_table(data: &[u8]) -> Result<(HuffTable, usize), Zstd
         let mut rb = ReverseBits::new(stream)?;
         let mut s1 = rb.read_bits(fse.acc_log)? as usize;
         let mut s2 = rb.read_bits(fse.acc_log)? as usize;
-        loop {
+        'fse_weights: loop {
             if weights.len() >= 255 {
                 return Err(ZstdError::CorruptData);
             }
@@ -256,6 +261,7 @@ pub(crate) fn read_huffman_table(data: &[u8]) -> Result<(HuffTable, usize), Zstd
     Ok((table, total_consumed))
 }
 
+#[total]
 fn decode_huff_stream_into(
     table: &HuffTable,
     stream: &[u8],
@@ -264,7 +270,7 @@ fn decode_huff_stream_into(
 ) -> Result<(), ZstdError> {
     let mut rb = ReverseBits::new(stream)?;
     let mut i: usize = 0;
-    while i < count {
+    'huff_stream: while i < count {
         let sym = table.decode_one(&mut rb)?;
         out.push(sym);
         i += 1;
@@ -273,6 +279,7 @@ fn decode_huff_stream_into(
 }
 
 /// Decodes 1-stream or 4-stream Huffman-compressed literals into a fresh `Vec<u8>`.
+#[total]
 pub(crate) fn decode_huffman_literals(
     table: &HuffTable,
     data: &[u8],

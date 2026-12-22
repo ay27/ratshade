@@ -1,0 +1,2872 @@
+//! Pure Rattle Binary FBX 7.1–7.7 loader.
+//!
+//! Supports 32-bit record headers (v7100–v7499) and 64-bit record headers (v7500–v7799),
+//! scalar (`Y`/`C`/`I`/`F`/`D`/`L`/`S`/`R`) and raw/zlib-compressed array (`f`/`d`/`l`/`i`/`b`/`c`)
+//! properties via `img_dec::decompress_zlib`, `GlobalSettings` coordinate axis & handedness
+//! normalization to right-handed `+Y up` (flipping triangle winding on negative determinant),
+//! `Objects`/`Connections` (`OO`/`OP`), `Model` TRS + `PreRotation`/`PostRotation`/geometric
+//! transform hierarchies, `Geometry` meshes with polygon fan triangulation, `LayerElementNormal`,
+//! `LayerElementUV` (V-flipped for top-down textures), `LayerElementMaterial`, `Material` factors,
+//! and embedded `Video` `Content` or external relative texture files decoded via `img_dec`.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use img_dec::{DecodeError, Image, MAX_IMAGE_DIM, decode_image, decompress_zlib};
+use std::fs;
+use std::thread;
+
+use crate::types::{
+    AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec3f64, Vec4, WrapMode,
+    compute_smooth_normals, default_material, eq_bytes, f64_to_finite_f32, intern_object_name,
+    vec2_zero, vec3_default_up, vec3_to_f64, vec3_zero, vec3f64_cross, vec3f64_normalize_or,
+    vec3f64_sub, vec4_zero,
+};
+
+const FBX_MAGIC: [u8; 23] = *b"Kaydara FBX Binary  \x00\x1a\x00";
+const FBX_HEADER_LEN: usize = 27;
+const MAX_FBX_DEPTH: usize = 64;
+const MAX_FBX_NODES: usize = 1_000_000;
+const MAX_FBX_PROPS: usize = 100_000;
+const MAX_FBX_ARRAY_BYTES: usize = 256 * 1024 * 1024;
+const MAX_FBX_INSTANCES: usize = 16_384;
+const NONE_IDX: usize = usize::MAX;
+const DEG_TO_RAD: f64 = 0.017453292519943295;
+
+#[derive(Clone, Copy, Drop)]
+struct Mat4 {
+    /// Column-major 4x4 matrix (`m[col * 4 + row]`).
+    m: [f64; 16],
+}
+
+fn mn64(x: f64) -> MaybeNan<f64> {
+    MaybeNan::<f64>::new(x)
+}
+
+fn f64_or_zero(m: MaybeNan<f64>) -> f64 {
+    if m.is_nan() {
+        0.0
+    } else {
+        let f = f64::from_bits(m.to_bits());
+        if f.is_finite() { f } else { 0.0 }
+    }
+}
+
+fn f64_add(a: f64, b: f64) -> f64 {
+    f64_or_zero(mn64(a) + mn64(b))
+}
+
+fn f64_sub(a: f64, b: f64) -> f64 {
+    f64_or_zero(mn64(a) - mn64(b))
+}
+
+fn f64_mul(a: f64, b: f64) -> f64 {
+    f64_or_zero(mn64(a) * mn64(b))
+}
+
+fn f64_div(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        0.0
+    } else {
+        f64_or_zero(mn64(a) / mn64(b))
+    }
+}
+
+fn f64_sin(x: f64) -> f64 {
+    if !x.is_finite() {
+        0.0
+    } else {
+        let out = x.sin();
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+fn f64_cos(x: f64) -> f64 {
+    if !x.is_finite() {
+        1.0
+    } else {
+        let out = x.cos();
+        if out.is_finite() { out } else { 1.0 }
+    }
+}
+
+fn f64_clamp01(x: f64) -> f64 {
+    if !x.is_finite() || x < 0.0 {
+        0.0
+    } else if x > 1.0 {
+        1.0
+    } else {
+        x
+    }
+}
+
+fn f64_nonneg(x: f64) -> f64 {
+    if !x.is_finite() || x < 0.0 { 0.0 } else { x }
+}
+
+fn f64_sqrt(x: f64) -> f64 {
+    if !x.is_finite() || x <= 0.0 {
+        0.0
+    } else {
+        f64_or_zero(mn64(x).sqrt())
+    }
+}
+
+fn mat4_identity() -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_translate(tx: f64, ty: f64, tz: f64) -> Mat4 {
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            tx,  ty,  tz,  1.0,
+        ],
+    }
+}
+
+fn mat4_scale(sx: f64, sy: f64, sz: f64) -> Mat4 {
+    Mat4 {
+        m: [
+            sx,  0.0, 0.0, 0.0,
+            0.0, sy,  0.0, 0.0,
+            0.0, 0.0, sz,  0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_rot_x(a: f64) -> Mat4 {
+    let c = f64_cos(a);
+    let s = f64_sin(a);
+    Mat4 {
+        m: [
+            1.0, 0.0, 0.0, 0.0,
+            0.0,   c,   s, 0.0,
+            0.0,  -s,   c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_rot_y(a: f64) -> Mat4 {
+    let c = f64_cos(a);
+    let s = f64_sin(a);
+    Mat4 {
+        m: [
+              c, 0.0,  -s, 0.0,
+            0.0, 1.0, 0.0, 0.0,
+              s, 0.0,   c, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_rot_z(a: f64) -> Mat4 {
+    let c = f64_cos(a);
+    let s = f64_sin(a);
+    Mat4 {
+        m: [
+              c,   s, 0.0, 0.0,
+             -s,   c, 0.0, 0.0,
+            0.0, 0.0, 1.0, 0.0,
+            0.0, 0.0, 0.0, 1.0,
+        ],
+    }
+}
+
+fn mat4_transpose3(m: &Mat4) -> Mat4 {
+    Mat4 {
+        m: [
+            m.m[0], m.m[4], m.m[8],  0.0,
+            m.m[1], m.m[5], m.m[9],  0.0,
+            m.m[2], m.m[6], m.m[10], 0.0,
+            0.0,    0.0,    0.0,     1.0,
+        ],
+    }
+}
+
+fn mat4_mul(a: &Mat4, b: &Mat4) -> Mat4 {
+    let mut out = [0.0_f64; 16];
+    let mut col: usize = 0;
+    while col < 4 {
+        let mut row: usize = 0;
+        while row < 4 {
+            let mut sum: f64 = 0.0;
+            let mut k: usize = 0;
+            while k < 4 {
+                sum = f64_add(sum, f64_mul(a.m[k * 4 + row], b.m[col * 4 + k]));
+                k += 1;
+            }
+            out[col * 4 + row] = sum;
+            row += 1;
+        }
+        col += 1;
+    }
+    Mat4 { m: out }
+}
+
+fn mat4_from_euler_order(deg: [f64; 3], order: i64) -> Mat4 {
+    let rx = mat4_rot_x(f64_mul(deg[0], DEG_TO_RAD));
+    let ry = mat4_rot_y(f64_mul(deg[1], DEG_TO_RAD));
+    let rz = mat4_rot_z(f64_mul(deg[2], DEG_TO_RAD));
+    match order {
+        // 0 = XYZ: Rz * Ry * Rx
+        1 => {
+            let t = mat4_mul(&rz, &rx);
+            mat4_mul(&ry, &t)
+        }
+        2 => {
+            let t = mat4_mul(&rz, &ry);
+            mat4_mul(&rx, &t)
+        }
+        3 => {
+            let t = mat4_mul(&rx, &ry);
+            mat4_mul(&rz, &t)
+        }
+        4 => {
+            let t = mat4_mul(&rx, &rz);
+            mat4_mul(&ry, &t)
+        }
+        5 => {
+            let t = mat4_mul(&ry, &rz);
+            mat4_mul(&rx, &t)
+        }
+        _ => {
+            let t = mat4_mul(&ry, &rx);
+            mat4_mul(&rz, &t)
+        }
+    }
+}
+
+fn mat4_det3(m: &Mat4) -> f64 {
+    let a00 = m.m[0]; let a10 = m.m[1]; let a20 = m.m[2];
+    let a01 = m.m[4]; let a11 = m.m[5]; let a21 = m.m[6];
+    let a02 = m.m[8]; let a12 = m.m[9]; let a22 = m.m[10];
+    let c00 = f64_sub(f64_mul(a11, a22), f64_mul(a12, a21));
+    let c01 = f64_sub(f64_mul(a12, a20), f64_mul(a10, a22));
+    let c02 = f64_sub(f64_mul(a10, a21), f64_mul(a11, a20));
+    f64_add(f64_add(f64_mul(a00, c00), f64_mul(a01, c01)), f64_mul(a02, c02))
+}
+
+fn mat4_normal_mat3(m: &Mat4) -> ([f64; 9], bool) {
+    let a00 = m.m[0]; let a10 = m.m[1]; let a20 = m.m[2];
+    let a01 = m.m[4]; let a11 = m.m[5]; let a21 = m.m[6];
+    let a02 = m.m[8]; let a12 = m.m[9]; let a22 = m.m[10];
+    let c00 = f64_sub(f64_mul(a11, a22), f64_mul(a12, a21));
+    let c01 = f64_sub(f64_mul(a12, a20), f64_mul(a10, a22));
+    let c02 = f64_sub(f64_mul(a10, a21), f64_mul(a11, a20));
+    let c10 = f64_sub(f64_mul(a02, a21), f64_mul(a01, a22));
+    let c11 = f64_sub(f64_mul(a00, a22), f64_mul(a02, a20));
+    let c12 = f64_sub(f64_mul(a01, a20), f64_mul(a00, a21));
+    let c20 = f64_sub(f64_mul(a01, a12), f64_mul(a02, a11));
+    let c21 = f64_sub(f64_mul(a02, a10), f64_mul(a00, a12));
+    let c22 = f64_sub(f64_mul(a00, a11), f64_mul(a01, a10));
+
+    let det = mat4_det3(m);
+    let abs_det = if det < 0.0 { -det } else { det };
+    if abs_det < 1.0e-18 {
+        return ([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0], false);
+    }
+    let inv = f64_div(1.0, det);
+    (
+        [
+            f64_mul(c00, inv), f64_mul(c10, inv), f64_mul(c20, inv),
+            f64_mul(c01, inv), f64_mul(c11, inv), f64_mul(c21, inv),
+            f64_mul(c02, inv), f64_mul(c12, inv), f64_mul(c22, inv),
+        ],
+        det < 0.0,
+    )
+}
+
+fn transform_point_f64(m: &Mat4, p: Vec3f64) -> Option<Vec3> {
+    let ox = f64_add(f64_add(f64_mul(m.m[0], p.x), f64_mul(m.m[4], p.y)), f64_add(f64_mul(m.m[8], p.z), m.m[12]));
+    let oy = f64_add(f64_add(f64_mul(m.m[1], p.x), f64_mul(m.m[5], p.y)), f64_add(f64_mul(m.m[9], p.z), m.m[13]));
+    let oz = f64_add(f64_add(f64_mul(m.m[2], p.x), f64_mul(m.m[6], p.y)), f64_add(f64_mul(m.m[10], p.z), m.m[14]));
+    Some(Vec3 {
+        x: f64_to_finite_f32(ox)?,
+        y: f64_to_finite_f32(oy)?,
+        z: f64_to_finite_f32(oz)?,
+    })
+}
+
+fn transform_dir_3x3_f64(m: &[f64; 9], v: Vec3f64) -> Vec3 {
+    let ox = f64_add(f64_add(f64_mul(m[0], v.x), f64_mul(m[3], v.y)), f64_mul(m[6], v.z));
+    let oy = f64_add(f64_add(f64_mul(m[1], v.x), f64_mul(m[4], v.y)), f64_mul(m[7], v.z));
+    let oz = f64_add(f64_add(f64_mul(m[2], v.x), f64_mul(m[5], v.y)), f64_mul(m[8], v.z));
+    vec3f64_normalize_or(Vec3f64 { x: ox, y: oy, z: oz }, vec3_default_up())
+}
+
+fn read_u32_le(data: &[u8], off: usize) -> Result<u32, ParseError> {
+    if off > data.len() || data.len() - off < 4 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(u32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]))
+}
+
+fn read_u64_le(data: &[u8], off: usize) -> Result<u64, ParseError> {
+    if off > data.len() || data.len() - off < 8 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(u64::from_le_bytes([
+        data[off], data[off + 1], data[off + 2], data[off + 3],
+        data[off + 4], data[off + 5], data[off + 6], data[off + 7],
+    ]))
+}
+
+fn read_i16_le(data: &[u8], off: usize) -> Result<i16, ParseError> {
+    if off > data.len() || data.len() - off < 2 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(i16::from_le_bytes([data[off], data[off + 1]]))
+}
+
+fn read_i32_le(data: &[u8], off: usize) -> Result<i32, ParseError> {
+    if off > data.len() || data.len() - off < 4 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(i32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]))
+}
+
+fn read_i64_le(data: &[u8], off: usize) -> Result<i64, ParseError> {
+    if off > data.len() || data.len() - off < 8 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(i64::from_le_bytes([
+        data[off], data[off + 1], data[off + 2], data[off + 3],
+        data[off + 4], data[off + 5], data[off + 6], data[off + 7],
+    ]))
+}
+
+fn read_f32_le(data: &[u8], off: usize) -> Result<f32, ParseError> {
+    if off > data.len() || data.len() - off < 4 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(f32::from_le_bytes([data[off], data[off + 1], data[off + 2], data[off + 3]]))
+}
+
+fn read_f64_le(data: &[u8], off: usize) -> Result<f64, ParseError> {
+    if off > data.len() || data.len() - off < 8 {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(f64::from_le_bytes([
+        data[off], data[off + 1], data[off + 2], data[off + 3],
+        data[off + 4], data[off + 5], data[off + 6], data[off + 7],
+    ]))
+}
+
+fn array_elem_size(code: u8) -> Option<usize> {
+    match code {
+        b'f' | b'i' => Some(4),
+        b'd' | b'l' => Some(8),
+        b'b' | b'c' => Some(1),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct FbxNode {
+    name_start: usize,
+    name_end: usize,
+    prop_start: usize,
+    prop_end: usize,
+    num_props: usize,
+    first_child: usize,
+    last_child: usize,
+    next_sibling: usize,
+}
+
+#[derive(Clone, Copy, Drop)]
+struct ParseFrame {
+    parent_idx: usize,
+    pos: usize,
+    limit: usize,
+}
+
+#[derive(Drop)]
+struct FbxTree<'a> {
+    bytes: &'a [u8],
+    nodes: Vec<FbxNode>,
+    first_root: usize,
+}
+
+impl<'a> FbxTree<'a> {
+    fn node_name(&self, idx: usize) -> &'a [u8] {
+        if idx >= self.nodes.len() {
+            return &[];
+        }
+        let n = self.nodes[idx];
+        if n.name_start <= n.name_end && n.name_end <= self.bytes.len() {
+            &self.bytes[n.name_start..n.name_end]
+        } else {
+            &[]
+        }
+    }
+
+    fn prop_slice(&self, idx: usize) -> &'a [u8] {
+        if idx >= self.nodes.len() {
+            return &[];
+        }
+        let n = self.nodes[idx];
+        if n.prop_start <= n.prop_end && n.prop_end <= self.bytes.len() {
+            &self.bytes[n.prop_start..n.prop_end]
+        } else {
+            &[]
+        }
+    }
+
+    fn find_child(&self, parent_idx: usize, name: &[u8]) -> Option<usize> {
+        if parent_idx >= self.nodes.len() {
+            return None;
+        }
+        let mut cur = self.nodes[parent_idx].first_child;
+        let mut guard: usize = 0;
+        while cur != NONE_IDX && cur < self.nodes.len() && guard < self.nodes.len() {
+            if eq_bytes(self.node_name(cur), name) {
+                return Some(cur);
+            }
+            cur = self.nodes[cur].next_sibling;
+            guard += 1;
+        }
+        None
+    }
+
+    fn find_root(&self, name: &[u8]) -> Option<usize> {
+        let mut cur = self.first_root;
+        let mut guard: usize = 0;
+        while cur != NONE_IDX && cur < self.nodes.len() && guard < self.nodes.len() {
+            if eq_bytes(self.node_name(cur), name) {
+                return Some(cur);
+            }
+            cur = self.nodes[cur].next_sibling;
+            guard += 1;
+        }
+        None
+    }
+}
+
+fn validate_node_props(bytes: &[u8], start: usize, end: usize, num_props: usize) -> Result<(), ParseError> {
+    if start > end || end > bytes.len() || num_props > MAX_FBX_PROPS {
+        return Err(ParseError::MalformedData);
+    }
+    let mut pos = start;
+    let mut pi: usize = 0;
+    while pi < num_props {
+        if pos >= end {
+            return Err(ParseError::MalformedData);
+        }
+        let code = bytes[pos];
+        pos += 1;
+        let step = match code {
+            b'C' => 1_usize,
+            b'Y' => 2_usize,
+            b'I' | b'F' => 4_usize,
+            b'D' | b'L' => 8_usize,
+            b'S' | b'R' => {
+                if end - pos < 4 {
+                    return Err(ParseError::MalformedData);
+                }
+                let slen = read_u32_le(bytes, pos)? as usize;
+                pos += 4;
+                slen
+            }
+            b'f' | b'd' | b'l' | b'i' | b'b' | b'c' => {
+                if end - pos < 12 {
+                    return Err(ParseError::MalformedData);
+                }
+                let arr_len = read_u32_le(bytes, pos)? as usize;
+                let encoding = read_u32_le(bytes, pos + 4)?;
+                let comp_len = read_u32_le(bytes, pos + 8)? as usize;
+                pos += 12;
+                let elem_sz = array_elem_size(code).ok_or(ParseError::MalformedData)?;
+                let expected = arr_len.checked_mul(elem_sz).ok_or(ParseError::MalformedData)?;
+                if expected > MAX_FBX_ARRAY_BYTES {
+                    return Err(ParseError::MalformedData);
+                }
+                if encoding == 0 {
+                    if comp_len != expected {
+                        return Err(ParseError::MalformedData);
+                    }
+                } else if encoding != 1 {
+                    return Err(ParseError::UnsupportedFormat);
+                }
+                comp_len
+            }
+            _ => return Err(ParseError::MalformedData),
+        };
+        if end - pos < step {
+            return Err(ParseError::MalformedData);
+        }
+        pos += step;
+        pi += 1;
+    }
+    if pos != end {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(())
+}
+
+fn read_record_header(
+    bytes: &[u8],
+    pos: usize,
+    limit: usize,
+    is_64bit: bool,
+) -> Result<Option<(usize, usize, usize, usize, usize)>, ParseError> {
+    let hdr_len: usize = if is_64bit { 25 } else { 13 };
+    if pos > limit || limit > bytes.len() || limit - pos < hdr_len {
+        return Err(ParseError::MalformedData);
+    }
+    let (end_off_u64, num_props_u64, prop_len_u64, name_len) = if is_64bit {
+        (
+            read_u64_le(bytes, pos)?,
+            read_u64_le(bytes, pos + 8)?,
+            read_u64_le(bytes, pos + 16)?,
+            bytes[pos + 24] as usize,
+        )
+    } else {
+        (
+            read_u32_le(bytes, pos)? as u64,
+            read_u32_le(bytes, pos + 4)? as u64,
+            read_u32_le(bytes, pos + 8)? as u64,
+            bytes[pos + 12] as usize,
+        )
+    };
+    if end_off_u64 == 0 {
+        if num_props_u64 != 0 || prop_len_u64 != 0 || name_len != 0 {
+            return Err(ParseError::MalformedData);
+        }
+        return Ok(None);
+    }
+    if end_off_u64 > (usize::MAX as u64)
+        || num_props_u64 > (MAX_FBX_PROPS as u64)
+        || prop_len_u64 > (usize::MAX as u64)
+    {
+        return Err(ParseError::MalformedData);
+    }
+    let end_off = end_off_u64 as usize;
+    let num_props = num_props_u64 as usize;
+    let prop_len = prop_len_u64 as usize;
+    let name_start = pos.checked_add(hdr_len).ok_or(ParseError::MalformedData)?;
+    let prop_start = name_start.checked_add(name_len).ok_or(ParseError::MalformedData)?;
+    let child_start = prop_start.checked_add(prop_len).ok_or(ParseError::MalformedData)?;
+    if end_off > limit || child_start > end_off {
+        return Err(ParseError::MalformedData);
+    }
+    Ok(Some((name_start, prop_start, num_props, child_start, end_off)))
+}
+
+fn parse_fbx_tree<'a>(bytes: &'a [u8]) -> Result<FbxTree<'a>, ParseError> {
+    if bytes.is_empty() {
+        return Err(ParseError::EmptyInput);
+    }
+    if bytes.len() >= 5 && eq_bytes(&bytes[0..5], b"; FBX") {
+        return Err(ParseError::UnsupportedFormat);
+    }
+    if bytes.len() < FBX_HEADER_LEN || !eq_bytes(&bytes[0..23], &FBX_MAGIC) {
+        return Err(ParseError::InvalidHeader);
+    }
+    let version = read_u32_le(bytes, 23)?;
+    if version < 7100 || version >= 7800 {
+        return Err(ParseError::UnsupportedFormat);
+    }
+    let is_64bit = version >= 7500;
+    let null_len: usize = if is_64bit { 25 } else { 13 };
+
+    let mut nodes: Vec<FbxNode> = Vec::new();
+    let mut first_root = NONE_IDX;
+    let mut last_root = NONE_IDX;
+    let mut stack: Vec<ParseFrame> = Vec::new();
+    stack.push(ParseFrame {
+        parent_idx: NONE_IDX,
+        pos: FBX_HEADER_LEN,
+        limit: bytes.len(),
+    });
+
+    while let Some(frame) = stack.pop() {
+        if frame.parent_idx == NONE_IDX {
+            if frame.pos >= frame.limit {
+                return Err(ParseError::MalformedData);
+            }
+        } else if frame.pos == frame.limit {
+            continue;
+        }
+        let rec = match read_record_header(bytes, frame.pos, frame.limit, is_64bit)? {
+            Some(r) => r,
+            None => continue,
+        };
+        let (name_start, prop_start, num_props, child_start, end_off) = rec;
+        validate_node_props(bytes, prop_start, child_start, num_props)?;
+        if nodes.len() >= MAX_FBX_NODES {
+            return Err(ParseError::MalformedData);
+        }
+        let node_idx = nodes.len();
+        nodes.push(FbxNode {
+            name_start,
+            name_end: prop_start,
+            prop_start,
+            prop_end: child_start,
+            num_props,
+            first_child: NONE_IDX,
+            last_child: NONE_IDX,
+            next_sibling: NONE_IDX,
+        });
+        if frame.parent_idx == NONE_IDX {
+            if first_root == NONE_IDX {
+                first_root = node_idx;
+            } else if last_root < nodes.len() {
+                nodes[last_root].next_sibling = node_idx;
+            }
+            last_root = node_idx;
+        } else if frame.parent_idx < nodes.len() {
+            let prev = nodes[frame.parent_idx].last_child;
+            if prev == NONE_IDX {
+                nodes[frame.parent_idx].first_child = node_idx;
+            } else if prev < nodes.len() {
+                nodes[prev].next_sibling = node_idx;
+            }
+            nodes[frame.parent_idx].last_child = node_idx;
+        }
+
+        // Continue siblings of current frame after this node finishes.
+        stack.push(ParseFrame {
+            parent_idx: frame.parent_idx,
+            pos: end_off,
+            limit: frame.limit,
+        });
+
+        let child_span = end_off.checked_sub(child_start).ok_or(ParseError::MalformedData)?;
+        if child_span > 0 {
+            if stack.len() > MAX_FBX_DEPTH {
+                return Err(ParseError::MalformedData);
+            }
+            if child_span < null_len {
+                return Err(ParseError::MalformedData);
+            }
+            stack.push(ParseFrame {
+                parent_idx: node_idx,
+                pos: child_start,
+                limit: end_off,
+            });
+        }
+    }
+
+    Ok(FbxTree {
+        bytes,
+        nodes,
+        first_root,
+    })
+}
+
+#[derive(Drop)]
+enum FbxArrayBuf<'a> {
+    Borrowed(&'a [u8]),
+    Owned(Vec<u8>),
+}
+
+impl<'a> FbxArrayBuf<'a> {
+    fn as_slice(&self) -> &[u8] {
+        match self {
+            FbxArrayBuf::Borrowed(s) => s,
+            FbxArrayBuf::Owned(v) => v.as_slice(),
+        }
+    }
+}
+
+#[derive(Drop)]
+enum FbxProp<'a> {
+    Bool(bool),
+    I16(i16),
+    I32(i32),
+    I64(i64),
+    F32(f32),
+    F64(f64),
+    Str(&'a [u8]),
+    Raw(&'a [u8]),
+    Array(u8, usize, usize, u32, &'a [u8]),
+}
+
+#[derive(Drop)]
+struct PropIter<'a> {
+    data: &'a [u8],
+    pos: usize,
+    rem: usize,
+}
+
+impl<'a> PropIter<'a> {
+    fn new(tree: &FbxTree<'a>, node_idx: usize) -> PropIter<'a> {
+        let num = if node_idx < tree.nodes.len() {
+            tree.nodes[node_idx].num_props
+        } else {
+            0
+        };
+        PropIter {
+            data: tree.prop_slice(node_idx),
+            pos: 0,
+            rem: num,
+        }
+    }
+
+    fn next_prop(&mut self) -> Result<Option<FbxProp<'a>>, ParseError> {
+        if self.rem == 0 {
+            return Ok(None);
+        }
+        if self.pos >= self.data.len() {
+            return Err(ParseError::MalformedData);
+        }
+        let code = self.data[self.pos];
+        self.pos += 1;
+        self.rem -= 1;
+        match code {
+            b'C' => {
+                if self.data.len() - self.pos < 1 {
+                    return Err(ParseError::MalformedData);
+                }
+                let b = self.data[self.pos];
+                self.pos += 1;
+                Ok(Some(FbxProp::Bool(b != 0)))
+            }
+            b'Y' => {
+                let v = read_i16_le(self.data, self.pos)?;
+                self.pos += 2;
+                Ok(Some(FbxProp::I16(v)))
+            }
+            b'I' => {
+                let v = read_i32_le(self.data, self.pos)?;
+                self.pos += 4;
+                Ok(Some(FbxProp::I32(v)))
+            }
+            b'L' => {
+                let v = read_i64_le(self.data, self.pos)?;
+                self.pos += 8;
+                Ok(Some(FbxProp::I64(v)))
+            }
+            b'F' => {
+                let v = read_f32_le(self.data, self.pos)?;
+                self.pos += 4;
+                Ok(Some(FbxProp::F32(v)))
+            }
+            b'D' => {
+                let v = read_f64_le(self.data, self.pos)?;
+                self.pos += 8;
+                Ok(Some(FbxProp::F64(v)))
+            }
+            b'S' | b'R' => {
+                let slen = read_u32_le(self.data, self.pos)? as usize;
+                let s_start = self.pos.checked_add(4).ok_or(ParseError::MalformedData)?;
+                if s_start > self.data.len() || self.data.len() - s_start < slen {
+                    return Err(ParseError::MalformedData);
+                }
+                let s_end = s_start.checked_add(slen).ok_or(ParseError::MalformedData)?;
+                let s = &self.data[s_start..s_end];
+                self.pos = s_end;
+                if code == b'S' {
+                    Ok(Some(FbxProp::Str(s)))
+                } else {
+                    Ok(Some(FbxProp::Raw(s)))
+                }
+            }
+            b'f' | b'd' | b'l' | b'i' | b'b' | b'c' => {
+                let arr_len = read_u32_le(self.data, self.pos)? as usize;
+                let p4 = self.pos.checked_add(4).ok_or(ParseError::MalformedData)?;
+                let p8 = self.pos.checked_add(8).ok_or(ParseError::MalformedData)?;
+                let encoding = read_u32_le(self.data, p4)?;
+                let comp_len = read_u32_le(self.data, p8)? as usize;
+                let d_start = self.pos.checked_add(12).ok_or(ParseError::MalformedData)?;
+                if d_start > self.data.len() || self.data.len() - d_start < comp_len {
+                    return Err(ParseError::MalformedData);
+                }
+                let elem_sz = array_elem_size(code).ok_or(ParseError::MalformedData)?;
+                let expected = arr_len.checked_mul(elem_sz).ok_or(ParseError::MalformedData)?;
+                if expected > MAX_FBX_ARRAY_BYTES {
+                    return Err(ParseError::MalformedData);
+                }
+                let d_end = d_start.checked_add(comp_len).ok_or(ParseError::MalformedData)?;
+                let payload = &self.data[d_start..d_end];
+                self.pos = d_end;
+                Ok(Some(FbxProp::Array(code, arr_len, expected, encoding, payload)))
+            }
+            _ => Err(ParseError::MalformedData),
+        }
+    }
+}
+
+fn prop_as_i64(p: &FbxProp<'_>) -> Option<i64> {
+    match p {
+        FbxProp::I64(v) => Some(*v),
+        FbxProp::I32(v) => Some(*v as i64),
+        FbxProp::I16(v) => Some(*v as i64),
+        FbxProp::Bool(b) => Some(if *b { 1 } else { 0 }),
+        _ => None,
+    }
+}
+
+fn u64_to_f64(u: u64) -> f64 {
+    let hi_bits = (u >> 32) & 0xffff_ffff;
+    let lo_bits = u & 0xffff_ffff;
+    let hi = (hi_bits as u32) as f64;
+    let lo = (lo_bits as u32) as f64;
+    f64_add(f64_mul(hi, 4294967296.0), lo)
+}
+
+fn i64_to_f64(v: i64) -> f64 {
+    if v >= 0 {
+        u64_to_f64(v.cast_unsigned())
+    } else if v == i64::MIN {
+        -9223372036854775808.0
+    } else {
+        -u64_to_f64((-v).cast_unsigned())
+    }
+}
+
+fn prop_as_f64(p: &FbxProp<'_>) -> Option<f64> {
+    let val = match p {
+        FbxProp::F64(v) => *v,
+        FbxProp::F32(v) => FloatCast::cast(*v),
+        FbxProp::I64(v) => i64_to_f64(*v),
+        FbxProp::I32(v) => i64_to_f64(*v as i64),
+        FbxProp::I16(v) => i64_to_f64(*v as i64),
+        FbxProp::Bool(b) => if *b { 1.0 } else { 0.0 },
+        _ => return None,
+    };
+    if val.is_finite() { Some(val) } else { None }
+}
+
+fn prop_as_bytes<'a>(p: &FbxProp<'a>) -> Option<&'a [u8]> {
+    match p {
+        FbxProp::Str(s) => Some(s),
+        FbxProp::Raw(r) => Some(r),
+        _ => None,
+    }
+}
+
+fn decode_prop_array<'a>(
+    expected: usize,
+    encoding: u32,
+    payload: &'a [u8],
+) -> Result<FbxArrayBuf<'a>, ParseError> {
+    if expected > MAX_FBX_ARRAY_BYTES {
+        return Err(ParseError::MalformedData);
+    }
+    if encoding == 0 {
+        if payload.len() != expected {
+            return Err(ParseError::MalformedData);
+        }
+        Ok(FbxArrayBuf::Borrowed(payload))
+    } else if encoding == 1 {
+        let out = decompress_zlib(payload, expected).map_err(|_| ParseError::MalformedData)?;
+        if out.len() != expected {
+            return Err(ParseError::MalformedData);
+        }
+        Ok(FbxArrayBuf::Owned(out))
+    } else {
+        Err(ParseError::UnsupportedFormat)
+    }
+}
+
+fn read_first_prop_f64_vec(tree: &FbxTree<'_>, node_idx: usize) -> Result<Vec<f64>, ParseError> {
+    let mut it = PropIter::new(tree, node_idx);
+    let prop = match it.next_prop()? {
+        Some(p) => p,
+        None => return Ok(Vec::new()),
+    };
+    match prop {
+        FbxProp::Array(code, arr_len, expected, encoding, payload) => {
+            if code != b'd' && code != b'f' {
+                return Err(ParseError::MalformedData);
+            }
+            let buf = decode_prop_array(expected, encoding, payload)?;
+            let raw = buf.as_slice();
+            let mut out: Vec<f64> = Vec::with_capacity(arr_len);
+            let step: usize = if code == b'd' { 8 } else { 4 };
+            let mut off: usize = 0;
+            let mut i: usize = 0;
+            while i < arr_len {
+                let val = if code == b'd' {
+                    read_f64_le(raw, off)?
+                } else {
+                    FloatCast::cast(read_f32_le(raw, off)?)
+                };
+                if !val.is_finite() {
+                    return Err(ParseError::MalformedData);
+                }
+                out.push(val);
+                off = off.checked_add(step).ok_or(ParseError::MalformedData)?;
+                i += 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ParseError::MalformedData),
+    }
+}
+
+fn read_first_prop_i64_vec(tree: &FbxTree<'_>, node_idx: usize) -> Result<Vec<i64>, ParseError> {
+    let mut it = PropIter::new(tree, node_idx);
+    let prop = match it.next_prop()? {
+        Some(p) => p,
+        None => return Ok(Vec::new()),
+    };
+    match prop {
+        FbxProp::Array(code, arr_len, expected, encoding, payload) => {
+            if code != b'i' && code != b'l' {
+                return Err(ParseError::MalformedData);
+            }
+            let buf = decode_prop_array(expected, encoding, payload)?;
+            let raw = buf.as_slice();
+            let mut out: Vec<i64> = Vec::with_capacity(arr_len);
+            let step: usize = if code == b'i' { 4 } else { 8 };
+            let mut off: usize = 0;
+            let mut i: usize = 0;
+            while i < arr_len {
+                let val = if code == b'i' {
+                    read_i32_le(raw, off)? as i64
+                } else {
+                    read_i64_le(raw, off)?
+                };
+                out.push(val);
+                off = off.checked_add(step).ok_or(ParseError::MalformedData)?;
+                i += 1;
+            }
+            Ok(out)
+        }
+        _ => Err(ParseError::MalformedData),
+    }
+}
+
+fn read_first_prop_bytes<'a>(tree: &FbxTree<'a>, node_idx: usize) -> Result<Option<&'a [u8]>, ParseError> {
+    let mut it = PropIter::new(tree, node_idx);
+    match it.next_prop()? {
+        Some(p) => Ok(prop_as_bytes(&p)),
+        None => Ok(None),
+    }
+}
+
+fn read_first_prop_i64(tree: &FbxTree<'_>, node_idx: usize) -> Result<Option<i64>, ParseError> {
+    let mut it = PropIter::new(tree, node_idx);
+    match it.next_prop()? {
+        Some(p) => Ok(prop_as_i64(&p)),
+        None => Ok(None),
+    }
+}
+
+fn read_obj_header<'a>(
+    tree: &FbxTree<'a>,
+    node_idx: usize,
+) -> Result<(i64, &'a [u8], &'a [u8]), ParseError> {
+    let mut it = PropIter::new(tree, node_idx);
+    let id = match it.next_prop()? {
+        Some(p) => prop_as_i64(&p).ok_or(ParseError::MalformedData)?,
+        None => return Err(ParseError::MalformedData),
+    };
+    let raw_name = match it.next_prop()? {
+        Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+        None => &[],
+    };
+    let subclass = match it.next_prop()? {
+        Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+        None => &[],
+    };
+    Ok((id, raw_name, subclass))
+}
+
+fn clean_fbx_name_bytes<'a>(raw: &'a [u8]) -> &'a [u8] {
+    let mut end: usize = 0;
+    while end < raw.len() && raw[end] != 0 {
+        end += 1;
+    }
+    if end > raw.len() {
+        return &[];
+    }
+    let prefix = &raw[0..end];
+    let mut start: usize = 0;
+    if prefix.len() >= 2 {
+        let limit = prefix.len() - 1;
+        let mut i: usize = 0;
+        while i < limit {
+            if prefix[i] == b':' && prefix[i + 1] == b':' {
+                start = i.saturating_add(2);
+            }
+            i += 1;
+        }
+    }
+    if start <= prefix.len() {
+        &prefix[start..prefix.len()]
+    } else {
+        &[]
+    }
+}
+
+fn bytes_to_name_string(raw: &[u8]) -> String {
+    let clean = clean_fbx_name_bytes(raw);
+    if clean.len() > 0 {
+        if let Ok(s) = core::str::from_utf8(clean) {
+            if !s.is_empty() {
+                return String::from(s);
+            }
+        }
+    }
+    String::from("default")
+}
+
+fn read_global_basis(tree: &FbxTree<'_>) -> Result<Mat4, ParseError> {
+    let mut up_axis: i64 = 1;
+    let mut up_sign: i64 = 1;
+    let mut front_axis: i64 = 2;
+    let mut front_sign: i64 = 1;
+    let mut coord_axis: i64 = 0;
+    let mut coord_sign: i64 = 1;
+
+    if let Some(gs_idx) = tree.find_root(b"GlobalSettings") {
+        if let Some(p70_idx) = tree.find_child(gs_idx, b"Properties70") {
+            if p70_idx < tree.nodes.len() {
+                let mut cur = tree.nodes[p70_idx].first_child;
+                let mut guard: usize = 0;
+                while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+                    if eq_bytes(tree.node_name(cur), b"P") {
+                        let mut it = PropIter::new(tree, cur);
+                        let pname = match it.next_prop()? {
+                            Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+                            None => &[],
+                        };
+                        let _ptype = it.next_prop()?;
+                        let _plabel = it.next_prop()?;
+                        let _pflags = it.next_prop()?;
+                        if let Some(val_p) = it.next_prop()? {
+                            if let Some(v) = prop_as_i64(&val_p) {
+                                if eq_bytes(pname, b"UpAxis") {
+                                    up_axis = v;
+                                } else if eq_bytes(pname, b"UpAxisSign") {
+                                    up_sign = v;
+                                } else if eq_bytes(pname, b"FrontAxis") {
+                                    front_axis = v;
+                                } else if eq_bytes(pname, b"FrontAxisSign") {
+                                    front_sign = v;
+                                } else if eq_bytes(pname, b"CoordAxis") {
+                                    coord_axis = v;
+                                } else if eq_bytes(pname, b"CoordAxisSign") {
+                                    coord_sign = v;
+                                }
+                            }
+                        }
+                    }
+                    cur = tree.nodes[cur].next_sibling;
+                    guard += 1;
+                }
+            }
+        }
+    }
+
+    if up_axis < 0
+        || up_axis > 2
+        || front_axis < 0
+        || front_axis > 2
+        || coord_axis < 0
+        || coord_axis > 2
+        || up_axis == front_axis
+        || up_axis == coord_axis
+        || front_axis == coord_axis
+    {
+        return Ok(mat4_identity());
+    }
+
+    let mut m = [0.0_f64; 16];
+    let cs = if coord_sign < 0 { -1.0 } else { 1.0 };
+    let us = if up_sign < 0 { -1.0 } else { 1.0 };
+    let fs = if front_sign < 0 { -1.0 } else { 1.0 };
+    // Row 0 = target +X (coord axis), row 1 = target +Y (up axis), row 2 = target +Z (front axis).
+    m[(coord_axis as usize) * 4] = cs;
+    m[(up_axis as usize) * 4 + 1] = us;
+    m[(front_axis as usize) * 4 + 2] = fs;
+    m[15] = 1.0;
+    Ok(Mat4 { m })
+}
+
+#[derive(Clone, Copy, Drop)]
+struct IdIndex {
+    id: i64,
+    idx: usize,
+}
+
+fn sort_id_index(items: &mut Vec<IdIndex>) {
+    let n = items.len();
+    if n <= 1 {
+        return;
+    }
+    let mut buf: Vec<IdIndex> = Vec::with_capacity(n);
+    let mut bi: usize = 0;
+    while bi < n {
+        buf.push(IdIndex { id: 0, idx: 0 });
+        bi += 1;
+    }
+    let mut width: usize = 1;
+    while width < n {
+        let mut left: usize = 0;
+        while left < n {
+            let mid = if width < n - left { left + width } else { n };
+            let right = if width < n - mid { mid + width } else { n };
+            let mut li = left;
+            let mut ri = mid;
+            let mut out = left;
+            while li < mid && ri < right && li < items.len() && ri < items.len() && out < buf.len() {
+                if items[li].id <= items[ri].id {
+                    buf[out] = items[li];
+                    li += 1;
+                } else {
+                    buf[out] = items[ri];
+                    ri += 1;
+                }
+                out += 1;
+            }
+            while li < mid && li < items.len() && out < buf.len() {
+                buf[out] = items[li];
+                li += 1;
+                out += 1;
+            }
+            while ri < right && ri < items.len() && out < buf.len() {
+                buf[out] = items[ri];
+                ri += 1;
+                out += 1;
+            }
+            left = right;
+        }
+        let mut ci: usize = 0;
+        while ci < n && ci < buf.len() && ci < items.len() {
+            items[ci] = buf[ci];
+            ci += 1;
+        }
+        width = if width > n - width { n } else { width * 2 };
+    }
+}
+
+fn find_id_index(items: &[IdIndex], id: i64) -> Option<usize> {
+    if items.is_empty() {
+        return None;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = items.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if mid >= items.len() {
+            return None;
+        }
+        let mv = items[mid].id;
+        if mv == id {
+            return Some(items[mid].idx);
+        } else if mv < id {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    None
+}
+
+#[derive(Drop)]
+struct FbxModel {
+    id: i64,
+    name: String,
+    local: Mat4,
+    geom: Mat4,
+    parent_model: Option<usize>,
+    geom_indices: Vec<usize>,
+    mat_indices: Vec<usize>,
+}
+
+#[derive(Drop)]
+struct FbxGeomRef {
+    id: i64,
+    name: String,
+    node_idx: usize,
+    used: bool,
+}
+
+#[derive(Drop)]
+struct FbxMatEntry {
+    id: i64,
+    mat: Material,
+}
+
+#[derive(Drop)]
+struct FbxTexEntry {
+    id: i64,
+    name: String,
+    filename: Vec<u8>,
+    rel_filename: Vec<u8>,
+    video_idx: Option<usize>,
+    wrap_s: WrapMode,
+    wrap_t: WrapMode,
+}
+
+#[derive(Drop)]
+struct FbxVideoEntry {
+    id: i64,
+    content_range: Option<(usize, usize)>,
+    filename: Vec<u8>,
+    rel_filename: Vec<u8>,
+}
+
+fn read_p70_vec3(it: &mut PropIter<'_>) -> Result<Option<[f64; 3]>, ParseError> {
+    let x = match it.next_prop()? {
+        Some(p) => match prop_as_f64(&p) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    let y = match it.next_prop()? {
+        Some(p) => match prop_as_f64(&p) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    let z = match it.next_prop()? {
+        Some(p) => match prop_as_f64(&p) {
+            Some(v) => v,
+            None => return Ok(None),
+        },
+        None => return Ok(None),
+    };
+    Ok(Some([x, y, z]))
+}
+
+fn parse_model_entry(tree: &FbxTree<'_>, node_idx: usize) -> Result<FbxModel, ParseError> {
+    let (id, raw_name, _subclass) = read_obj_header(tree, node_idx)?;
+    let mut lcl_t = [0.0_f64, 0.0, 0.0];
+    let mut lcl_r = [0.0_f64, 0.0, 0.0];
+    let mut lcl_s = [1.0_f64, 1.0, 1.0];
+    let mut pre_r = [0.0_f64, 0.0, 0.0];
+    let mut post_r = [0.0_f64, 0.0, 0.0];
+    let mut rot_order: i64 = 0;
+    let mut geo_t = [0.0_f64, 0.0, 0.0];
+    let mut geo_r = [0.0_f64, 0.0, 0.0];
+    let mut geo_s = [1.0_f64, 1.0, 1.0];
+
+    if let Some(p70_idx) = tree.find_child(node_idx, b"Properties70") {
+        if p70_idx < tree.nodes.len() {
+            let mut cur = tree.nodes[p70_idx].first_child;
+            let mut guard: usize = 0;
+            while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+                if eq_bytes(tree.node_name(cur), b"P") {
+                    let mut it = PropIter::new(tree, cur);
+                    let pname = match it.next_prop()? {
+                        Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+                        None => &[],
+                    };
+                    let _ptype = it.next_prop()?;
+                    let _plabel = it.next_prop()?;
+                    let _pflags = it.next_prop()?;
+                    if eq_bytes(pname, b"Lcl Translation") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            lcl_t = v;
+                        }
+                    } else if eq_bytes(pname, b"Lcl Rotation") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            lcl_r = v;
+                        }
+                    } else if eq_bytes(pname, b"Lcl Scaling") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            lcl_s = v;
+                        }
+                    } else if eq_bytes(pname, b"PreRotation") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            pre_r = v;
+                        }
+                    } else if eq_bytes(pname, b"PostRotation") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            post_r = v;
+                        }
+                    } else if eq_bytes(pname, b"RotationOrder") {
+                        if let Some(p) = it.next_prop()? {
+                            if let Some(v) = prop_as_i64(&p) {
+                                rot_order = v;
+                            }
+                        }
+                    } else if eq_bytes(pname, b"GeometricTranslation") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            geo_t = v;
+                        }
+                    } else if eq_bytes(pname, b"GeometricRotation") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            geo_r = v;
+                        }
+                    } else if eq_bytes(pname, b"GeometricScaling") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            geo_s = v;
+                        }
+                    }
+                }
+                cur = tree.nodes[cur].next_sibling;
+                guard += 1;
+            }
+        }
+    }
+
+    let tm = mat4_translate(lcl_t[0], lcl_t[1], lcl_t[2]);
+    let rm_pre = mat4_from_euler_order(pre_r, 0);
+    let rm_lcl = mat4_from_euler_order(lcl_r, rot_order);
+    let rm_post_inv = mat4_transpose3(&mat4_from_euler_order(post_r, 0));
+    let sm = mat4_scale(lcl_s[0], lcl_s[1], lcl_s[2]);
+    let local = mat4_mul(
+        &mat4_mul(&mat4_mul(&tm, &rm_pre), &rm_lcl),
+        &mat4_mul(&rm_post_inv, &sm),
+    );
+
+    let gtm = mat4_translate(geo_t[0], geo_t[1], geo_t[2]);
+    let grm = mat4_from_euler_order(geo_r, 0);
+    let gsm = mat4_scale(geo_s[0], geo_s[1], geo_s[2]);
+    let geom = mat4_mul(&mat4_mul(&gtm, &grm), &gsm);
+
+    Ok(FbxModel {
+        id,
+        name: bytes_to_name_string(raw_name),
+        local,
+        geom,
+        parent_model: None,
+        geom_indices: Vec::new(),
+        mat_indices: Vec::new(),
+    })
+}
+
+fn parse_material_entry(tree: &FbxTree<'_>, node_idx: usize) -> Result<FbxMatEntry, ParseError> {
+    let (id, _raw_name, _subclass) = read_obj_header(tree, node_idx)?;
+    let mut mat = default_material();
+    mat.metallic_factor = 0.0;
+
+    let mut diffuse_rgb: Option<[f64; 3]> = None;
+    let mut diffuse_factor: f64 = 1.0;
+    let mut has_base_color = false;
+    let mut has_roughness = false;
+    let mut shininess: Option<f64> = None;
+
+    if let Some(p70_idx) = tree.find_child(node_idx, b"Properties70") {
+        if p70_idx < tree.nodes.len() {
+            let mut cur = tree.nodes[p70_idx].first_child;
+            let mut guard: usize = 0;
+            while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+                if eq_bytes(tree.node_name(cur), b"P") {
+                    let mut it = PropIter::new(tree, cur);
+                    let pname = match it.next_prop()? {
+                        Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+                        None => &[],
+                    };
+                    let _ptype = it.next_prop()?;
+                    let _plabel = it.next_prop()?;
+                    let _pflags = it.next_prop()?;
+                    if eq_bytes(pname, b"BaseColor") || eq_bytes(pname, b"Maya|baseColor") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            diffuse_rgb = Some(v);
+                            has_base_color = true;
+                        }
+                    } else if eq_bytes(pname, b"DiffuseColor") || eq_bytes(pname, b"Diffuse") {
+                        if !has_base_color {
+                            if let Some(v) = read_p70_vec3(&mut it)? {
+                                diffuse_rgb = Some(v);
+                            }
+                        }
+                    } else if eq_bytes(pname, b"DiffuseFactor") {
+                        if let Some(p) = it.next_prop()? {
+                            if let Some(v) = prop_as_f64(&p) {
+                                diffuse_factor = f64_clamp01(v);
+                            }
+                        }
+                    } else if eq_bytes(pname, b"EmissiveColor") || eq_bytes(pname, b"Emissive") || eq_bytes(pname, b"Maya|emissionColor") {
+                        if let Some(v) = read_p70_vec3(&mut it)? {
+                            mat.emissive_factor = Vec3 {
+                                x: f64_to_finite_f32(f64_nonneg(v[0])).unwrap_or(0.0),
+                                y: f64_to_finite_f32(f64_nonneg(v[1])).unwrap_or(0.0),
+                                z: f64_to_finite_f32(f64_nonneg(v[2])).unwrap_or(0.0),
+                            };
+                        }
+                    } else if eq_bytes(pname, b"Metallic") || eq_bytes(pname, b"Maya|metalness") {
+                        if let Some(p) = it.next_prop()? {
+                            if let Some(v) = prop_as_f64(&p) {
+                                mat.metallic_factor = f64_to_finite_f32(f64_clamp01(v)).unwrap_or(0.0);
+                            }
+                        }
+                    } else if eq_bytes(pname, b"Roughness") || eq_bytes(pname, b"Maya|roughness") {
+                        if let Some(p) = it.next_prop()? {
+                            if let Some(v) = prop_as_f64(&p) {
+                                mat.roughness_factor = f64_to_finite_f32(f64_clamp01(v)).unwrap_or(1.0);
+                                has_roughness = true;
+                            }
+                        }
+                    } else if eq_bytes(pname, b"Shininess") || eq_bytes(pname, b"ShininessExponent") {
+                        if let Some(p) = it.next_prop()? {
+                            if let Some(v) = prop_as_f64(&p) {
+                                shininess = Some(v);
+                            }
+                        }
+                    } else if eq_bytes(pname, b"Opacity") {
+                        if let Some(p) = it.next_prop()? {
+                            if let Some(v) = prop_as_f64(&p) {
+                                let op = f64_clamp01(v);
+                                mat.base_color_factor.w = f64_to_finite_f32(op).unwrap_or(1.0);
+                                if op < 0.999 {
+                                    mat.alpha_mode = AlphaMode::Blend;
+                                }
+                            }
+                        }
+                    }
+                }
+                cur = tree.nodes[cur].next_sibling;
+                guard += 1;
+            }
+        }
+    }
+
+    if let Some(rgb) = diffuse_rgb {
+        let scale = if has_base_color { 1.0 } else { diffuse_factor };
+        mat.base_color_factor.x = f64_to_finite_f32(f64_nonneg(f64_mul(rgb[0], scale))).unwrap_or(1.0);
+        mat.base_color_factor.y = f64_to_finite_f32(f64_nonneg(f64_mul(rgb[1], scale))).unwrap_or(1.0);
+        mat.base_color_factor.z = f64_to_finite_f32(f64_nonneg(f64_mul(rgb[2], scale))).unwrap_or(1.0);
+    }
+    if !has_roughness {
+        if let Some(sh) = shininess {
+            let norm = f64_clamp01(f64_div(sh, 100.0));
+            let rough = f64_clamp01(f64_sub(1.0, f64_sqrt(norm)));
+            mat.roughness_factor = f64_to_finite_f32(rough).unwrap_or(1.0);
+        }
+    }
+
+    Ok(FbxMatEntry { id, mat })
+}
+
+fn clone_bytes_vec(src: &[u8]) -> Vec<u8> {
+    let mut out: Vec<u8> = Vec::with_capacity(src.len());
+    out.extend_from_slice(src);
+    out
+}
+
+fn wrap_from_fbx(v: i64) -> WrapMode {
+    if v == 1 {
+        WrapMode::ClampToEdge
+    } else {
+        WrapMode::Repeat
+    }
+}
+
+fn parse_texture_entry(tree: &FbxTree<'_>, node_idx: usize) -> Result<FbxTexEntry, ParseError> {
+    let (id, raw_name, _subclass) = read_obj_header(tree, node_idx)?;
+    let mut filename: Vec<u8> = Vec::new();
+    let mut rel_filename: Vec<u8> = Vec::new();
+    let mut wrap_s = WrapMode::Repeat;
+    let mut wrap_t = WrapMode::Repeat;
+
+    if let Some(fn_idx) = tree.find_child(node_idx, b"FileName") {
+        if let Some(b) = read_first_prop_bytes(tree, fn_idx)? {
+            filename = clone_bytes_vec(b);
+        }
+    } else if let Some(fn_idx) = tree.find_child(node_idx, b"Filename") {
+        if let Some(b) = read_first_prop_bytes(tree, fn_idx)? {
+            filename = clone_bytes_vec(b);
+        }
+    }
+    if let Some(rf_idx) = tree.find_child(node_idx, b"RelativeFilename") {
+        if let Some(b) = read_first_prop_bytes(tree, rf_idx)? {
+            rel_filename = clone_bytes_vec(b);
+        }
+    }
+    if let Some(wu_idx) = tree.find_child(node_idx, b"WrapModeU") {
+        if let Some(v) = read_first_prop_i64(tree, wu_idx)? {
+            wrap_s = wrap_from_fbx(v);
+        }
+    }
+    if let Some(wv_idx) = tree.find_child(node_idx, b"WrapModeV") {
+        if let Some(v) = read_first_prop_i64(tree, wv_idx)? {
+            wrap_t = wrap_from_fbx(v);
+        }
+    }
+    if let Some(p70_idx) = tree.find_child(node_idx, b"Properties70") {
+        if p70_idx < tree.nodes.len() {
+            let mut cur = tree.nodes[p70_idx].first_child;
+            let mut guard: usize = 0;
+            while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+                if eq_bytes(tree.node_name(cur), b"P") {
+                    let mut it = PropIter::new(tree, cur);
+                    let pname = match it.next_prop()? {
+                        Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+                        None => &[],
+                    };
+                    let _ptype = it.next_prop()?;
+                    let _plabel = it.next_prop()?;
+                    let _pflags = it.next_prop()?;
+                    if let Some(vp) = it.next_prop()? {
+                        if let Some(v) = prop_as_i64(&vp) {
+                            if eq_bytes(pname, b"WrapModeU") {
+                                wrap_s = wrap_from_fbx(v);
+                            } else if eq_bytes(pname, b"WrapModeV") {
+                                wrap_t = wrap_from_fbx(v);
+                            }
+                        }
+                    }
+                }
+                cur = tree.nodes[cur].next_sibling;
+                guard += 1;
+            }
+        }
+    }
+
+    Ok(FbxTexEntry {
+        id,
+        name: bytes_to_name_string(raw_name),
+        filename,
+        rel_filename,
+        video_idx: None,
+        wrap_s,
+        wrap_t,
+    })
+}
+
+fn find_content_raw_range(tree: &FbxTree<'_>, content_idx: usize) -> Result<Option<(usize, usize)>, ParseError> {
+    if content_idx >= tree.nodes.len() {
+        return Ok(None);
+    }
+    let n = tree.nodes[content_idx];
+    if n.num_props == 0 || n.prop_start >= n.prop_end || n.prop_end > tree.bytes.len() {
+        return Ok(None);
+    }
+    let code = tree.bytes[n.prop_start];
+    if code != b'R' && code != b'S' {
+        return Ok(None);
+    }
+    if n.prop_end - n.prop_start < 5 {
+        return Err(ParseError::MalformedData);
+    }
+    let len = read_u32_le(tree.bytes, n.prop_start + 1)? as usize;
+    let start = n.prop_start + 5;
+    if n.prop_end - start < len {
+        return Err(ParseError::MalformedData);
+    }
+    if len == 0 {
+        Ok(None)
+    } else {
+        Ok(Some((start, start + len)))
+    }
+}
+
+fn parse_video_entry(tree: &FbxTree<'_>, node_idx: usize) -> Result<FbxVideoEntry, ParseError> {
+    let (id, _raw_name, _subclass) = read_obj_header(tree, node_idx)?;
+    let mut content_range: Option<(usize, usize)> = None;
+    let mut filename: Vec<u8> = Vec::new();
+    let mut rel_filename: Vec<u8> = Vec::new();
+
+    if let Some(c_idx) = tree.find_child(node_idx, b"Content") {
+        content_range = find_content_raw_range(tree, c_idx)?;
+    }
+    if let Some(fn_idx) = tree.find_child(node_idx, b"Filename") {
+        if let Some(b) = read_first_prop_bytes(tree, fn_idx)? {
+            filename = clone_bytes_vec(b);
+        }
+    } else if let Some(fn_idx) = tree.find_child(node_idx, b"FileName") {
+        if let Some(b) = read_first_prop_bytes(tree, fn_idx)? {
+            filename = clone_bytes_vec(b);
+        }
+    }
+    if let Some(rf_idx) = tree.find_child(node_idx, b"RelativeFilename") {
+        if let Some(b) = read_first_prop_bytes(tree, rf_idx)? {
+            rel_filename = clone_bytes_vec(b);
+        }
+    }
+
+    Ok(FbxVideoEntry {
+        id,
+        content_range,
+        filename,
+        rel_filename,
+    })
+}
+
+fn normalize_fbx_path(raw: &[u8]) -> String {
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len());
+    let mut i: usize = 0;
+    while i < raw.len() {
+        let b = raw[i];
+        if b == 0 {
+            break;
+        }
+        if b == b'\\' {
+            out.push(b'/');
+        } else {
+            out.push(b);
+        }
+        i += 1;
+    }
+    match core::str::from_utf8(out.as_slice()) {
+        Ok(s) => String::from(s),
+        Err(_) => String::new(),
+    }
+}
+
+fn join_dir_rel(dir: &str, rel: &str) -> String {
+    if dir.is_empty() || dir == "." {
+        String::from(rel)
+    } else if dir.ends_with('/') {
+        let mut s = String::from(dir);
+        s.push_str(rel);
+        s
+    } else {
+        let mut s = String::from(dir);
+        s.push('/');
+        s.push_str(rel);
+        s
+    }
+}
+
+fn path_basename(p: &str) -> &str {
+    let pb = p.as_bytes();
+    let mut i = pb.len();
+    while i > 0 {
+        i -= 1;
+        if i < pb.len() && pb[i] == b'/' {
+            let next = i.saturating_add(1);
+            if next <= p.len() && p.is_char_boundary(next) {
+                return &p[next..];
+            }
+            return p;
+        }
+    }
+    p
+}
+
+#[unconfined]
+fn read_external_fbx_image(rel_raw: &[u8], file_raw: &[u8], base_dir: &str) -> Option<Vec<u8>> {
+    let rel = normalize_fbx_path(rel_raw);
+    if !rel.is_empty() {
+        let joined = join_dir_rel(base_dir, rel.as_str());
+        if let Ok(b) = fs::read(joined.as_str()) {
+            return Some(b);
+        }
+        let base_only = join_dir_rel(base_dir, path_basename(rel.as_str()));
+        if let Ok(b) = fs::read(base_only.as_str()) {
+            return Some(b);
+        }
+    }
+    let full = normalize_fbx_path(file_raw);
+    if !full.is_empty() {
+        if let Ok(b) = fs::read(full.as_str()) {
+            return Some(b);
+        }
+        let base_only = join_dir_rel(base_dir, path_basename(full.as_str()));
+        if let Ok(b) = fs::read(base_only.as_str()) {
+            return Some(b);
+        }
+    }
+    None
+}
+
+fn decode_error_msg(err: DecodeError) -> &'static str {
+    match err {
+        DecodeError::InvalidFormat => "unrecognized image format (expected PNG, JPEG, BMP, HDR, or TGA)",
+        DecodeError::UnsupportedFormat => "unsupported image format or encoding",
+        DecodeError::CorruptData => "corrupt or truncated image data",
+        DecodeError::ImageTooLarge => "image dimensions exceed MAX_IMAGE_DIM",
+    }
+}
+
+fn decode_fbx_image_range(
+    jobs: &[Option<Vec<u8>>],
+    start: usize,
+    end: usize,
+    workers: usize,
+) -> Vec<Result<Option<Image>, DecodeError>>
+    requires range_ok { start ≤ end }
+{
+    let count = end.saturating_sub(start);
+    if workers <= 1 || count <= 1 {
+        let mut out: Vec<Result<Option<Image>, DecodeError>> = Vec::with_capacity(count);
+        let mut i = start;
+        while i < end {
+            if i < jobs.len() {
+                match jobs[i] {
+                    Some(ref raw) => match decode_image(raw.as_slice()) {
+                        Ok(img) => out.push(Ok(Some(img))),
+                        Err(err) => out.push(Err(err)),
+                    },
+                    None => out.push(Ok(None)),
+                }
+            } else {
+                out.push(Ok(None));
+            }
+            i += 1;
+        }
+        return out;
+    }
+    let mid = start + count / 2;
+    let left_workers = workers / 2;
+    let right_workers = workers - left_workers;
+    let (mut left, mut right) = thread::join(
+        move || decode_fbx_image_range(jobs, start, mid, left_workers),
+        move || decode_fbx_image_range(jobs, mid, end, right_workers),
+    );
+    left.append(&mut right);
+    left
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Drop)]
+enum LayerMapping {
+    ByPolygonVertex,
+    ByVertex,
+    ByPolygon,
+    AllSame,
+    Other,
+}
+
+fn parse_layer_mapping(tree: &FbxTree<'_>, elem_idx: usize) -> Result<LayerMapping, ParseError> {
+    if let Some(m_idx) = tree.find_child(elem_idx, b"MappingInformationType") {
+        if let Some(b) = read_first_prop_bytes(tree, m_idx)? {
+            if eq_bytes(b, b"ByPolygonVertex") {
+                return Ok(LayerMapping::ByPolygonVertex);
+            } else if eq_bytes(b, b"ByVertice") || eq_bytes(b, b"ByVertex") {
+                return Ok(LayerMapping::ByVertex);
+            } else if eq_bytes(b, b"ByPolygon") {
+                return Ok(LayerMapping::ByPolygon);
+            } else if eq_bytes(b, b"AllSame") {
+                return Ok(LayerMapping::AllSame);
+            }
+        }
+    }
+    Ok(LayerMapping::Other)
+}
+
+fn parse_is_indexed(tree: &FbxTree<'_>, elem_idx: usize) -> Result<bool, ParseError> {
+    if let Some(r_idx) = tree.find_child(elem_idx, b"ReferenceInformationType") {
+        if let Some(b) = read_first_prop_bytes(tree, r_idx)? {
+            return Ok(eq_bytes(b, b"IndexToDirect") || eq_bytes(b, b"Index"));
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Drop)]
+struct NormalLayer {
+    mapping: LayerMapping,
+    indexed: bool,
+    values: Vec<f64>,
+    indices: Vec<i64>,
+}
+
+#[derive(Drop)]
+struct UvLayer {
+    mapping: LayerMapping,
+    indexed: bool,
+    values: Vec<f64>,
+    indices: Vec<i64>,
+}
+
+#[derive(Drop)]
+struct MatLayer {
+    mapping: LayerMapping,
+    indices: Vec<i64>,
+}
+
+fn lookup_layer_index(
+    mapping: LayerMapping,
+    indexed: bool,
+    indices: &[i64],
+    elem_count: usize,
+    vert_idx: usize,
+    poly_idx: usize,
+    poly_vert_idx: usize,
+) -> Option<usize> {
+    let slot = match mapping {
+        LayerMapping::ByPolygonVertex => poly_vert_idx,
+        LayerMapping::ByVertex => vert_idx,
+        LayerMapping::ByPolygon => poly_idx,
+        LayerMapping::AllSame => 0,
+        LayerMapping::Other => return None,
+    };
+    let final_idx = if indexed {
+        if slot >= indices.len() {
+            return None;
+        }
+        let raw = indices[slot];
+        if raw < 0 {
+            return None;
+        }
+        raw as usize
+    } else {
+        slot
+    };
+    if final_idx < elem_count {
+        Some(final_idx)
+    } else {
+        None
+    }
+}
+
+fn parse_normal_layer(tree: &FbxTree<'_>, geom_idx: usize) -> Result<Option<NormalLayer>, ParseError> {
+    let layer_idx = match tree.find_child(geom_idx, b"LayerElementNormal") {
+        Some(i) => i,
+        None => return Ok(None),
+    };
+    let mapping = parse_layer_mapping(tree, layer_idx)?;
+    let indexed = parse_is_indexed(tree, layer_idx)?;
+    let values = match tree.find_child(layer_idx, b"Normals") {
+        Some(v_idx) => read_first_prop_f64_vec(tree, v_idx)?,
+        None => return Ok(None),
+    };
+    let indices = if indexed {
+        match tree.find_child(layer_idx, b"NormalsIndex") {
+            Some(i_idx) => read_first_prop_i64_vec(tree, i_idx)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    if values.len() < 3 || values.len() % 3 != 0 {
+        return Ok(None);
+    }
+    Ok(Some(NormalLayer {
+        mapping,
+        indexed,
+        values,
+        indices,
+    }))
+}
+
+fn parse_uv_layer(tree: &FbxTree<'_>, geom_idx: usize) -> Result<Option<UvLayer>, ParseError> {
+    if geom_idx >= tree.nodes.len() {
+        return Ok(None);
+    }
+    let mut chosen = NONE_IDX;
+    let mut cur = tree.nodes[geom_idx].first_child;
+    let mut guard: usize = 0;
+    while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+        if eq_bytes(tree.node_name(cur), b"LayerElementUV") {
+            if chosen == NONE_IDX {
+                chosen = cur;
+            }
+            if let Ok(Some(0)) = read_first_prop_i64(tree, cur) {
+                chosen = cur;
+                break;
+            }
+        }
+        cur = tree.nodes[cur].next_sibling;
+        guard += 1;
+    }
+    if chosen == NONE_IDX {
+        return Ok(None);
+    }
+    let mapping = parse_layer_mapping(tree, chosen)?;
+    let indexed = parse_is_indexed(tree, chosen)?;
+    let values = match tree.find_child(chosen, b"UV") {
+        Some(v_idx) => read_first_prop_f64_vec(tree, v_idx)?,
+        None => return Ok(None),
+    };
+    let indices = if indexed {
+        match tree.find_child(chosen, b"UVIndex") {
+            Some(i_idx) => read_first_prop_i64_vec(tree, i_idx)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+    if values.len() < 2 || values.len() % 2 != 0 {
+        return Ok(None);
+    }
+    Ok(Some(UvLayer {
+        mapping,
+        indexed,
+        values,
+        indices,
+    }))
+}
+
+fn parse_mat_layer(tree: &FbxTree<'_>, geom_idx: usize) -> Result<Option<MatLayer>, ParseError> {
+    let layer_idx = match tree.find_child(geom_idx, b"LayerElementMaterial") {
+        Some(i) => i,
+        None => return Ok(None),
+    };
+    let mapping = parse_layer_mapping(tree, layer_idx)?;
+    let indices = match tree.find_child(layer_idx, b"Materials") {
+        Some(m_idx) => read_first_prop_i64_vec(tree, m_idx)?,
+        None => return Ok(None),
+    };
+    if indices.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(MatLayer { mapping, indices }))
+}
+
+fn emit_fbx_geometry(
+    tree: &FbxTree<'_>,
+    geom_node_idx: usize,
+    world: &Mat4,
+    obj_name: &str,
+    mat_slots: &[usize],
+    default_mat_idx: &mut Option<usize>,
+    materials: &mut Vec<Material>,
+    positions: &mut Vec<Vec3>,
+    normals: &mut Vec<Vec3>,
+    tangents: &mut Vec<Vec4>,
+    triangles: &mut Vec<Triangle>,
+    object_names: &mut Vec<String>,
+    triangle_objects: &mut Vec<usize>,
+) -> Result<(), ParseError> {
+    let verts_idx = match tree.find_child(geom_node_idx, b"Vertices") {
+        Some(i) => i,
+        None => return Ok(()),
+    };
+    let pvi_idx = match tree.find_child(geom_node_idx, b"PolygonVertexIndex") {
+        Some(i) => i,
+        None => return Ok(()),
+    };
+
+    let raw_verts = read_first_prop_f64_vec(tree, verts_idx)?;
+    let raw_pvi = read_first_prop_i64_vec(tree, pvi_idx)?;
+    if raw_verts.len() == 0 || raw_pvi.len() == 0 {
+        return Ok(());
+    }
+    if raw_verts.len() % 3 != 0 {
+        return Err(ParseError::MalformedData);
+    }
+    let vert_count = raw_verts.len() / 3;
+
+    let nrm_layer = parse_normal_layer(tree, geom_node_idx)?;
+    let uv_layer = parse_uv_layer(tree, geom_node_idx)?;
+    let mat_layer = parse_mat_layer(tree, geom_node_idx)?;
+
+    let (nrm_mat, neg_det) = mat4_normal_mat3(world);
+    let mut world_pos: Vec<Vec3> = Vec::with_capacity(vert_count);
+    let mut vi: usize = 0;
+    while vi < vert_count {
+        let base = match vi.checked_mul(3) {
+            Some(v) => v,
+            None => return Err(ParseError::MalformedData),
+        };
+        let b1 = base.checked_add(1).ok_or(ParseError::MalformedData)?;
+        let b2 = base.checked_add(2).ok_or(ParseError::MalformedData)?;
+        if b2 >= raw_verts.len() {
+            return Err(ParseError::MalformedData);
+        }
+        let wp = transform_point_f64(
+            world,
+            Vec3f64 {
+                x: raw_verts[base],
+                y: raw_verts[b1],
+                z: raw_verts[b2],
+            },
+        )
+        .ok_or(ParseError::MalformedData)?;
+        world_pos.push(wp);
+        vi += 1;
+    }
+
+    let split_by_normal = match &nrm_layer {
+        Some(nl) => nl.mapping == LayerMapping::ByPolygonVertex || nl.mapping == LayerMapping::ByPolygon,
+        None => false,
+    };
+
+    let mut local_pos: Vec<Vec3> = Vec::new();
+    let mut local_nrm: Vec<Vec3> = Vec::new();
+    let mut head: Vec<usize> = Vec::new();
+    let mut next_link: Vec<usize> = Vec::new();
+
+    if split_by_normal {
+        head.reserve(vert_count);
+        let mut hi: usize = 0;
+        while hi < vert_count {
+            head.push(NONE_IDX);
+            hi += 1;
+        }
+    } else {
+        local_pos.reserve(vert_count);
+        let mut wi: usize = 0;
+        while wi < vert_count && wi < world_pos.len() {
+            local_pos.push(world_pos[wi]);
+            wi += 1;
+        }
+        if let Some(ref nl) = nrm_layer {
+            let ncount = nl.values.len() / 3;
+            local_nrm.reserve(vert_count);
+            let mut ni: usize = 0;
+            while ni < vert_count {
+                let nval = match lookup_layer_index(nl.mapping, nl.indexed, nl.indices.as_slice(), ncount, ni, 0, ni) {
+                    Some(idx) => {
+                        match idx.checked_mul(3) {
+                            Some(nb) => match (nb.checked_add(1), nb.checked_add(2)) {
+                                (Some(nb1), Some(nb2)) if nb2 < nl.values.len() => transform_dir_3x3_f64(
+                                    &nrm_mat,
+                                    Vec3f64 {
+                                        x: nl.values[nb],
+                                        y: nl.values[nb1],
+                                        z: nl.values[nb2],
+                                    },
+                                ),
+                                _ => vec3_default_up(),
+                            },
+                            None => vec3_default_up(),
+                        }
+                    }
+                    None => vec3_default_up(),
+                };
+                local_nrm.push(nval);
+                ni += 1;
+            }
+        }
+    }
+
+    let mut local_tris: Vec<Triangle> = Vec::new();
+    let mut poly_verts: Vec<(usize, Vec2)> = Vec::new();
+    let mut poly_idx: usize = 0;
+    let mut pv_idx: usize = 0;
+    let mut has_all_normals = nrm_layer.is_some();
+
+    while pv_idx < raw_pvi.len() {
+        let raw_i = raw_pvi[pv_idx];
+        let is_end = raw_i < 0;
+        let orig_v = if is_end {
+            if raw_i == i64::MIN {
+                return Err(ParseError::MalformedData);
+            }
+            (-raw_i - 1) as usize
+        } else {
+            raw_i as usize
+        };
+        if orig_v >= vert_count {
+            return Err(ParseError::MalformedData);
+        }
+
+        let uv = match &uv_layer {
+            Some(ul) => {
+                let ucount = ul.values.len() / 2;
+                match lookup_layer_index(
+                    ul.mapping,
+                    ul.indexed,
+                    ul.indices.as_slice(),
+                    ucount,
+                    orig_v,
+                    poly_idx,
+                    pv_idx,
+                ) {
+                    Some(uidx) => match uidx.checked_mul(2).and_then(|ub| ub.checked_add(1).map(|ub1| (ub, ub1))) {
+                        Some((ub, ub1)) if ub1 < ul.values.len() => {
+                            let u = f64_to_finite_f32(ul.values[ub]).unwrap_or(0.0);
+                            // Flip V for top-down texture coordinates.
+                            let v = f64_to_finite_f32(f64_sub(1.0, ul.values[ub1])).unwrap_or(0.0);
+                            Vec2 { u, v }
+                        }
+                        _ => vec2_zero(),
+                    },
+                    None => vec2_zero(),
+                }
+            }
+            None => vec2_zero(),
+        };
+
+        let local_v = if split_by_normal {
+            let mut corner_n = vec3_default_up();
+            if let Some(ref nl) = nrm_layer {
+                let ncount = nl.values.len() / 3;
+                match lookup_layer_index(
+                    nl.mapping,
+                    nl.indexed,
+                    nl.indices.as_slice(),
+                    ncount,
+                    orig_v,
+                    poly_idx,
+                    pv_idx,
+                ) {
+                    Some(nidx) => match nidx.checked_mul(3) {
+                        Some(nb) => match (nb.checked_add(1), nb.checked_add(2)) {
+                            (Some(nb1), Some(nb2)) if nb2 < nl.values.len() => {
+                                corner_n = transform_dir_3x3_f64(
+                                    &nrm_mat,
+                                    Vec3f64 {
+                                        x: nl.values[nb],
+                                        y: nl.values[nb1],
+                                        z: nl.values[nb2],
+                                    },
+                                );
+                            }
+                            _ => {
+                                has_all_normals = false;
+                            }
+                        },
+                        None => {
+                            has_all_normals = false;
+                        }
+                    },
+                    None => {
+                        has_all_normals = false;
+                    }
+                }
+            }
+            if orig_v >= head.len() || orig_v >= world_pos.len() {
+                return Err(ParseError::MalformedData);
+            }
+            let nx_b = corner_n.x.to_bits();
+            let ny_b = corner_n.y.to_bits();
+            let nz_b = corner_n.z.to_bits();
+            let mut found = NONE_IDX;
+            let mut cur = head[orig_v];
+            let mut guard: usize = 0;
+            while cur != NONE_IDX && cur < local_nrm.len() && cur < next_link.len() && guard < local_nrm.len() {
+                let en = local_nrm[cur];
+                if en.x.to_bits() == nx_b && en.y.to_bits() == ny_b && en.z.to_bits() == nz_b {
+                    found = cur;
+                    break;
+                }
+                cur = next_link[cur];
+                guard += 1;
+            }
+            if found != NONE_IDX {
+                found
+            } else {
+                let nv = local_pos.len();
+                local_pos.push(world_pos[orig_v]);
+                local_nrm.push(corner_n);
+                next_link.push(head[orig_v]);
+                head[orig_v] = nv;
+                nv
+            }
+        } else {
+            if let Some(ref nl) = nrm_layer {
+                let ncount = nl.values.len() / 3;
+                if lookup_layer_index(
+                    nl.mapping,
+                    nl.indexed,
+                    nl.indices.as_slice(),
+                    ncount,
+                    orig_v,
+                    poly_idx,
+                    pv_idx,
+                )
+                .is_none()
+                {
+                    has_all_normals = false;
+                }
+            }
+            orig_v
+        };
+
+        poly_verts.push((local_v, uv));
+        pv_idx += 1;
+
+        if is_end {
+            if poly_verts.len() >= 3 {
+                let raw_slot = match &mat_layer {
+                    Some(ml) => match ml.mapping {
+                        LayerMapping::AllSame => {
+                            if !ml.indices.is_empty() { ml.indices[0] } else { 0 }
+                        }
+                        LayerMapping::ByPolygon => {
+                            if poly_idx < ml.indices.len() {
+                                ml.indices[poly_idx]
+                            } else {
+                                0
+                            }
+                        }
+                        _ => 0,
+                    },
+                    None => 0,
+                };
+                let mat_id = if raw_slot >= 0 && (raw_slot as usize) < mat_slots.len() {
+                    mat_slots[raw_slot as usize]
+                } else if !mat_slots.is_empty() {
+                    mat_slots[0]
+                } else {
+                    match *default_mat_idx {
+                        Some(idx) => idx,
+                        None => {
+                            let idx = materials.len();
+                            let mut dm = default_material();
+                            dm.metallic_factor = 0.0;
+                            materials.push(dm);
+                            *default_mat_idx = Some(idx);
+                            idx
+                        }
+                    }
+                };
+
+                let c0 = poly_verts[0];
+                let mut k: usize = 1;
+                while k < poly_verts.len() && poly_verts.len() - k > 1 {
+                    let c1 = poly_verts[k];
+                    let c2 = poly_verts[k + 1];
+                    let (i1, uv1, i2, uv2) = if neg_det {
+                        (c2.0, c2.1, c1.0, c1.1)
+                    } else {
+                        (c1.0, c1.1, c2.0, c2.1)
+                    };
+                    local_tris.push(Triangle {
+                        i0: c0.0,
+                        i1,
+                        i2,
+                        uv0: c0.1,
+                        uv1,
+                        uv2,
+                        material_id: mat_id,
+                    });
+                    k += 1;
+                }
+            }
+            poly_verts.clear();
+            poly_idx = poly_idx.saturating_add(1);
+        }
+    }
+
+    if !poly_verts.is_empty() {
+        return Err(ParseError::MalformedData);
+    }
+    if local_tris.is_empty() || local_pos.is_empty() {
+        return Ok(());
+    }
+
+    let final_nrm = if has_all_normals && local_nrm.len() == local_pos.len() {
+        local_nrm
+    } else {
+        compute_smooth_normals(local_pos.as_slice(), local_tris.as_slice())
+    };
+    if final_nrm.len() != local_pos.len() {
+        return Err(ParseError::MalformedData);
+    }
+
+    let base_v = positions.len();
+    let mut pi: usize = 0;
+    while pi < local_pos.len() {
+        positions.push(local_pos[pi]);
+        normals.push(final_nrm[pi]);
+        tangents.push(vec4_zero());
+        pi += 1;
+    }
+
+    let vlen = positions.len();
+    let obj_id = intern_object_name(object_names, obj_name);
+    let mut lti: usize = 0;
+    while lti < local_tris.len() {
+        let lt = local_tris[lti];
+        let g0 = base_v.checked_add(lt.i0).ok_or(ParseError::MalformedData)?;
+        let g1 = base_v.checked_add(lt.i1).ok_or(ParseError::MalformedData)?;
+        let g2 = base_v.checked_add(lt.i2).ok_or(ParseError::MalformedData)?;
+        if g0 >= vlen || g1 >= vlen || g2 >= vlen {
+            return Err(ParseError::MalformedData);
+        }
+        triangles.push(Triangle {
+            i0: g0,
+            i1: g1,
+            i2: g2,
+            uv0: lt.uv0,
+            uv1: lt.uv1,
+            uv2: lt.uv2,
+            material_id: lt.material_id,
+        });
+        triangle_objects.push(obj_id);
+        lti += 1;
+    }
+    Ok(())
+}
+
+fn push_fbx_tri_checked(
+    triangles: &mut Vec<Triangle>,
+    vlen: usize,
+    i0: usize,
+    i1: usize,
+    i2: usize,
+    uv0: Vec2,
+    uv1: Vec2,
+    uv2: Vec2,
+    material_id: usize,
+) -> Result<(), ParseError>
+    requires valid_in { specs.all_valid_tris vlen triangles.old }
+    ensures valid_out { specs.all_valid_tris vlen triangles.new }
+{
+    if i0 < vlen && i1 < vlen && i2 < vlen {
+        triangles.push(Triangle {
+            i0,
+            i1,
+            i2,
+            uv0,
+            uv1,
+            uv2,
+            material_id,
+        });
+        Ok(())
+    } else {
+        Err(ParseError::MalformedData)
+    }
+}
+
+fn finish_fbx_mesh(
+    positions: Vec<Vec3>,
+    normals: Vec<Vec3>,
+    tangents: Vec<Vec4>,
+    triangles: Vec<Triangle>,
+    materials: Vec<Material>,
+    textures: Vec<Texture>,
+    object_names: Vec<String>,
+    triangle_objects: Vec<usize>,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    if positions.is_empty() || normals.len() != positions.len() {
+        return Err(ParseError::EmptyInput);
+    }
+    let vlen = positions.len();
+    let mut checked_tris: Vec<Triangle> = Vec::with_capacity(triangles.len());
+    let mut ti: usize = 0;
+    while ti < triangles.len() {
+        let tr = triangles[ti];
+        push_fbx_tri_checked(
+            &mut checked_tris,
+            vlen,
+            tr.i0,
+            tr.i1,
+            tr.i2,
+            tr.uv0,
+            tr.uv1,
+            tr.uv2,
+            tr.material_id,
+        )?;
+        ti += 1;
+    }
+    Ok(Mesh {
+        positions,
+        normals,
+        tangents,
+        triangles: checked_tris,
+        materials,
+        textures,
+        object_names,
+        triangle_objects,
+    })
+}
+
+#[derive(Drop)]
+struct FbxParsedScene {
+    basis: Mat4,
+    models: Vec<FbxModel>,
+    geoms: Vec<FbxGeomRef>,
+    mats: Vec<FbxMatEntry>,
+    texs: Vec<FbxTexEntry>,
+    videos: Vec<FbxVideoEntry>,
+}
+
+fn parse_fbx_scene(tree: &FbxTree<'_>) -> Result<FbxParsedScene, ParseError> {
+    let basis = read_global_basis(tree)?;
+
+    let mut models: Vec<FbxModel> = Vec::new();
+    let mut geoms: Vec<FbxGeomRef> = Vec::new();
+    let mut mats: Vec<FbxMatEntry> = Vec::new();
+    let mut texs: Vec<FbxTexEntry> = Vec::new();
+    let mut videos: Vec<FbxVideoEntry> = Vec::new();
+
+    let mut model_ids: Vec<IdIndex> = Vec::new();
+    let mut geom_ids: Vec<IdIndex> = Vec::new();
+    let mut mat_ids: Vec<IdIndex> = Vec::new();
+    let mut tex_ids: Vec<IdIndex> = Vec::new();
+    let mut video_ids: Vec<IdIndex> = Vec::new();
+
+    if let Some(objs_idx) = tree.find_root(b"Objects") {
+        if objs_idx < tree.nodes.len() {
+            let mut cur = tree.nodes[objs_idx].first_child;
+            let mut guard: usize = 0;
+            while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+                let nname = tree.node_name(cur);
+                if eq_bytes(nname, b"Model") {
+                    let m = parse_model_entry(tree, cur)?;
+                    let idx = models.len();
+                    model_ids.push(IdIndex { id: m.id, idx });
+                    models.push(m);
+                } else if eq_bytes(nname, b"Geometry") {
+                    let (id, raw_name, subclass) = read_obj_header(tree, cur)?;
+                    if subclass.is_empty() || eq_bytes(subclass, b"Mesh") {
+                        let idx = geoms.len();
+                        geom_ids.push(IdIndex { id, idx });
+                        geoms.push(FbxGeomRef {
+                            id,
+                            name: bytes_to_name_string(raw_name),
+                            node_idx: cur,
+                            used: false,
+                        });
+                    }
+                } else if eq_bytes(nname, b"Material") {
+                    let m = parse_material_entry(tree, cur)?;
+                    let idx = mats.len();
+                    mat_ids.push(IdIndex { id: m.id, idx });
+                    mats.push(m);
+                } else if eq_bytes(nname, b"Texture") {
+                    let t = parse_texture_entry(tree, cur)?;
+                    let idx = texs.len();
+                    tex_ids.push(IdIndex { id: t.id, idx });
+                    texs.push(t);
+                } else if eq_bytes(nname, b"Video") {
+                    let v = parse_video_entry(tree, cur)?;
+                    let idx = videos.len();
+                    video_ids.push(IdIndex { id: v.id, idx });
+                    videos.push(v);
+                }
+                cur = tree.nodes[cur].next_sibling;
+                guard += 1;
+            }
+        }
+    }
+
+    sort_id_index(&mut model_ids);
+    sort_id_index(&mut geom_ids);
+    sort_id_index(&mut mat_ids);
+    sort_id_index(&mut tex_ids);
+    sort_id_index(&mut video_ids);
+
+    if let Some(conns_idx) = tree.find_root(b"Connections") {
+        if conns_idx < tree.nodes.len() {
+            let mut cur = tree.nodes[conns_idx].first_child;
+        let mut guard: usize = 0;
+        while cur != NONE_IDX && cur < tree.nodes.len() && guard < tree.nodes.len() {
+            if eq_bytes(tree.node_name(cur), b"C") {
+                let mut it = PropIter::new(tree, cur);
+                let kind = match it.next_prop()? {
+                    Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+                    None => &[],
+                };
+                let child_id_opt = match it.next_prop()? {
+                    Some(p) => prop_as_i64(&p),
+                    None => None,
+                };
+                let parent_id_opt = match it.next_prop()? {
+                    Some(p) => prop_as_i64(&p),
+                    None => None,
+                };
+                let prop_name = match it.next_prop()? {
+                    Some(p) => prop_as_bytes(&p).unwrap_or(&[]),
+                    None => &[],
+                };
+                if let (Some(cid), Some(pid)) = (child_id_opt, parent_id_opt) {
+                    if eq_bytes(kind, b"OO") {
+                        if let Some(c_midx) = find_id_index(model_ids.as_slice(), cid) {
+                            if pid != 0 {
+                                if let Some(p_midx) = find_id_index(model_ids.as_slice(), pid) {
+                                    if c_midx < models.len() && c_midx != p_midx {
+                                        models[c_midx].parent_model = Some(p_midx);
+                                    }
+                                }
+                            }
+                        } else if let Some(gidx) = find_id_index(geom_ids.as_slice(), cid) {
+                            if let Some(p_midx) = find_id_index(model_ids.as_slice(), pid) {
+                                if p_midx < models.len() {
+                                    models[p_midx].geom_indices.push(gidx);
+                                }
+                                if gidx < geoms.len() {
+                                    geoms[gidx].used = true;
+                                }
+                            }
+                        } else if let Some(midx) = find_id_index(mat_ids.as_slice(), cid) {
+                            if let Some(p_midx) = find_id_index(model_ids.as_slice(), pid) {
+                                if p_midx < models.len() {
+                                    models[p_midx].mat_indices.push(midx);
+                                }
+                            }
+                        } else if let Some(vidx) = find_id_index(video_ids.as_slice(), cid) {
+                            if let Some(tidx) = find_id_index(tex_ids.as_slice(), pid) {
+                                if tidx < texs.len() && texs[tidx].video_idx.is_none() {
+                                    texs[tidx].video_idx = Some(vidx);
+                                }
+                            }
+                        } else if let Some(tidx) = find_id_index(tex_ids.as_slice(), cid) {
+                            if let Some(midx) = find_id_index(mat_ids.as_slice(), pid) {
+                                if midx < mats.len() && mats[midx].mat.base_color_tex.is_none() {
+                                    mats[midx].mat.base_color_tex = Some(tidx);
+                                }
+                            }
+                        }
+                    } else if eq_bytes(kind, b"OP") {
+                        if let Some(tidx) = find_id_index(tex_ids.as_slice(), cid) {
+                            if let Some(midx) = find_id_index(mat_ids.as_slice(), pid) {
+                                if midx < mats.len() {
+                                    if eq_bytes(prop_name, b"DiffuseColor")
+                                        || eq_bytes(prop_name, b"BaseColor")
+                                        || eq_bytes(prop_name, b"Maya|baseColor")
+                                    {
+                                        mats[midx].mat.base_color_tex = Some(tidx);
+                                    } else if eq_bytes(prop_name, b"NormalMap")
+                                        || eq_bytes(prop_name, b"Bump")
+                                        || eq_bytes(prop_name, b"Maya|normalCamera")
+                                    {
+                                        mats[midx].mat.normal_tex = Some(tidx);
+                                    } else if eq_bytes(prop_name, b"EmissiveColor")
+                                        || eq_bytes(prop_name, b"Maya|emissionColor")
+                                    {
+                                        mats[midx].mat.emissive_tex = Some(tidx);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            cur = tree.nodes[cur].next_sibling;
+            guard += 1;
+        }
+        }
+    }
+
+    Ok(FbxParsedScene {
+        basis,
+        models,
+        geoms,
+        mats,
+        texs,
+        videos,
+    })
+}
+
+fn build_textures_from_decoded(texs: &[FbxTexEntry], decoded: Vec<Option<Image>>) -> Vec<Texture> {
+    let mut out: Vec<Texture> = Vec::with_capacity(texs.len());
+    let mut i: usize = 0;
+    while i < texs.len() {
+        let ws = texs[i].wrap_s;
+        let wt = texs[i].wrap_t;
+        if i < decoded.len() {
+            match decoded[i] {
+                Some(ref img) => {
+                    let mut pixels: Vec<u8> = Vec::with_capacity(img.pixels.len());
+                    pixels.extend_from_slice(img.pixels.as_slice());
+                    out.push(Texture {
+                        width: img.width,
+                        height: img.height,
+                        pixels,
+                        wrap_s: ws,
+                        wrap_t: wt,
+                    });
+                }
+                None => out.push(Texture {
+                    width: 0,
+                    height: 0,
+                    pixels: Vec::new(),
+                    wrap_s: ws,
+                    wrap_t: wt,
+                }),
+            }
+        } else {
+            out.push(Texture {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                wrap_s: ws,
+                wrap_t: wt,
+            });
+        }
+        i += 1;
+    }
+    out
+}
+
+fn emit_scene_geometry(
+    tree: &FbxTree<'_>,
+    scene: &FbxParsedScene,
+    textures: Vec<Texture>,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    let mut materials: Vec<Material> = Vec::with_capacity(scene.mats.len());
+    let mut mi: usize = 0;
+    while mi < scene.mats.len() {
+        materials.push(scene.mats[mi].mat);
+        mi += 1;
+    }
+    let mut default_mat_idx: Option<usize> = None;
+
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut tangents: Vec<Vec4> = Vec::new();
+    let mut triangles: Vec<Triangle> = Vec::new();
+    let mut object_names: Vec<String> = Vec::new();
+    let mut triangle_objects: Vec<usize> = Vec::new();
+
+    // Build children adjacency list for models.
+    let mcount = scene.models.len();
+    let mut child_head: Vec<usize> = Vec::with_capacity(mcount);
+    let mut child_next: Vec<usize> = Vec::with_capacity(mcount);
+    let mut i: usize = 0;
+    while i < mcount {
+        child_head.push(NONE_IDX);
+        child_next.push(NONE_IDX);
+        i += 1;
+    }
+    let mut r_stack: Vec<(usize, usize, Mat4)> = Vec::new();
+    let mut ci: usize = mcount;
+    while ci > 0 {
+        ci -= 1;
+        if ci >= scene.models.len() || ci >= child_next.len() {
+            continue;
+        }
+        match scene.models[ci].parent_model {
+            Some(pidx) if pidx < mcount && pidx < child_head.len() => {
+                child_next[ci] = child_head[pidx];
+                child_head[pidx] = ci;
+            }
+            _ => {
+                r_stack.push((ci, 0, scene.models[ci].local));
+            }
+        }
+    }
+
+    // Reject cycles in model parent links cleanly.
+    let mut cyc_i: usize = 0;
+    while cyc_i < mcount {
+        let mut cur_opt = scene.models[cyc_i].parent_model;
+        let mut steps: usize = 0;
+        while let Some(pidx) = cur_opt {
+            if pidx == cyc_i || steps >= mcount {
+                return Err(ParseError::MalformedData);
+            }
+            if pidx >= mcount {
+                break;
+            }
+            cur_opt = scene.models[pidx].parent_model;
+            steps += 1;
+        }
+        cyc_i += 1;
+    }
+
+    let mut inst_count: usize = 0;
+    let mut visited_count: usize = 0;
+    let max_visits = mcount.saturating_mul(4).saturating_add(64);
+    while let Some((midx, depth, world)) = r_stack.pop() {
+        visited_count = visited_count.saturating_add(1);
+        if visited_count > max_visits || depth > MAX_FBX_DEPTH {
+            return Err(ParseError::MalformedData);
+        }
+        if midx >= mcount || inst_count >= MAX_FBX_INSTANCES {
+            continue;
+        }
+        let model = &scene.models[midx];
+        let mut gi: usize = 0;
+        while gi < model.geom_indices.len() && inst_count < MAX_FBX_INSTANCES {
+            let gidx = model.geom_indices[gi];
+            if gidx < scene.geoms.len() {
+                inst_count = inst_count.saturating_add(1);
+                let geom_world = mat4_mul(&scene.basis, &mat4_mul(&world, &model.geom));
+                emit_fbx_geometry(
+                    tree,
+                    scene.geoms[gidx].node_idx,
+                    &geom_world,
+                    model.name.as_str(),
+                    model.mat_indices.as_slice(),
+                    &mut default_mat_idx,
+                    &mut materials,
+                    &mut positions,
+                    &mut normals,
+                    &mut tangents,
+                    &mut triangles,
+                    &mut object_names,
+                    &mut triangle_objects,
+                )?;
+            }
+            gi += 1;
+        }
+
+        // Push children in reverse so first child pops first.
+        let mut rev_children: Vec<usize> = Vec::new();
+        if midx < child_head.len() {
+            let mut ch = child_head[midx];
+            let mut guard: usize = 0;
+            while ch != NONE_IDX && ch < mcount && ch < child_next.len() && guard < mcount {
+                rev_children.push(ch);
+                ch = child_next[ch];
+                guard += 1;
+            }
+        }
+        while let Some(cidx) = rev_children.pop() {
+            if cidx < scene.models.len() {
+                let cw = mat4_mul(&world, &scene.models[cidx].local);
+                r_stack.push((cidx, depth + 1, cw));
+            }
+        }
+    }
+
+    if triangles.is_empty() {
+        let mut gi: usize = 0;
+        while gi < scene.geoms.len() {
+            if !scene.geoms[gi].used {
+                emit_fbx_geometry(
+                    tree,
+                    scene.geoms[gi].node_idx,
+                    &scene.basis,
+                    scene.geoms[gi].name.as_str(),
+                    &[],
+                    &mut default_mat_idx,
+                    &mut materials,
+                    &mut positions,
+                    &mut normals,
+                    &mut tangents,
+                    &mut triangles,
+                    &mut object_names,
+                    &mut triangle_objects,
+                )?;
+            }
+            gi += 1;
+        }
+    }
+
+    finish_fbx_mesh(
+        positions,
+        normals,
+        tangents,
+        triangles,
+        materials,
+        textures,
+        object_names,
+        triangle_objects,
+    )
+}
+
+fn collect_embedded_jobs(bytes: &[u8], scene: &FbxParsedScene) -> Vec<Option<Vec<u8>>> {
+    let mut jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(scene.texs.len());
+    let mut i: usize = 0;
+    while i < scene.texs.len() {
+        let mut job: Option<Vec<u8>> = None;
+        if let Some(vidx) = scene.texs[i].video_idx {
+            if vidx < scene.videos.len() {
+                if let Some((start, end)) = scene.videos[vidx].content_range {
+                    if start <= end && end <= bytes.len() {
+                        job = Some(clone_bytes_vec(&bytes[start..end]));
+                    }
+                }
+            }
+        }
+        jobs.push(job);
+        i += 1;
+    }
+    jobs
+}
+
+/// Parses a Binary FBX 7.1–7.7 file using only embedded `Video` textures.
+pub fn parse_fbx(bytes: &[u8]) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    let tree = parse_fbx_tree(bytes)?;
+    let scene = parse_fbx_scene(&tree)?;
+    let jobs = collect_embedded_jobs(bytes, &scene);
+    let mut results = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        decode_fbx_image_range(jobs.as_slice(), 0, jobs.len(), 1)
+    };
+    let mut decoded: Vec<Option<Image>> = Vec::with_capacity(results.len());
+    let mut ri: usize = 0;
+    while ri < results.len() {
+        match &mut results[ri] {
+            Ok(slot) => decoded.push(slot.take()),
+            Err(_) => decoded.push(None),
+        }
+        ri += 1;
+    }
+    let textures = build_textures_from_decoded(scene.texs.as_slice(), decoded);
+    emit_scene_geometry(&tree, &scene, textures)
+}
+
+/// Parses a Binary FBX 7.1–7.7 file with embedded `Video` `Content` textures, optional external
+/// relative texture files under `base_dir`, and parallel image decoding across `threads` workers.
+#[unconfined]
+pub fn parse_fbx_with_options(
+    bytes: &[u8],
+    base_dir: Option<&str>,
+    threads: usize,
+) -> Result<Mesh, ParseError>
+    ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
+{
+    let tree = parse_fbx_tree(bytes)?;
+    let scene = parse_fbx_scene(&tree)?;
+
+    let mut jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(scene.texs.len());
+    let mut labels: Vec<String> = Vec::with_capacity(scene.texs.len());
+    let mut i: usize = 0;
+    while i < scene.texs.len() {
+        let tex = &scene.texs[i];
+        let mut job: Option<Vec<u8>> = None;
+        let mut label = String::from(tex.name.as_str());
+        let mut rel_slice = tex.rel_filename.as_slice();
+        let mut file_slice = tex.filename.as_slice();
+        if let Some(vidx) = tex.video_idx {
+            if vidx < scene.videos.len() {
+                let vid = &scene.videos[vidx];
+                if let Some((start, end)) = vid.content_range {
+                    if start <= end && end <= bytes.len() {
+                        job = Some(clone_bytes_vec(&bytes[start..end]));
+                    }
+                }
+                if rel_slice.is_empty() {
+                    rel_slice = vid.rel_filename.as_slice();
+                }
+                if file_slice.is_empty() {
+                    file_slice = vid.filename.as_slice();
+                }
+            }
+        }
+        let norm_rel = normalize_fbx_path(rel_slice);
+        if !norm_rel.is_empty() {
+            label = norm_rel;
+        } else {
+            let norm_file = normalize_fbx_path(file_slice);
+            if !norm_file.is_empty() {
+                label = norm_file;
+            }
+        }
+        if job.is_none() {
+            if let Some(bdir) = base_dir {
+                job = read_external_fbx_image(rel_slice, file_slice, bdir);
+                if job.is_none() {
+                    eprintln!(
+                        "ratshade: warning: failed to load external texture '{}' in .fbx (not embedded and file not found)",
+                        label.as_str()
+                    );
+                }
+            } else {
+                eprintln!(
+                    "ratshade: warning: texture '{}' in .fbx is not embedded and no base directory was provided",
+                    label.as_str()
+                );
+            }
+        }
+        jobs.push(job);
+        labels.push(label);
+        i += 1;
+    }
+
+    let req_w = if threads < 1 { 1 } else { threads };
+    let workers = if req_w < jobs.len() { req_w } else { jobs.len() };
+    let mut results = if jobs.is_empty() {
+        Vec::new()
+    } else {
+        decode_fbx_image_range(jobs.as_slice(), 0, jobs.len(), workers)
+    };
+    let mut decoded: Vec<Option<Image>> = Vec::with_capacity(results.len());
+    let mut ri: usize = 0;
+    while ri < results.len() {
+        let label = if ri < labels.len() {
+            labels[ri].as_str()
+        } else {
+            "unknown"
+        };
+        match &mut results[ri] {
+            Ok(slot) => decoded.push(slot.take()),
+            Err(err) => {
+                if *err == DecodeError::ImageTooLarge {
+                    eprintln!(
+                        "ratshade: warning: failed to decode texture '{}' in .fbx: image exceeds MAX_IMAGE_DIM ({})",
+                        label, MAX_IMAGE_DIM
+                    );
+                } else {
+                    eprintln!(
+                        "ratshade: warning: failed to decode texture '{}' in .fbx: {}",
+                        label,
+                        decode_error_msg(*err)
+                    );
+                }
+                decoded.push(None);
+            }
+        }
+        ri += 1;
+    }
+    let textures = build_textures_from_decoded(scene.texs.as_slice(), decoded);
+    emit_scene_geometry(&tree, &scene, textures)
+}

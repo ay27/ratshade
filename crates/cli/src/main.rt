@@ -6,6 +6,7 @@ mod args;
 mod batch;
 mod gate;
 mod presets;
+mod serve;
 mod stats_json;
 
 #[cfg(test)]
@@ -13,11 +14,13 @@ mod tests;
 
 use std::io::Write;
 
-use args::{BgSpec, CliAction, CliOptions, DiffOptions, RawParam, RawParamVal};
+use args::{
+    BgSpec, CliAction, CliOptions, DiffOptions, ListObjectsOptions, RawParam, RawParamVal,
+};
 use batch::BatchOutcome;
-use mesh_io::{Mesh, MeshStats, ParseError, Vec3};
+use mesh_io::{Mesh, MeshDiagnostics, MeshStats, ParseError, Vec3};
 use png_out::EncodeError;
-use rasterizer::RenderConfig;
+use rasterizer::{DiffMetrics, RenderConfig, ViewLayout};
 use shader_dsl::{CompileError, ParamBinding, ParamSpec, Program, Ty, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -28,6 +31,7 @@ pub(crate) enum MeshFormat {
     Glb,
     Gltf,
     Blend,
+    Fbx,
 }
 
 pub(crate) struct JobReport {
@@ -35,6 +39,14 @@ pub(crate) struct JobReport {
     pub triangles: usize,
     pub png_bytes: usize,
     pub violations: Vec<String>,
+}
+
+pub(crate) struct DiffReport {
+    pub png_bytes: usize,
+    pub metrics: DiffMetrics,
+    pub diag_a: Option<MeshDiagnostics>,
+    pub diag_b: Option<MeshDiagnostics>,
+    pub gate_passed: bool,
 }
 
 enum ExitOutcome {
@@ -149,10 +161,20 @@ fn has_stl_magic(bytes: &[u8]) -> bool {
     false
 }
 
-/// Detects mesh format by case-insensitive `.blend`/`.glb`/`.gltf`/`.ply`/`.stl`/`.obj` extension, falling back to magic bytes.
+fn has_fbx_magic(bytes: &[u8]) -> bool {
+    const MAGIC: &[u8] = b"Kaydara FBX Binary  \x00\x1a\x00";
+    if bytes.len() < MAGIC.len() {
+        return false;
+    }
+    &bytes[..MAGIC.len()] == MAGIC
+}
+
+/// Detects mesh format by case-insensitive `.blend`/`.fbx`/`.glb`/`.gltf`/`.ply`/`.stl`/`.obj` extension, falling back to magic bytes.
 pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
     if has_ext_ignore_ascii_case(path, ".blend") {
         MeshFormat::Blend
+    } else if has_ext_ignore_ascii_case(path, ".fbx") {
+        MeshFormat::Fbx
     } else if has_ext_ignore_ascii_case(path, ".glb") {
         MeshFormat::Glb
     } else if has_ext_ignore_ascii_case(path, ".gltf") {
@@ -165,6 +187,8 @@ pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
         MeshFormat::Obj
     } else if has_blend_magic(bytes) {
         MeshFormat::Blend
+    } else if has_fbx_magic(bytes) {
+        MeshFormat::Fbx
     } else if has_glb_magic(bytes) {
         MeshFormat::Glb
     } else if has_ply_magic(bytes) {
@@ -475,9 +499,13 @@ pub(crate) fn resolve_param_bindings(
 
 fn apply_bg(config: &mut RenderConfig, bg: Option<BgSpec>) {
     if let Some(b) = bg {
-        if b.is_solid() {
+        if b.transparent {
+            config.transparent_bg = true;
+        } else if b.is_solid() {
+            config.transparent_bg = false;
             config.set_solid_bg(b.top_r, b.top_g, b.top_b);
         } else {
+            config.transparent_bg = false;
             config.set_gradient_bg(
                 b.top_r, b.top_g, b.top_b, b.bottom_r, b.bottom_g, b.bottom_b,
             );
@@ -488,11 +516,73 @@ fn apply_bg(config: &mut RenderConfig, bg: Option<BgSpec>) {
 fn encode_error_msg(err: EncodeError) -> &'static str {
     match err {
         EncodeError::InvalidDimensions => "invalid PNG dimensions",
-        EncodeError::BufferSizeMismatch => "PNG RGB buffer size mismatch",
+        EncodeError::BufferSizeMismatch => "PNG pixel buffer size mismatch",
     }
 }
 
-fn parse_mesh(
+pub(crate) fn compute_object_summaries(mesh: &Mesh) -> Vec<(String, usize)> {
+    let n_obj = mesh.object_names.len();
+    if n_obj == 0 {
+        return Vec::new();
+    }
+    let mut counts: Vec<usize> = Vec::with_capacity(n_obj);
+    let mut i: usize = 0;
+    while i < n_obj {
+        counts.push(0);
+        i += 1;
+    }
+    let mut ti: usize = 0;
+    while ti < mesh.triangle_objects.len() {
+        let oid = mesh.triangle_objects[ti];
+        if oid < n_obj {
+            counts[oid] = counts[oid].saturating_add(1);
+        }
+        ti += 1;
+    }
+    let mut out: Vec<(String, usize)> = Vec::with_capacity(n_obj);
+    let mut j: usize = 0;
+    while j < n_obj {
+        out.push((String::from(mesh.object_names[j].as_str()), counts[j]));
+        j += 1;
+    }
+    out
+}
+
+pub(crate) fn format_available_objects(mesh: &Mesh) -> String {
+    if mesh.object_names.is_empty() {
+        return String::from("none");
+    }
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < mesh.object_names.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(mesh.object_names[i].as_str());
+        i += 1;
+    }
+    out
+}
+
+pub(crate) fn apply_only_object(
+    mesh: Mesh,
+    path: &str,
+    only_object: &Option<String>,
+) -> Result<Mesh, String> {
+    let name = match only_object {
+        Some(s) => s.as_str(),
+        None => return Ok(mesh),
+    };
+    match mesh_io::filter_mesh_by_object(&mesh, name) {
+        Some(filtered) => Ok(filtered),
+        None => Err(format!(
+            "object '{name}' not found in '{path}'; available objects: {}",
+            format_available_objects(&mesh)
+        )),
+    }
+}
+
+pub(crate) fn parse_mesh(
     path: &str,
     bytes: &[u8],
     threads: usize,
@@ -507,6 +597,10 @@ fn parse_mesh(
         MeshFormat::Glb => (mesh_io::parse_glb_with_threads(bytes, threads), None),
         MeshFormat::Gltf => (
             mesh_io::parse_gltf_with_options(bytes, parent_dir(path), threads),
+            None,
+        ),
+        MeshFormat::Fbx => (
+            mesh_io::parse_fbx_with_options(bytes, parent_dir(path), threads),
             None,
         ),
         MeshFormat::Blend => {
@@ -631,6 +725,29 @@ fn encode_and_write_png(
     Ok(png.len())
 }
 
+fn encode_and_write_rgba_png(
+    fb: &rasterizer::RgbaFramebuffer,
+    out_path: &str,
+    label: &str,
+) -> Result<usize, String> {
+    if fb.width == 0
+        || fb.height == 0
+        || fb.width > (u32::MAX as usize)
+        || fb.height > (u32::MAX as usize)
+    {
+        return Err(format!(
+            "renderer returned invalid dimensions: {}x{}",
+            fb.width, fb.height
+        ));
+    }
+    let png = match png_out::encode_rgba_png(fb.width as u32, fb.height as u32, fb.pixels.as_slice()) {
+        Ok(b) => b,
+        Err(err) => return Err(format!("failed to encode {label}: {}", encode_error_msg(err))),
+    };
+    write_output(out_path, png.as_slice(), label)?;
+    Ok(png.len())
+}
+
 fn write_output(path: &str, data: &[u8], label: &str) -> Result<(), String> {
     if path == "-" {
         let mut stdout = std::io::stdout();
@@ -715,9 +832,11 @@ pub(crate) fn execute_render_job(
     } else {
         1.0
     };
-    let want_blend_camera =
-        !opts.stats_only && opts.use_blend_camera && opts.views == args::ViewMode::Single;
-    let (mesh, fmt, blend_camera) = {
+    let want_blend_camera = !opts.stats_only
+        && opts.use_blend_camera
+        && opts.camera.is_none()
+        && opts.views == args::ViewMode::Single;
+    let (raw_mesh, fmt, blend_camera) = {
         let mesh_bytes = match std::fs::read(opts.input.as_str()) {
             Ok(b) => b,
             Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
@@ -730,6 +849,7 @@ pub(crate) fn execute_render_job(
             aspect,
         )?
     };
+    let mesh = apply_only_object(raw_mesh, opts.input.as_str(), &opts.only_object)?;
     let need_diagnostics =
         opts.stats_only || opts.stats_json_path.is_some() || !opts.fail_on.is_empty();
     let diag_opt = if need_diagnostics {
@@ -775,8 +895,19 @@ pub(crate) fn execute_render_job(
 
         let mut config = RenderConfig::default_single(opts.width, opts.height);
         apply_bg(&mut config, opts.bg);
-        config.layout = opts.views.to_layout();
-        config.up_axis = match opts.up_axis {
+        let eff_layout = if !opts.views_explicit && opts.camera.is_none() && shader_name == "uv_layout" {
+            ViewLayout::UvLayout
+        } else {
+            opts.views.to_layout()
+        };
+        if opts.camera.is_some() && eff_layout != ViewLayout::Single {
+            return Err(String::from(
+                "--camera can only be used with single view (--views 1)",
+            ));
+        }
+        config.layout = eff_layout;
+        config.ortho = opts.ortho;
+        let eff_up_axis = match opts.up_axis {
             Some(u) => u,
             None => {
                 if fmt == MeshFormat::Blend {
@@ -786,6 +917,7 @@ pub(crate) fn execute_render_job(
                 }
             }
         };
+        config.up_axis = eff_up_axis;
         config.ssaa = opts.ssaa;
         config.threads = resolved_threads;
         config.ssao_strength = args::resolve_ssao_strength(shader_name, opts.ssao, opts.no_ssao);
@@ -799,18 +931,32 @@ pub(crate) fn execute_render_job(
             config.fov_y_deg = fov;
         }
 
-        let fb = if want_blend_camera {
+        let explicit_cam: Option<rasterizer::Camera> = if let Some(cam_spec) = opts.camera {
+            Some(args::build_explicit_camera(
+                cam_spec,
+                eff_up_axis,
+                opts.fov_y_deg.unwrap_or(config.fov_y_deg),
+                opts.ortho,
+                &bbox_stats,
+            ))
+        } else if want_blend_camera && eff_layout == ViewLayout::Single {
             match blend_camera {
                 Some(sc) => {
-                    let cam = rasterizer::Camera {
+                    let eff_fov = opts.fov_y_deg.unwrap_or(sc.fov_y_deg);
+                    Some(rasterizer::Camera {
                         eye: sc.eye,
                         target: sc.target,
                         up: sc.up,
-                        fov_y_deg: opts.fov_y_deg.unwrap_or(sc.fov_y_deg),
+                        fov_y_deg: eff_fov,
                         near: sc.near,
                         far: sc.far,
-                    };
-                    rasterizer::render_with_camera(&mesh, &program, &cam, &config)
+                        ortho: opts.ortho,
+                        ortho_half_height: if opts.ortho {
+                            args::derive_ortho_half_height(sc.eye, sc.target, eff_fov)
+                        } else {
+                            1.0
+                        },
+                    })
                 }
                 None => {
                     if fmt == MeshFormat::Blend && emit_stats_stdout {
@@ -819,13 +965,28 @@ pub(crate) fn execute_render_job(
                             opts.input
                         );
                     }
-                    rasterizer::render(&mesh, &bbox_stats, &program, &config)
+                    None
                 }
             }
         } else {
-            rasterizer::render(&mesh, &bbox_stats, &program, &config)
+            None
         };
-        encode_and_write_png(&fb, opts.out_path.as_str(), "PNG")?
+
+        if config.transparent_bg {
+            let fb = match explicit_cam {
+                Some(ref cam) => {
+                    rasterizer::render_with_camera_rgba(&mesh, &program, cam, &config)
+                }
+                None => rasterizer::render_rgba(&mesh, &bbox_stats, &program, &config),
+            };
+            encode_and_write_rgba_png(&fb, opts.out_path.as_str(), "PNG")?
+        } else {
+            let fb = match explicit_cam {
+                Some(ref cam) => rasterizer::render_with_camera(&mesh, &program, cam, &config),
+                None => rasterizer::render(&mesh, &bbox_stats, &program, &config),
+            };
+            encode_and_write_png(&fb, opts.out_path.as_str(), "PNG")?
+        }
     };
 
     if let Some(ref diag) = diag_opt {
@@ -868,46 +1029,50 @@ fn run_single(opts: &CliOptions) -> ExitOutcome {
     }
 }
 
-fn run_diff(opts: &DiffOptions) -> ExitOutcome {
-    let resolved_threads = args::resolve_threads(opts.threads);
+pub(crate) fn execute_diff_job(
+    opts: &DiffOptions,
+    resolved_threads: usize,
+    force_diagnostics: bool,
+) -> Result<DiffReport, String> {
+    if let Some(b) = opts.bg {
+        if b.transparent {
+            return Err(String::from(
+                "bg 'transparent' is not supported for 'diff'",
+            ));
+        }
+    }
     let (mesh_a, fmt_a, _) = {
         let bytes_a = match std::fs::read(opts.mesh_a.as_str()) {
             Ok(b) => b,
             Err(e) => {
-                return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_a));
+                return Err(format!("failed to read mesh '{}': {e}", opts.mesh_a));
             }
         };
-        match parse_mesh(
+        parse_mesh(
             opts.mesh_a.as_str(),
             bytes_a.as_slice(),
             resolved_threads,
             false,
             1.0,
-        ) {
-            Ok(v) => v,
-            Err(msg) => return ExitOutcome::Err(msg),
-        }
+        )?
     };
     let (mesh_b, fmt_b, _) = {
         let bytes_b = match std::fs::read(opts.mesh_b.as_str()) {
             Ok(b) => b,
             Err(e) => {
-                return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_b));
+                return Err(format!("failed to read mesh '{}': {e}", opts.mesh_b));
             }
         };
-        match parse_mesh(
+        parse_mesh(
             opts.mesh_b.as_str(),
             bytes_b.as_slice(),
             resolved_threads,
             false,
             1.0,
-        ) {
-            Ok(v) => v,
-            Err(msg) => return ExitOutcome::Err(msg),
-        }
+        )?
     };
 
-    let (diag_a_opt, diag_b_opt) = if opts.diff_json_path.is_some() {
+    let (diag_a_opt, diag_b_opt) = if force_diagnostics || opts.diff_json_path.is_some() {
         (
             Some(mesh_io::compute_diagnostics(&mesh_a)),
             Some(mesh_io::compute_diagnostics(&mesh_b)),
@@ -934,19 +1099,17 @@ fn run_diff(opts: &DiffOptions) -> ExitOutcome {
             }
         }
     };
-    let program = match load_shader_program(
+    let program = load_shader_program(
         shader_name,
         opts.light_dir,
         opts.ambient,
         opts.exposure,
         opts.params.as_slice(),
-    ) {
-        Ok(p) => p,
-        Err(msg) => return ExitOutcome::Err(msg),
-    };
+    )?;
 
     let mut config = RenderConfig::default_single(opts.width, opts.height);
     apply_bg(&mut config, opts.bg);
+    config.ortho = opts.ortho;
     config.up_axis = match opts.up_axis {
         Some(u) => u,
         None => {
@@ -972,9 +1135,7 @@ fn run_diff(opts: &DiffOptions) -> ExitOutcome {
 
     let diff_out =
         rasterizer::render_diff(&mesh_a, &stats_a, &mesh_b, &stats_b, &program, &config);
-    if let Err(msg) = encode_and_write_png(&diff_out.fb, opts.out_path.as_str(), "diff PNG") {
-        return ExitOutcome::Err(msg);
-    }
+    let png_bytes = encode_and_write_png(&diff_out.fb, opts.out_path.as_str(), "diff PNG")?;
 
     let (gate_passed, json_gate_passed) = match opts.fail_on_diff {
         Some(threshold) => {
@@ -995,21 +1156,77 @@ fn run_diff(opts: &DiffOptions) -> ExitOutcome {
             opts.fail_on_diff,
             json_gate_passed,
         );
-        if let Err(msg) = write_output(json_path.as_str(), json.as_bytes(), "diff JSON") {
-            return ExitOutcome::Err(msg);
-        }
+        write_output(json_path.as_str(), json.as_bytes(), "diff JSON")?;
     }
 
-    if !gate_passed {
-        if let Some(threshold) = opts.fail_on_diff {
-            eprintln!(
-                "ratshade: gate failed: diff changed_ratio {} exceeds --fail-on-diff {}",
-                diff_out.metrics.changed_ratio, threshold
-            );
+    Ok(DiffReport {
+        png_bytes,
+        metrics: diff_out.metrics,
+        diag_a: diag_a_opt,
+        diag_b: diag_b_opt,
+        gate_passed,
+    })
+}
+
+fn run_diff(opts: &DiffOptions) -> ExitOutcome {
+    let resolved_threads = args::resolve_threads(opts.threads);
+    match execute_diff_job(opts, resolved_threads, false) {
+        Ok(report) => {
+            if !report.gate_passed {
+                if let Some(threshold) = opts.fail_on_diff {
+                    eprintln!(
+                        "ratshade: gate failed: diff changed_ratio {} exceeds --fail-on-diff {}",
+                        report.metrics.changed_ratio, threshold
+                    );
+                }
+                ExitOutcome::GateFailed
+            } else {
+                ExitOutcome::Ok
+            }
         }
-        ExitOutcome::GateFailed
-    } else {
-        ExitOutcome::Ok
+        Err(msg) => ExitOutcome::Err(msg),
+    }
+}
+
+fn run_list_objects(opts: &ListObjectsOptions) -> ExitOutcome {
+    let resolved_threads = args::resolve_threads(opts.threads);
+    let bytes = match std::fs::read(opts.input.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.input));
+        }
+    };
+    let (mesh, _, _) = match parse_mesh(
+        opts.input.as_str(),
+        bytes.as_slice(),
+        resolved_threads,
+        false,
+        1.0,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return ExitOutcome::Err(msg),
+    };
+    let objects = compute_object_summaries(&mesh);
+    match opts.stats_json_path {
+        Some(ref path) => {
+            let json = stats_json::format_objects_json(objects.as_slice());
+            match write_output(path.as_str(), json.as_bytes(), "objects JSON") {
+                Ok(()) => ExitOutcome::Ok,
+                Err(msg) => ExitOutcome::Err(msg),
+            }
+        }
+        None => {
+            let mut text = String::new();
+            let mut i: usize = 0;
+            while i < objects.len() {
+                text.push_str(&format!("{}\t{}\n", objects[i].0, objects[i].1));
+                i += 1;
+            }
+            match write_output("-", text.as_bytes(), "object list") {
+                Ok(()) => ExitOutcome::Ok,
+                Err(msg) => ExitOutcome::Err(msg),
+            }
+        }
     }
 }
 
@@ -1049,6 +1266,14 @@ fn run(raw_args: &[String]) -> ExitOutcome {
                     }
                     ExitOutcome::Ok
                 }
+                Err(msg) => ExitOutcome::Err(msg),
+            }
+        }
+        CliAction::ListObjects(opts) => run_list_objects(&opts),
+        CliAction::ServeJsonl(opts) => {
+            let resolved_threads = args::resolve_threads(opts.threads);
+            match serve::run_serve_jsonl(resolved_threads) {
+                Ok(()) => ExitOutcome::Ok,
                 Err(msg) => ExitOutcome::Err(msg),
             }
         }

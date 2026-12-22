@@ -151,6 +151,122 @@ fn format_mesh_summary_json(diag: &MeshDiagnostics) -> String {
     )
 }
 
+/// Formats mesh topology statistics and bounding box as compact single-line JSON.
+pub fn format_stats_json_compact(stats: &MeshStats) -> String {
+    let min_x = format_json_f32(stats.bbox_min.x);
+    let min_y = format_json_f32(stats.bbox_min.y);
+    let min_z = format_json_f32(stats.bbox_min.z);
+    let max_x = format_json_f32(stats.bbox_max.x);
+    let max_y = format_json_f32(stats.bbox_max.y);
+    let max_z = format_json_f32(stats.bbox_max.z);
+    format!(
+        "{{\"vertex_count\":{},\"triangle_count\":{},\"degenerate_triangles\":{},\"boundary_edges\":{},\"non_manifold_edges\":{},\"bbox_min\":[{min_x},{min_y},{min_z}],\"bbox_max\":[{max_x},{max_y},{max_z}]}}",
+        stats.vertex_count,
+        stats.triangle_count,
+        stats.degenerate_triangles,
+        stats.boundary_edges,
+        stats.non_manifold_edges,
+    )
+}
+
+/// Formats extended mesh diagnostics as compact single-line JSON.
+pub fn format_diagnostics_json_compact(
+    diag: &MeshDiagnostics,
+    violations: Option<&[String]>,
+) -> String {
+    let stats = &diag.stats;
+    let min_x = format_json_f32(stats.bbox_min.x);
+    let min_y = format_json_f32(stats.bbox_min.y);
+    let min_z = format_json_f32(stats.bbox_min.z);
+    let max_x = format_json_f32(stats.bbox_max.x);
+    let max_y = format_json_f32(stats.bbox_max.y);
+    let max_z = format_json_f32(stats.bbox_max.z);
+    let uv_ratio = format_json_f32(gate::missing_uv_ratio(diag));
+    let uv_min_x = format_json_f32(diag.uv_min.u);
+    let uv_min_y = format_json_f32(diag.uv_min.v);
+    let uv_max_x = format_json_f32(diag.uv_max.u);
+    let uv_max_y = format_json_f32(diag.uv_max.v);
+    let gate_suffix = match violations {
+        Some(vs) => {
+            let passed = format_json_bool(vs.is_empty());
+            let arr = format_string_array(vs);
+            format!(",\"gate_passed\":{passed},\"violations\":{arr}")
+        }
+        None => String::from(""),
+    };
+    format!(
+        "{{\"vertex_count\":{},\"triangle_count\":{},\"degenerate_triangles\":{},\"boundary_edges\":{},\"non_manifold_edges\":{},\"bbox_min\":[{min_x},{min_y},{min_z}],\"bbox_max\":[{max_x},{max_y},{max_z}],\"connected_components\":{},\"flipped_winding_edges\":{},\"inverted_normal_triangles\":{},\"has_uvs\":{},\"missing_uv_triangles\":{},\"missing_uv_ratio\":{uv_ratio},\"uv_min\":[{uv_min_x},{uv_min_y}],\"uv_max\":[{uv_max_x},{uv_max_y}],\"uv_out_of_unit_box\":{},\"material_count\":{},\"texture_count\":{},\"valid_texture_count\":{},\"missing_texture_refs\":{},\"texture_bytes\":{}{gate_suffix}}}",
+        stats.vertex_count,
+        stats.triangle_count,
+        stats.degenerate_triangles,
+        stats.boundary_edges,
+        stats.non_manifold_edges,
+        diag.connected_components,
+        diag.flipped_winding_edges,
+        diag.inverted_normal_triangles,
+        format_json_bool(diag.has_uvs),
+        diag.missing_uv_triangles,
+        diag.uv_out_of_unit_box,
+        diag.material_count,
+        diag.texture_count,
+        diag.valid_texture_count,
+        diag.missing_texture_refs,
+        diag.texture_bytes,
+    )
+}
+
+/// Formats visual/depth diff metrics and summaries as compact single-line JSON.
+pub fn format_diff_json_compact(
+    diag_a: &MeshDiagnostics,
+    diag_b: &MeshDiagnostics,
+    metrics: &DiffMetrics,
+    fail_on_diff: Option<f32>,
+    gate_passed: Option<bool>,
+) -> String {
+    let mean_rgb = format_json_f32(metrics.mean_rgb_delta);
+    let max_rgb = format_json_f32(metrics.max_rgb_delta);
+    let mean_depth = format_json_f32(metrics.mean_depth_delta);
+    let max_depth = format_json_f32(metrics.max_depth_delta);
+    let changed_ratio = format_json_f32(metrics.changed_ratio);
+    let sum_a = format_mesh_summary_json(diag_a);
+    let sum_b = format_mesh_summary_json(diag_b);
+    let thresh_suffix = match fail_on_diff {
+        Some(t) => format!(",\"fail_on_diff\":{}", format_json_f32(t)),
+        None => String::from(""),
+    };
+    let gate_suffix = match gate_passed {
+        Some(p) => format!(",\"gate_passed\":{}", format_json_bool(p)),
+        None => String::from(""),
+    };
+    format!(
+        "{{\"total_pixels\":{},\"changed_pixels\":{},\"silhouette_diff_pixels\":{},\"mean_rgb_delta\":{mean_rgb},\"max_rgb_delta\":{max_rgb},\"mean_depth_delta\":{mean_depth},\"max_depth_delta\":{max_depth},\"changed_ratio\":{changed_ratio},\"mesh_a\":{sum_a},\"mesh_b\":{sum_b}{thresh_suffix}{gate_suffix}}}",
+        metrics.total_pixels,
+        metrics.changed_pixels,
+        metrics.silhouette_diff_pixels,
+    )
+}
+
+/// Formats an array of `(name, triangles)` object summaries as compact JSON.
+pub fn format_objects_array_json(objects: &[(String, usize)]) -> String {
+    let mut out = String::from("[");
+    let mut i: usize = 0;
+    while i < objects.len() {
+        if i > 0 {
+            out.push(',');
+        }
+        let escaped = json_escape_str(objects[i].0.as_str());
+        out.push_str(&format!("{{\"name\":\"{escaped}\",\"triangles\":{}}}", objects[i].1));
+        i += 1;
+    }
+    out.push(']');
+    out
+}
+
+/// Formats `--list-objects --stats-json` output as a single-line JSON document ending in `\n`.
+pub fn format_objects_json(objects: &[(String, usize)]) -> String {
+    format!("{{\"objects\":{}}}\n", format_objects_array_json(objects))
+}
+
 /// Formats visual/depth diff metrics, mesh summaries, and optional diff gate outcome as JSON.
 pub fn format_diff_json(
     diag_a: &MeshDiagnostics,

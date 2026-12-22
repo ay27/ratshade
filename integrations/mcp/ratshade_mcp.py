@@ -3,26 +3,33 @@
 
 from __future__ import annotations
 
+import atexit
 import base64
+import collections
 import json
 import math
 import os
+import queue
 import shutil
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
 SERVER_NAME = "ratshade-mcp"
-SERVER_VERSION = "1.0.0"
+SERVER_VERSION = "1.1.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_TIMEOUT_SEC = 300.0
+SERVE_PROBE_TIMEOUT_SEC = 10.0
+MAX_STDERR_LINES = 256
 
 VALID_UP_AXES = ("y", "z", "x", "-y", "-z", "-x", "+y", "+z", "+x")
 VALID_SHADERS_HINT = (
     "Built-in preset (clay, wireframe, backface, normal, uv_checker, depth, "
-    "pbr, albedo) or path to a custom .rsl shader file."
+    "pbr, albedo, material_id, island_id, uv_layout) or path to a custom .rsl shader file."
 )
 
 FAIL_ON_SCHEMA: Dict[str, Any] = {
@@ -59,14 +66,16 @@ COMMON_STYLE_PROPERTIES: Dict[str, Any] = {
         "type": "string",
         "description": (
             "Backdrop color (#RRGGBB, #RGB, or R,G,B in 0..=255) or named preset "
-            "(dark, light, white, black, gray, studio)."
+            "(dark, light, white, black, gray, studio, transparent). "
+            "'transparent' outputs RGBA8 PNG (color_type=6) and is incompatible "
+            "with bg_gradient and ratshade_diff."
         ),
     },
     "bg_gradient": {
         "type": "string",
         "description": (
             "Vertical backdrop gradient as '<top>:<bottom>' using solid color syntax "
-            "(do not use 'studio' inside top or bottom)."
+            "(do not use 'studio' or 'transparent' inside top or bottom)."
         ),
     },
     "light_dir": {
@@ -88,10 +97,12 @@ TOOLS: List[Dict[str, Any]] = [
     {
         "name": "ratshade_render",
         "description": (
-            "Render a 3D mesh or scene (.obj, .ply, .stl, .glb, .gltf, .blend) "
-            "to PNG and collect mesh topology diagnostics and optional CI gate "
-            "results. Exit code 2 (gate failure) returns isError=false with "
-            "diagnostic violations and the rendered image."
+            "Render a 3D mesh or scene (.obj, .ply, .stl, .glb, .gltf, .blend, "
+            "Binary FBX 7.1-7.7 .fbx; PNG/JPEG/BMP/TGA/Radiance .hdr textures) "
+            "to RGB8 or transparent RGBA8 PNG and collect mesh topology diagnostics "
+            "and optional CI gate results. Uses a persistent --serve-jsonl worker "
+            "with automatic CLI fallback. Exit code 2 (gate failure) returns "
+            "isError=false with diagnostic violations and the rendered image."
         ),
         "inputSchema": {
             "type": "object",
@@ -115,9 +126,41 @@ TOOLS: List[Dict[str, Any]] = [
                     "description": "Image dimensions as WxH (1..=8192), e.g. '800x600'.",
                 },
                 "views": {
+                    "oneOf": [
+                        {"type": "integer", "enum": [1, 4, 6]},
+                        {"type": "string", "enum": ["1", "4", "6", "uv"]},
+                    ],
+                    "description": (
+                        "View layout: single (1), 2x2 four-view (4), 3x2 six-view (6), "
+                        "or 2D UV atlas ('uv'). Exclusive with 'turntable'."
+                    ),
+                },
+                "turntable": {
                     "type": "integer",
-                    "enum": [1, 4],
-                    "description": "Single view (1) or 2x2 four-view sheet (4).",
+                    "minimum": 2,
+                    "maximum": 16,
+                    "description": (
+                        "Turntable grid with N views around the up axis (2..=16). "
+                        "Exclusive with 'views'."
+                    ),
+                },
+                "ortho": {
+                    "type": "boolean",
+                    "description": "Use orthographic projection.",
+                },
+                "camera": {
+                    "type": "string",
+                    "description": (
+                        "Explicit camera eye:target[:up] as 'ex,ey,ez:tx,ty,tz[:ux,uy,uz]' "
+                        "(single view only)."
+                    ),
+                },
+                "only_object": {
+                    "type": "string",
+                    "description": (
+                        "Filter loaded mesh to a single named object before stats, "
+                        "gates, and rendering."
+                    ),
                 },
                 "up": {
                     "type": "string",
@@ -174,8 +217,9 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "ratshade_inspect",
         "description": (
             "Inspect mesh geometry, winding, UVs, materials, and texture "
-            "references without rendering pixels (--stats-only --stats-json -). "
-            "Exit code 2 (gate failure) returns isError=false with diagnostics."
+            "references without rendering pixels (via persistent --serve-jsonl "
+            "'stats' or --stats-only --stats-json -). Exit code 2 (gate failure) "
+            "returns isError=false with diagnostics."
         ),
         "inputSchema": {
             "type": "object",
@@ -186,7 +230,40 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "string",
                     "description": "Path to input mesh/scene file.",
                 },
+                "only_object": {
+                    "type": "string",
+                    "description": "Filter loaded mesh to a single named object before diagnostics/gates.",
+                },
+                "up": {
+                    "type": "string",
+                    "enum": ["y", "z", "x", "-y", "-z", "-x"],
+                    "description": "Optional model up axis override.",
+                },
                 "fail_on": FAIL_ON_SCHEMA,
+                "threads": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "description": "Worker threads (0 for auto-detect).",
+                },
+            },
+        },
+    },
+    {
+        "name": "ratshade_list_objects",
+        "description": (
+            "List object/group names and triangle counts for a 3D mesh/scene "
+            "(.obj, .glb, .gltf, .blend, .fbx; empty array for .ply/.stl) via "
+            "persistent --serve-jsonl 'list_objects' (or --list-objects --stats-json -)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "required": ["input"],
+            "additionalProperties": False,
+            "properties": {
+                "input": {
+                    "type": "string",
+                    "description": "Path to input mesh/scene file.",
+                },
                 "threads": {
                     "type": "integer",
                     "minimum": 0,
@@ -199,7 +276,9 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "ratshade_diff",
         "description": (
             "Render a pixel-aligned A | B | heatmap comparison triptych between "
-            "two meshes and return RGB/depth/silhouette diff metrics. Exit code 2 "
+            "two meshes and return RGB/depth/silhouette diff metrics. Uses "
+            "persistent --serve-jsonl 'diff' with CLI fallback. Rejects "
+            "bg='transparent', explicit camera, and multi-view layouts. Exit code 2 "
             "(diff threshold exceeded) returns isError=false with metrics and "
             "the diff triptych image."
         ),
@@ -250,6 +329,10 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "number",
                     "description": "Vertical field of view in degrees (strictly 1..179).",
                 },
+                "ortho": {
+                    "type": "boolean",
+                    "description": "Use orthographic projection for diff framing.",
+                },
                 "ssao": {
                     "type": "number",
                     "minimum": 0.0,
@@ -260,7 +343,21 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Disable SSAO.",
                 },
-                **COMMON_STYLE_PROPERTIES,
+                **{
+                    k: (
+                        {
+                            "type": "string",
+                            "description": (
+                                "Backdrop color (#RRGGBB, #RGB, or R,G,B in 0..=255) or "
+                                "named preset (dark, light, white, black, gray, studio). "
+                                "'transparent' is not supported for ratshade_diff."
+                            ),
+                        }
+                        if k == "bg"
+                        else v
+                    )
+                    for k, v in COMMON_STYLE_PROPERTIES.items()
+                },
                 "fail_on_diff": {
                     "type": "number",
                     "minimum": 0.0,
@@ -284,11 +381,12 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "ratshade_batch",
         "description": (
             "Run a batch manifest of render/inspect jobs via ratshade --batch "
-            "and return parsed JSONL job records and summary counts. Jobs and "
-            "defaults support v1.0 backdrop, lighting, and shader param fields "
-            "(bg, bg_gradient, light_dir, ambient, exposure, params; per-job "
-            "params keys merge over defaults.params). Exit code 2 (one or more "
-            "gate failures, zero errors) returns isError=false."
+            "(optionally with --jobs via 'parallel_jobs') and return parsed JSONL "
+            "job records and summary counts. Jobs and defaults support v1.1 fields "
+            "(bg including 'transparent', bg_gradient, light_dir, ambient, exposure, "
+            "params merging over defaults.params, ortho, camera, views 1|4|6|'uv', "
+            "turntable 2..=16, only_object). Exit code 2 (one or more gate failures, "
+            "zero errors) returns isError=false."
         ),
         "inputSchema": {
             "type": "object",
@@ -300,20 +398,31 @@ TOOLS: List[Dict[str, Any]] = [
                     "items": {"type": "object"},
                     "description": (
                         "List of job objects (each requires 'input'; supports "
-                        "bg, bg_gradient, light_dir, ambient, exposure, params)."
+                        "bg, bg_gradient, light_dir, ambient, exposure, params, "
+                        "ortho, camera, views, turntable, only_object)."
                     ),
                 },
                 "defaults": {
                     "type": "object",
                     "description": (
                         "Optional default options inherited by every job (including "
-                        "bg, bg_gradient, light_dir, ambient, exposure, params)."
+                        "bg, bg_gradient, light_dir, ambient, exposure, params, "
+                        "ortho, camera, views, turntable, only_object)."
                     ),
                 },
                 "threads": {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Worker threads (0 for auto-detect).",
+                },
+                "parallel_jobs": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 64,
+                    "description": (
+                        "Concurrent batch jobs mapped to CLI --jobs (1..=64, default 1). "
+                        "Preserves deterministic JSONL output order."
+                    ),
                 },
             },
         },
@@ -322,7 +431,8 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "ratshade_list_params",
         "description": (
             "List declared Shader DSL v0.2 parameters for a built-in shader "
-            "preset or custom .rsl shader file via ratshade --list-params."
+            "preset or custom .rsl shader file via persistent --serve-jsonl "
+            "'list_params' (or --list-params)."
         ),
         "inputSchema": {
             "type": "object",
@@ -342,9 +452,285 @@ class McpToolError(Exception):
     """Raised for tool input, binary lookup, or subprocess launch failures."""
 
 
+class _ServeError(Exception):
+    """Internal failure communicating with a --serve-jsonl worker."""
+
+
 def log_stderr(message: str) -> None:
     sys.stderr.write(f"[ratshade-mcp] {message}\n")
     sys.stderr.flush()
+
+
+class ServeWorker:
+    """Thread-safe persistent `<ratshade> --serve-jsonl` worker with CLI fallback."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._binary: Optional[str] = None
+        self._serve_supported: Optional[bool] = None
+        self._proc: Optional[subprocess.Popen[str]] = None
+        self._stdout_queue: Optional[queue.Queue[Optional[str]]] = None
+        self._stderr_lock = threading.Lock()
+        self._stderr_buf: Deque[str] = collections.deque(maxlen=MAX_STDERR_LINES)
+        self._next_id = 1
+
+    def _stdout_reader(
+        self, stream: Any, out_queue: queue.Queue[Optional[str]]
+    ) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if line == "":
+                    out_queue.put(None)
+                    break
+                out_queue.put(line)
+        except (OSError, ValueError):
+            out_queue.put(None)
+
+    def _stderr_reader(self, stream: Any) -> None:
+        try:
+            while True:
+                line = stream.readline()
+                if line == "":
+                    break
+                with self._stderr_lock:
+                    self._stderr_buf.append(line)
+        except (OSError, ValueError):
+            pass
+
+    def _drain_stderr(self) -> str:
+        with self._stderr_lock:
+            if not self._stderr_buf:
+                return ""
+            text = "".join(self._stderr_buf)
+            self._stderr_buf.clear()
+            return text
+
+    def _clear_stderr(self) -> None:
+        with self._stderr_lock:
+            self._stderr_buf.clear()
+
+    def _close_locked(self, *, send_quit: bool = True) -> None:
+        proc = self._proc
+        self._proc = None
+        self._stdout_queue = None
+        if proc is None:
+            return
+
+        if proc.poll() is None:
+            if send_quit and proc.stdin is not None:
+                quit_id = self._next_id
+                self._next_id += 1
+                try:
+                    proc.stdin.write(
+                        json.dumps(
+                            {"id": quit_id, "action": "quit"},
+                            separators=(",", ":"),
+                        )
+                        + "\n"
+                    )
+                    proc.stdin.flush()
+                except (OSError, BrokenPipeError, ValueError):
+                    pass
+                try:
+                    proc.wait(timeout=2.0)
+                except subprocess.TimeoutExpired:
+                    pass
+            if proc.poll() is None:
+                try:
+                    if proc.stdin is not None and not proc.stdin.closed:
+                        proc.stdin.close()
+                except OSError:
+                    pass
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    try:
+                        proc.wait(timeout=1.0)
+                    except subprocess.TimeoutExpired:
+                        pass
+
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None:
+                try:
+                    stream.close()
+                except OSError:
+                    pass
+
+    def _spawn_locked(self, binary: str) -> None:
+        self._clear_stderr()
+        try:
+            proc = subprocess.Popen(
+                [binary, "--serve-jsonl"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                bufsize=1,
+            )
+        except OSError as exc:
+            raise McpToolError(f"failed to launch ratshade: {exc}") from exc
+
+        assert proc.stdout is not None and proc.stderr is not None
+        out_q: queue.Queue[Optional[str]] = queue.Queue()
+        t_out = threading.Thread(
+            target=self._stdout_reader,
+            args=(proc.stdout, out_q),
+            name="ratshade-serve-stdout",
+            daemon=True,
+        )
+        t_err = threading.Thread(
+            target=self._stderr_reader,
+            args=(proc.stderr,),
+            name="ratshade-serve-stderr",
+            daemon=True,
+        )
+        t_out.start()
+        t_err.start()
+        self._proc = proc
+        self._stdout_queue = out_q
+
+    def _roundtrip_locked(
+        self, payload: Dict[str, Any], timeout_sec: float
+    ) -> Tuple[Dict[str, Any], int, str]:
+        proc = self._proc
+        out_q = self._stdout_queue
+        if proc is None or proc.stdin is None or out_q is None:
+            raise _ServeError("worker process is not running")
+        if proc.poll() is not None:
+            raise _ServeError(f"worker exited with status {proc.returncode}")
+
+        req_id = self._next_id
+        self._next_id += 1
+        req = dict(payload)
+        req["id"] = req_id
+        line = json.dumps(req, ensure_ascii=False, separators=(",", ":")) + "\n"
+
+        self._clear_stderr()
+        try:
+            proc.stdin.write(line)
+            proc.stdin.flush()
+        except (OSError, BrokenPipeError, ValueError) as exc:
+            raise _ServeError(f"failed writing to --serve-jsonl worker: {exc}") from exc
+
+        deadline = time.monotonic() + timeout_sec
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                raise TimeoutError(
+                    f"ratshade --serve-jsonl timed out after {timeout_sec:.1f}s."
+                )
+            try:
+                raw_line = out_q.get(timeout=remaining)
+            except queue.Empty as exc:
+                raise TimeoutError(
+                    f"ratshade --serve-jsonl timed out after {timeout_sec:.1f}s."
+                ) from exc
+            if raw_line is None:
+                raise _ServeError("worker closed stdout unexpectedly (EOF)")
+            stripped = raw_line.strip()
+            if not stripped:
+                continue
+            try:
+                resp = json.loads(stripped)
+            except json.JSONDecodeError as exc:
+                raise _ServeError(f"invalid JSONL response: {exc}") from exc
+            if not isinstance(resp, dict):
+                raise _ServeError("JSONL response was not a JSON object")
+            if resp.get("id") != req_id:
+                raise _ServeError(
+                    f"mismatched JSONL response id: expected {req_id}, got {resp.get('id')!r}"
+                )
+            return resp, proc.pid, self._drain_stderr()
+
+    def _start_and_probe_locked(self, binary: str, timeout_sec: float) -> bool:
+        self._spawn_locked(binary)
+        probe_timeout = min(timeout_sec, SERVE_PROBE_TIMEOUT_SEC)
+        try:
+            resp, _pid, _err = self._roundtrip_locked(
+                {"action": "ping"}, probe_timeout
+            )
+        except (TimeoutError, _ServeError) as exc:
+            if self._serve_supported is None:
+                log_stderr(
+                    f"--serve-jsonl unavailable ({exc}); falling back to subprocess CLI."
+                )
+                self._close_locked(send_quit=False)
+                self._serve_supported = False
+                return False
+            self._close_locked(send_quit=False)
+            raise McpToolError(f"failed to restart --serve-jsonl worker: {exc}") from exc
+
+        if resp.get("ok") is not True or resp.get("action") != "ping":
+            if self._serve_supported is None:
+                log_stderr(
+                    "--serve-jsonl ping returned unexpected payload; falling back to subprocess CLI."
+                )
+                self._close_locked(send_quit=False)
+                self._serve_supported = False
+                return False
+            self._close_locked(send_quit=False)
+            raise McpToolError(
+                f"failed to restart --serve-jsonl worker: unexpected ping response {resp!r}"
+            )
+        self._serve_supported = True
+        return True
+
+    def request(
+        self, binary: str, payload: Dict[str, Any]
+    ) -> Optional[Tuple[Dict[str, Any], int, str]]:
+        """Send one JSONL request; returns None only when binary lacks --serve-jsonl."""
+        timeout_sec = get_timeout_sec()
+        with self._lock:
+            if self._binary != binary:
+                self._close_locked(send_quit=True)
+                self._binary = binary
+                self._serve_supported = None
+
+            if self._serve_supported is False:
+                return None
+
+            if self._proc is None or self._proc.poll() is not None:
+                if self._serve_supported is True:
+                    log_stderr("--serve-jsonl worker exited; restarting.")
+                    self._close_locked(send_quit=False)
+                ok = self._start_and_probe_locked(binary, timeout_sec)
+                if not ok:
+                    return None
+
+            try:
+                return self._roundtrip_locked(payload, timeout_sec)
+            except TimeoutError as exc:
+                self._close_locked(send_quit=False)
+                raise McpToolError(str(exc)) from exc
+            except _ServeError as exc:
+                log_stderr(
+                    f"--serve-jsonl worker error ({exc}); restarting once and retrying."
+                )
+                self._close_locked(send_quit=False)
+                self._start_and_probe_locked(binary, timeout_sec)
+                try:
+                    return self._roundtrip_locked(payload, timeout_sec)
+                except TimeoutError as t_exc:
+                    self._close_locked(send_quit=False)
+                    raise McpToolError(str(t_exc)) from t_exc
+                except _ServeError as r_exc:
+                    self._close_locked(send_quit=False)
+                    raise McpToolError(
+                        f"--serve-jsonl worker failed after restart: {r_exc}"
+                    ) from r_exc
+
+    def close(self) -> None:
+        with self._lock:
+            self._close_locked(send_quit=True)
+
+
+_SERVE_WORKER = ServeWorker()
+atexit.register(_SERVE_WORKER.close)
 
 
 def is_executable_file(path: str) -> bool:
@@ -419,6 +805,7 @@ def optional_int(
     args: Dict[str, Any],
     key: str,
     minimum: Optional[int] = None,
+    maximum: Optional[int] = None,
     allowed: Optional[Tuple[int, ...]] = None,
 ) -> Optional[int]:
     val = args.get(key)
@@ -428,6 +815,8 @@ def optional_int(
         raise McpToolError(f"Argument '{key}' must be an integer.")
     if minimum is not None and val < minimum:
         raise McpToolError(f"Argument '{key}' must be >= {minimum}.")
+    if maximum is not None and val > maximum:
+        raise McpToolError(f"Argument '{key}' must be <= {maximum}.")
     if allowed is not None and val not in allowed:
         choices = ", ".join(str(x) for x in allowed)
         raise McpToolError(f"Argument '{key}' must be one of: {choices}.")
@@ -460,73 +849,148 @@ def optional_float(
     return fval
 
 
-def append_fail_on_args(cmd: List[str], fail_on: Any) -> None:
+def optional_views(args: Dict[str, Any]) -> Optional[Union[int, str]]:
+    val = args.get("views")
+    if val is None:
+        return None
+    if isinstance(val, bool):
+        raise McpToolError("Argument 'views' must be 1, 4, 6, or 'uv'.")
+    if isinstance(val, int) and val in (1, 4, 6):
+        return val
+    if isinstance(val, str):
+        norm = val.strip().lower()
+        if norm in ("1", "4", "6"):
+            return int(norm)
+        if norm == "uv":
+            return "uv"
+    raise McpToolError("Argument 'views' must be 1, 4, 6, '1', '4', '6', or 'uv'.")
+
+
+def validate_fail_on(fail_on: Any) -> Optional[List[str]]:
     if fail_on is None:
-        return
+        return None
     if isinstance(fail_on, str):
         if fail_on.strip() == "":
             raise McpToolError("Argument 'fail_on' must not be empty.")
-        cmd.extend(["--fail-on", fail_on])
-        return
+        return [fail_on]
     if isinstance(fail_on, list):
         if not fail_on:
-            return
+            return []
+        validated: List[str] = []
         for idx, item in enumerate(fail_on):
             if not isinstance(item, str) or item.strip() == "":
                 raise McpToolError(
                     f"Argument 'fail_on[{idx}]' must be a non-empty string."
                 )
-            cmd.extend(["--fail-on", item])
-        return
+            validated.append(item)
+        return validated
     raise McpToolError("Argument 'fail_on' must be a string or array of strings.")
 
 
-def append_params_args(cmd: List[str], params: Any) -> None:
-    if params is None:
+def append_fail_on_args(cmd: List[str], fail_on: Any) -> None:
+    items = validate_fail_on(fail_on)
+    if not items:
         return
+    for item in items:
+        cmd.extend(["--fail-on", item])
+
+
+def validate_params(params: Any) -> Optional[Dict[str, Union[str, int, float, bool]]]:
+    if params is None:
+        return None
     if not isinstance(params, dict):
         raise McpToolError(
             "Argument 'params' must be an object mapping parameter names to scalar values."
         )
+    out: Dict[str, Union[str, int, float, bool]] = {}
     for key, val in params.items():
         if not isinstance(key, str) or key == "" or "=" in key:
             raise McpToolError(
                 f"Argument 'params' contains invalid parameter name: {key!r}."
             )
         if isinstance(val, bool):
-            formatted = "true" if val else "false"
+            out[key] = val
         elif isinstance(val, (int, float)):
             if not math.isfinite(float(val)):
                 raise McpToolError(f"Argument 'params.{key}' must be finite.")
-            formatted = str(val)
+            out[key] = val
         elif isinstance(val, str):
-            formatted = val
+            out[key] = val
         else:
             raise McpToolError(
                 f"Argument 'params.{key}' must be a string, number, or boolean."
             )
+    return out
+
+
+def append_params_args(cmd: List[str], params: Any) -> None:
+    validated = validate_params(params)
+    if not validated:
+        return
+    for key, val in validated.items():
+        if isinstance(val, bool):
+            formatted = "true" if val else "false"
+        else:
+            formatted = str(val)
         cmd.append(f"--param={key}={formatted}")
 
 
-def append_common_render_flags(
-    cmd: List[str],
+def parse_and_validate_render_options(
     args: Dict[str, Any],
     *,
     allow_views: bool,
     allow_blend_camera: bool,
-) -> None:
+    allow_transparent: bool,
+    allow_camera: bool,
+    allow_only_object: bool,
+) -> Dict[str, Any]:
+    opts: Dict[str, Any] = {}
+
     shader = optional_str(args, "shader")
     if shader is not None:
-        cmd.extend(["--shader", shader])
+        opts["shader"] = shader
 
     size = optional_str(args, "size")
     if size is not None:
-        cmd.extend(["--size", size])
+        opts["size"] = size
 
-    if allow_views:
-        views = optional_int(args, "views", allowed=(1, 4))
+    views = optional_views(args)
+    turntable = optional_int(args, "turntable", minimum=2, maximum=16)
+
+    if not allow_views:
+        if views is not None and views != 1:
+            raise McpToolError(
+                "Multi-view layouts are not supported for this tool (use single view)."
+            )
+        if turntable is not None:
+            raise McpToolError("Argument 'turntable' is not supported for this tool.")
+    else:
+        if views is not None and turntable is not None:
+            raise McpToolError(
+                "Arguments 'views' and 'turntable' are mutually exclusive."
+            )
         if views is not None:
-            cmd.extend(["--views", str(views)])
+            opts["views"] = views
+        if turntable is not None:
+            opts["turntable"] = turntable
+
+    if optional_bool(args, "ortho", default=False):
+        opts["ortho"] = True
+
+    camera = optional_str(args, "camera")
+    if camera is not None:
+        if not allow_camera:
+            raise McpToolError("Argument 'camera' is not supported for this tool.")
+        if (views is not None and views != 1) or turntable is not None:
+            raise McpToolError(
+                "Argument 'camera' can only be used with single view (views=1)."
+            )
+        opts["camera"] = camera
+
+    if allow_only_object:
+        only_object = optional_str(args, "only_object")
+        if only_object is not None:
+            opts["only_object"] = only_object
 
     up = optional_str(args, "up")
     if up is not None:
@@ -534,59 +998,123 @@ def append_common_render_flags(
             raise McpToolError(
                 f"Argument 'up' must be one of y, z, x, -y, -z, -x (got {up!r})."
             )
-        cmd.append(f"--up={up}")
+        opts["up"] = up
 
     ssaa = optional_int(args, "ssaa", allowed=(1, 2))
     if ssaa is not None:
-        cmd.extend(["--ssaa", str(ssaa)])
+        opts["ssaa"] = ssaa
 
     yaw = optional_float(args, "yaw")
     if yaw is not None:
-        cmd.append(f"--yaw={yaw}")
+        opts["yaw"] = yaw
 
     pitch = optional_float(args, "pitch")
     if pitch is not None:
-        cmd.append(f"--pitch={pitch}")
+        opts["pitch"] = pitch
 
     fov = optional_float(args, "fov", minimum=1.0, maximum=179.0, strict_bounds=True)
     if fov is not None:
-        cmd.append(f"--fov={fov}")
+        opts["fov"] = fov
 
     if allow_blend_camera and optional_bool(args, "use_blend_camera", default=False):
-        cmd.append("--use-blend-camera")
+        opts["use_blend_camera"] = True
 
     ssao = optional_float(args, "ssao", minimum=0.0, maximum=1.0)
     if ssao is not None:
-        cmd.append(f"--ssao={ssao}")
+        opts["ssao"] = ssao
 
     if optional_bool(args, "no_ssao", default=False):
-        cmd.append("--no-ssao")
+        opts["no_ssao"] = True
 
     bg = optional_str(args, "bg")
-    if bg is not None:
-        cmd.append(f"--bg={bg}")
-
     bg_gradient = optional_str(args, "bg_gradient")
+    if bg is not None and bg.strip().lower() == "transparent" and not allow_transparent:
+        raise McpToolError("Argument 'bg' value 'transparent' is not supported for this tool.")
+    if bg is not None and bg_gradient is not None:
+        raise McpToolError("Arguments 'bg' and 'bg_gradient' cannot both be set.")
+    if bg is not None:
+        opts["bg"] = bg
     if bg_gradient is not None:
-        cmd.append(f"--bg-gradient={bg_gradient}")
+        opts["bg_gradient"] = bg_gradient
 
     light_dir = optional_str(args, "light_dir")
     if light_dir is not None:
-        cmd.append(f"--light-dir={light_dir}")
+        opts["light_dir"] = light_dir
 
     ambient = optional_float(args, "ambient")
     if ambient is not None:
-        cmd.append(f"--ambient={ambient}")
+        opts["ambient"] = ambient
 
     exposure = optional_float(args, "exposure")
     if exposure is not None:
-        cmd.append(f"--exposure={exposure}")
+        opts["exposure"] = exposure
 
-    append_params_args(cmd, args.get("params"))
+    params = validate_params(args.get("params"))
+    if params is not None:
+        opts["params"] = params
 
     threads = optional_int(args, "threads", minimum=0)
     if threads is not None:
-        cmd.extend(["--threads", str(threads)])
+        opts["threads"] = threads
+
+    return opts
+
+
+def append_render_opts_cli(cmd: List[str], opts: Dict[str, Any]) -> None:
+    if "shader" in opts:
+        cmd.extend(["--shader", opts["shader"]])
+    if "size" in opts:
+        cmd.extend(["--size", opts["size"]])
+    if "views" in opts:
+        cmd.extend(["--views", str(opts["views"])])
+    if "turntable" in opts:
+        cmd.extend(["--turntable", str(opts["turntable"])])
+    if opts.get("ortho"):
+        cmd.append("--ortho")
+    if "camera" in opts:
+        cmd.append(f"--camera={opts['camera']}")
+    if "only_object" in opts:
+        cmd.extend(["--only-object", opts["only_object"]])
+    if "up" in opts:
+        cmd.append(f"--up={opts['up']}")
+    if "ssaa" in opts:
+        cmd.extend(["--ssaa", str(opts["ssaa"])])
+    if "yaw" in opts:
+        cmd.append(f"--yaw={opts['yaw']}")
+    if "pitch" in opts:
+        cmd.append(f"--pitch={opts['pitch']}")
+    if "fov" in opts:
+        cmd.append(f"--fov={opts['fov']}")
+    if opts.get("use_blend_camera"):
+        cmd.append("--use-blend-camera")
+    if "ssao" in opts:
+        cmd.append(f"--ssao={opts['ssao']}")
+    if opts.get("no_ssao"):
+        cmd.append("--no-ssao")
+    if "bg" in opts:
+        cmd.append(f"--bg={opts['bg']}")
+    if "bg_gradient" in opts:
+        cmd.append(f"--bg-gradient={opts['bg_gradient']}")
+    if "light_dir" in opts:
+        cmd.append(f"--light-dir={opts['light_dir']}")
+    if "ambient" in opts:
+        cmd.append(f"--ambient={opts['ambient']}")
+    if "exposure" in opts:
+        cmd.append(f"--exposure={opts['exposure']}")
+    if "params" in opts:
+        append_params_args(cmd, opts["params"])
+    if "threads" in opts:
+        cmd.extend(["--threads", str(opts["threads"])])
+
+
+def combine_error_and_stderr(error_msg: str, captured_stderr: str) -> str:
+    if not captured_stderr:
+        return error_msg
+    if not error_msg:
+        return captured_stderr
+    if error_msg in captured_stderr:
+        return captured_stderr
+    return f"{error_msg}\n{captured_stderr}"
 
 
 def run_ratshade(cmd: List[str]) -> subprocess.CompletedProcess[str]:
@@ -683,6 +1211,15 @@ def handle_render(args: Dict[str, Any]) -> Dict[str, Any]:
             "Argument 'out' cannot be '-' in MCP mode; omit 'out' to return PNG inline."
         )
     return_image = optional_bool(args, "return_image", default=True)
+    opts = parse_and_validate_render_options(
+        args,
+        allow_views=True,
+        allow_blend_camera=True,
+        allow_transparent=True,
+        allow_camera=True,
+        allow_only_object=True,
+    )
+    fail_on = validate_fail_on(args.get("fail_on"))
 
     with tempfile.TemporaryDirectory(prefix="ratshade_mcp_") as tmp_dir:
         stats_path = os.path.join(tmp_dir, "stats.json")
@@ -693,11 +1230,60 @@ def handle_render(args: Dict[str, Any]) -> Dict[str, Any]:
             out_path = os.path.join(tmp_dir, "render.png")
             reported_out = None
 
+        req: Dict[str, Any] = {
+            "action": "render",
+            "input": input_path,
+            "out": out_path,
+            "stats_json": stats_path,
+            **opts,
+        }
+        if fail_on:
+            req["fail_on"] = fail_on
+
+        serve_res = _SERVE_WORKER.request(binary, req)
+        if serve_res is not None:
+            resp, worker_pid, captured_stderr = serve_res
+            if resp.get("ok") is True:
+                diagnostics, json_err = read_json_file(stats_path)
+                png_bytes, image_block = read_png_block(out_path, return_image)
+                gate_passed = resp.get("gate_passed")
+                if not isinstance(gate_passed, bool):
+                    gate_passed = resp.get("passed")
+                if not isinstance(gate_passed, bool):
+                    gate_passed = infer_gate_passed(diagnostics, 0)
+                exit_code = 2 if gate_passed is False else 0
+                payload: Dict[str, Any] = {
+                    "exit_code": exit_code,
+                    "gate_passed": gate_passed,
+                    "out_path": reported_out,
+                    "png_bytes": png_bytes if png_bytes is not None else resp.get("png_bytes"),
+                    "diagnostics": diagnostics,
+                    "stderr": captured_stderr,
+                    "worker_pid": worker_pid,
+                }
+                if json_err is not None:
+                    payload["json_error"] = json_err
+                return make_tool_result(payload, is_error=False, image_block=image_block)
+
+            err_text = combine_error_and_stderr(
+                str(resp.get("error", "render failed")), captured_stderr
+            )
+            return make_tool_result(
+                {
+                    "exit_code": 1,
+                    "gate_passed": None,
+                    "out_path": reported_out,
+                    "png_bytes": None,
+                    "diagnostics": None,
+                    "stderr": err_text,
+                    "worker_pid": worker_pid,
+                },
+                is_error=True,
+            )
+
         cmd: List[str] = [binary, "--out", out_path, "--stats-json", stats_path]
-        append_common_render_flags(
-            cmd, args, allow_views=True, allow_blend_camera=True
-        )
-        append_fail_on_args(cmd, args.get("fail_on"))
+        append_render_opts_cli(cmd, opts)
+        append_fail_on_args(cmd, fail_on)
         cmd.append(input_path)
 
         proc = run_ratshade(cmd)
@@ -706,13 +1292,14 @@ def handle_render(args: Dict[str, Any]) -> Dict[str, Any]:
         gate_passed = infer_gate_passed(diagnostics, proc.returncode)
         is_error = proc.returncode not in (0, 2)
 
-        payload: Dict[str, Any] = {
+        payload = {
             "exit_code": proc.returncode,
             "gate_passed": gate_passed,
             "out_path": reported_out,
             "png_bytes": png_bytes,
             "diagnostics": diagnostics,
             "stderr": proc.stderr,
+            "worker_pid": None,
         }
         if json_err is not None:
             payload["json_error"] = json_err
@@ -722,17 +1309,79 @@ def handle_render(args: Dict[str, Any]) -> Dict[str, Any]:
 def handle_inspect(args: Dict[str, Any]) -> Dict[str, Any]:
     binary = resolve_ratshade_bin()
     input_path = require_str(args, "input")
-    cmd: List[str] = [binary, "--stats-only", "--stats-json", "-"]
-
+    only_object = optional_str(args, "only_object")
+    up = optional_str(args, "up")
+    if up is not None and up.lower() not in VALID_UP_AXES:
+        raise McpToolError(
+            f"Argument 'up' must be one of y, z, x, -y, -z, -x (got {up!r})."
+        )
     threads = optional_int(args, "threads", minimum=0)
+    fail_on = validate_fail_on(args.get("fail_on"))
+
+    req: Dict[str, Any] = {
+        "action": "stats",
+        "input": input_path,
+        "diagnostics": True,
+    }
+    if only_object is not None:
+        req["only_object"] = only_object
+    if up is not None:
+        req["up"] = up
+    if threads is not None:
+        req["threads"] = threads
+    if fail_on:
+        req["fail_on"] = fail_on
+
+    serve_res = _SERVE_WORKER.request(binary, req)
+    if serve_res is not None:
+        resp, worker_pid, captured_stderr = serve_res
+        if resp.get("ok") is True:
+            diagnostics = resp.get("stats")
+            gate_passed = resp.get("passed")
+            if not isinstance(gate_passed, bool):
+                gate_obj = resp.get("gate")
+                if isinstance(gate_obj, dict) and isinstance(gate_obj.get("passed"), bool):
+                    gate_passed = gate_obj["passed"]
+            if not isinstance(gate_passed, bool):
+                gate_passed = infer_gate_passed(diagnostics, 0)
+            exit_code = 2 if gate_passed is False else 0
+            return make_tool_result(
+                {
+                    "exit_code": exit_code,
+                    "gate_passed": gate_passed,
+                    "diagnostics": diagnostics,
+                    "stderr": captured_stderr,
+                    "worker_pid": worker_pid,
+                },
+                is_error=False,
+            )
+
+        err_text = combine_error_and_stderr(
+            str(resp.get("error", "inspect failed")), captured_stderr
+        )
+        return make_tool_result(
+            {
+                "exit_code": 1,
+                "gate_passed": None,
+                "diagnostics": None,
+                "stderr": err_text,
+                "worker_pid": worker_pid,
+            },
+            is_error=True,
+        )
+
+    cmd: List[str] = [binary, "--stats-only", "--stats-json", "-"]
+    if only_object is not None:
+        cmd.extend(["--only-object", only_object])
+    if up is not None:
+        cmd.append(f"--up={up}")
     if threads is not None:
         cmd.extend(["--threads", str(threads)])
-
-    append_fail_on_args(cmd, args.get("fail_on"))
+    append_fail_on_args(cmd, fail_on)
     cmd.append(input_path)
 
     proc = run_ratshade(cmd)
-    diagnostics: Optional[Any] = None
+    diagnostics = None
     json_err: Optional[str] = None
     if proc.stdout.strip() != "":
         try:
@@ -750,6 +1399,94 @@ def handle_inspect(args: Dict[str, Any]) -> Dict[str, Any]:
         "gate_passed": gate_passed,
         "diagnostics": diagnostics,
         "stderr": proc.stderr,
+        "worker_pid": None,
+    }
+    if json_err is not None:
+        payload["json_error"] = json_err
+    return make_tool_result(payload, is_error=is_error)
+
+
+def handle_list_objects(args: Dict[str, Any]) -> Dict[str, Any]:
+    binary = resolve_ratshade_bin()
+    input_path = require_str(args, "input")
+    threads = optional_int(args, "threads", minimum=0)
+
+    req: Dict[str, Any] = {"action": "list_objects", "input": input_path}
+    if threads is not None:
+        req["threads"] = threads
+
+    serve_res = _SERVE_WORKER.request(binary, req)
+    if serve_res is not None:
+        resp, worker_pid, captured_stderr = serve_res
+        if resp.get("ok") is True:
+            objects = resp.get("objects")
+            if not isinstance(objects, list):
+                return make_tool_result(
+                    {
+                        "input": input_path,
+                        "objects": [],
+                        "exit_code": 1,
+                        "stderr": combine_error_and_stderr(
+                            "invalid 'objects' array in --serve-jsonl response",
+                            captured_stderr,
+                        ),
+                        "worker_pid": worker_pid,
+                    },
+                    is_error=True,
+                )
+            return make_tool_result(
+                {
+                    "input": resp.get("input", input_path),
+                    "objects": objects,
+                    "exit_code": 0,
+                    "stderr": captured_stderr,
+                    "worker_pid": worker_pid,
+                },
+                is_error=False,
+            )
+
+        err_text = combine_error_and_stderr(
+            str(resp.get("error", "list_objects failed")), captured_stderr
+        )
+        return make_tool_result(
+            {
+                "input": input_path,
+                "objects": [],
+                "exit_code": 1,
+                "stderr": err_text,
+                "worker_pid": worker_pid,
+            },
+            is_error=True,
+        )
+
+    cmd: List[str] = [binary, "--list-objects", "--stats-json", "-"]
+    if threads is not None:
+        cmd.extend(["--threads", str(threads)])
+    cmd.append(input_path)
+
+    proc = run_ratshade(cmd)
+    objects: List[Any] = []
+    json_err: Optional[str] = None
+    if proc.returncode == 0:
+        if proc.stdout.strip() != "":
+            try:
+                parsed = json.loads(proc.stdout)
+                if isinstance(parsed, dict) and isinstance(parsed.get("objects"), list):
+                    objects = parsed["objects"]
+                else:
+                    json_err = "expected JSON object with 'objects' array on stdout."
+            except json.JSONDecodeError as exc:
+                json_err = f"invalid JSON output on stdout: {exc}"
+        else:
+            json_err = "no JSON output returned by --list-objects."
+
+    is_error = proc.returncode != 0 or json_err is not None
+    payload: Dict[str, Any] = {
+        "input": input_path,
+        "objects": objects,
+        "exit_code": proc.returncode,
+        "stderr": proc.stderr,
+        "worker_pid": None,
     }
     if json_err is not None:
         payload["json_error"] = json_err
@@ -767,6 +1504,14 @@ def handle_diff(args: Dict[str, Any]) -> Dict[str, Any]:
         )
     return_image = optional_bool(args, "return_image", default=True)
     fail_on_diff = optional_float(args, "fail_on_diff", minimum=0.0, maximum=1.0)
+    opts = parse_and_validate_render_options(
+        args,
+        allow_views=False,
+        allow_blend_camera=False,
+        allow_transparent=False,
+        allow_camera=False,
+        allow_only_object=False,
+    )
 
     with tempfile.TemporaryDirectory(prefix="ratshade_mcp_") as tmp_dir:
         diff_json_path = os.path.join(tmp_dir, "diff.json")
@@ -777,6 +1522,61 @@ def handle_diff(args: Dict[str, Any]) -> Dict[str, Any]:
             out_path = os.path.join(tmp_dir, "diff.png")
             reported_out = None
 
+        req: Dict[str, Any] = {
+            "action": "diff",
+            "input_a": mesh_a,
+            "input_b": mesh_b,
+            "out": out_path,
+            "diff_json": diff_json_path,
+            **opts,
+        }
+        if fail_on_diff is not None:
+            req["fail_on_diff"] = fail_on_diff
+
+        serve_res = _SERVE_WORKER.request(binary, req)
+        if serve_res is not None:
+            resp, worker_pid, captured_stderr = serve_res
+            if resp.get("ok") is True:
+                metrics = resp.get("metrics")
+                json_err: Optional[str] = None
+                if not isinstance(metrics, dict):
+                    metrics, json_err = read_json_file(diff_json_path)
+                png_bytes, image_block = read_png_block(out_path, return_image)
+                gate_passed = resp.get("gate_passed")
+                if not isinstance(gate_passed, bool):
+                    gate_passed = resp.get("passed")
+                if not isinstance(gate_passed, bool):
+                    gate_passed = infer_gate_passed(metrics, 0)
+                exit_code = 2 if gate_passed is False else 0
+                payload: Dict[str, Any] = {
+                    "exit_code": exit_code,
+                    "gate_passed": gate_passed,
+                    "out_path": reported_out,
+                    "png_bytes": png_bytes if png_bytes is not None else resp.get("png_bytes"),
+                    "metrics": metrics,
+                    "stderr": captured_stderr,
+                    "worker_pid": worker_pid,
+                }
+                if json_err is not None:
+                    payload["json_error"] = json_err
+                return make_tool_result(payload, is_error=False, image_block=image_block)
+
+            err_text = combine_error_and_stderr(
+                str(resp.get("error", "diff failed")), captured_stderr
+            )
+            return make_tool_result(
+                {
+                    "exit_code": 1,
+                    "gate_passed": None,
+                    "out_path": reported_out,
+                    "png_bytes": None,
+                    "metrics": None,
+                    "stderr": err_text,
+                    "worker_pid": worker_pid,
+                },
+                is_error=True,
+            )
+
         cmd: List[str] = [
             binary,
             "diff",
@@ -785,9 +1585,7 @@ def handle_diff(args: Dict[str, Any]) -> Dict[str, Any]:
             "--diff-json",
             diff_json_path,
         ]
-        append_common_render_flags(
-            cmd, args, allow_views=False, allow_blend_camera=False
-        )
+        append_render_opts_cli(cmd, opts)
         if fail_on_diff is not None:
             cmd.append(f"--fail-on-diff={fail_on_diff}")
         cmd.extend([mesh_a, mesh_b])
@@ -798,13 +1596,14 @@ def handle_diff(args: Dict[str, Any]) -> Dict[str, Any]:
         gate_passed = infer_gate_passed(metrics, proc.returncode)
         is_error = proc.returncode not in (0, 2)
 
-        payload: Dict[str, Any] = {
+        payload = {
             "exit_code": proc.returncode,
             "gate_passed": gate_passed,
             "out_path": reported_out,
             "png_bytes": png_bytes,
             "metrics": metrics,
             "stderr": proc.stderr,
+            "worker_pid": None,
         }
         if json_err is not None:
             payload["json_error"] = json_err
@@ -829,6 +1628,7 @@ def handle_batch(args: Dict[str, Any]) -> Dict[str, Any]:
         manifest["defaults"] = defaults
 
     threads = optional_int(args, "threads", minimum=0)
+    parallel_jobs = optional_int(args, "parallel_jobs", minimum=1, maximum=64)
 
     with tempfile.TemporaryDirectory(prefix="ratshade_mcp_") as tmp_dir:
         manifest_path = os.path.join(tmp_dir, "manifest.json")
@@ -838,6 +1638,8 @@ def handle_batch(args: Dict[str, Any]) -> Dict[str, Any]:
         cmd: List[str] = [binary, "--batch", manifest_path]
         if threads is not None:
             cmd.extend(["--threads", str(threads)])
+        if parallel_jobs is not None:
+            cmd.extend(["--jobs", str(parallel_jobs)])
 
         proc = run_ratshade(cmd)
 
@@ -876,6 +1678,56 @@ def handle_batch(args: Dict[str, Any]) -> Dict[str, Any]:
 def handle_list_params(args: Dict[str, Any]) -> Dict[str, Any]:
     binary = resolve_ratshade_bin()
     shader = optional_str(args, "shader")
+    eff_shader = shader if shader is not None else "clay"
+
+    req: Dict[str, Any] = {"action": "list_params"}
+    if shader is not None:
+        req["shader"] = shader
+
+    serve_res = _SERVE_WORKER.request(binary, req)
+    if serve_res is not None:
+        resp, worker_pid, captured_stderr = serve_res
+        if resp.get("ok") is True:
+            params_raw = resp.get("params")
+            if not isinstance(params_raw, list):
+                return make_tool_result(
+                    {
+                        "shader": eff_shader,
+                        "params": [],
+                        "exit_code": 1,
+                        "stderr": combine_error_and_stderr(
+                            "invalid 'params' array in --serve-jsonl response",
+                            captured_stderr,
+                        ),
+                        "worker_pid": worker_pid,
+                    },
+                    is_error=True,
+                )
+            return make_tool_result(
+                {
+                    "shader": resp.get("shader", eff_shader),
+                    "params": params_raw,
+                    "exit_code": 0,
+                    "stderr": captured_stderr,
+                    "worker_pid": worker_pid,
+                },
+                is_error=False,
+            )
+
+        err_text = combine_error_and_stderr(
+            str(resp.get("error", "list_params failed")), captured_stderr
+        )
+        return make_tool_result(
+            {
+                "shader": eff_shader,
+                "params": [],
+                "exit_code": 1,
+                "stderr": err_text,
+                "worker_pid": worker_pid,
+            },
+            is_error=True,
+        )
+
     cmd: List[str] = [binary, "--list-params"]
     if shader is not None:
         cmd.extend(["-s", shader])
@@ -902,10 +1754,11 @@ def handle_list_params(args: Dict[str, Any]) -> Dict[str, Any]:
 
     is_error = proc.returncode != 0 or bool(parse_errors)
     payload: Dict[str, Any] = {
-        "shader": shader if shader is not None else "clay",
+        "shader": eff_shader,
         "params": params_list,
         "exit_code": proc.returncode,
         "stderr": proc.stderr,
+        "worker_pid": None,
     }
     if parse_errors:
         payload["parse_errors"] = parse_errors
@@ -915,6 +1768,7 @@ def handle_list_params(args: Dict[str, Any]) -> Dict[str, Any]:
 TOOL_HANDLERS = {
     "ratshade_render": handle_render,
     "ratshade_inspect": handle_inspect,
+    "ratshade_list_objects": handle_list_objects,
     "ratshade_diff": handle_diff,
     "ratshade_batch": handle_batch,
     "ratshade_list_params": handle_list_params,
@@ -1025,6 +1879,8 @@ def main() -> int:
                 write_response(resp)
     except BrokenPipeError:
         return 0
+    finally:
+        _SERVE_WORKER.close()
     return 0
 
 

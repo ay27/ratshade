@@ -5,16 +5,19 @@ use mesh_io::{AlphaMode, Material, Mesh, MeshStats, Vec2, Vec3};
 use shader_dsl::{FragCtx, Program, eval_vm};
 use std::thread;
 
-use crate::camera::{Camera, RenderConfig, ViewLayout, auto_frame_camera_with_up};
+use crate::camera::{
+    Camera, RenderConfig, ViewLayout, auto_frame_camera_with_up, auto_frame_ortho_camera_with_up,
+};
 use crate::math::{
     SQRT_3, Vec4, f32_add, f32_clamp, f32_ge, f32_gt, f32_le, f32_lt, f32_max, f32_min, f32_mul,
-    f32_sub, f32_to_u8_color, f32_to_usize_sat, mat4_look_at, mat4_mul, mat4_mul_vec4,
-    mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_add, vec3_cross,
-    vec3_dot, vec3_is_finite, vec3_len, vec3_len_sq, vec3_normalize_or, vec3_scale, vec3_sub,
+    f32_neg, f32_sub, f32_to_u8_color, f32_to_usize_sat, mat4_look_at, mat4_mul, mat4_mul_vec4,
+    mat4_ortho, mat4_perspective, safe_ceil, safe_div, safe_floor, usize_to_f32, vec3, vec3_add,
+    vec3_cross, vec3_dot, vec3_is_finite, vec3_len, vec3_len_sq, vec3_normalize_or, vec3_scale,
+    vec3_sub,
 };
 use crate::ssao::{apply_ssao, clamp_ssao_strength};
 use crate::texture::{
-    linear_to_srgb_u8, sample_texture_rgba, srgb_f32_to_linear, srgb_u8_to_linear,
+    linear_to_srgb_u8, sample_texture_rgba, srgb_f32_to_linear, srgb_u8_to_linear, u8_to_linear,
 };
 
 const EDGE_EPS: f32 = -1.0e-6;
@@ -36,6 +39,19 @@ pub struct Framebuffer {
     pub pixels: Vec<u8>,
 }
 
+#[derive(Drop)]
+pub(crate) struct RenderedFrameRgba {
+    pub fb: RgbaFramebuffer,
+    pub depths: Vec<f32>,
+}
+
+#[derive(Drop)]
+pub struct RgbaFramebuffer {
+    pub width: usize,
+    pub height: usize,
+    pub pixels: Vec<u8>,
+}
+
 #[derive(Clone, Copy, Drop)]
 struct PreparedTri {
     p0: Vec3,
@@ -52,6 +68,7 @@ struct PreparedTri {
     t2: Vec3,
     tangent_sign: f32,
     material_id: usize,
+    island_id: usize,
     face_normal: Vec3,
     view_face_normal: Vec3,
     sx0: f32,
@@ -60,13 +77,19 @@ struct PreparedTri {
     sy1: f32,
     sx2: f32,
     sy2: f32,
+    e0_dx: f32,
+    e1_dx: f32,
+    e2_dx: f32,
     inv_w0: f32,
     inv_w1: f32,
     inv_w2: f32,
     w0: f32,
     w1: f32,
     w2: f32,
-    area: f32,
+    z0: f32,
+    z1: f32,
+    z2: f32,
+    inv_area: f32,
     front_facing: bool,
     face_id: usize,
     tri_quality: f32,
@@ -86,6 +109,7 @@ struct PreparedScene {
     tile_size: usize,
     tiles_x: usize,
     tiles_y: usize,
+    ortho: bool,
     camera_eye: Vec3,
     cam_right: Vec3,
     cam_up: Vec3,
@@ -344,6 +368,11 @@ pub(crate) fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
 }
 
 #[inline]
+pub(crate) fn checked_rgba_len(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height).and_then(|px| px.checked_mul(4))
+}
+
+#[inline]
 fn lerp_bg_channel(top: u8, bot: u8, y: usize, denom: usize) -> u8 {
     if top == bot || y == 0 || denom == 0 {
         return top;
@@ -432,7 +461,53 @@ pub(crate) fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8)
     }
 }
 
-pub(crate) fn fill_framebuffer_gradient(
+pub(crate) fn fill_rgba_framebuffer(
+    width: usize,
+    height: usize,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> RgbaFramebuffer
+    ensures valid { specs.valid_rgba_fb result }
+{
+    let pixel_count = match width.checked_mul(height) {
+        Some(n) => n,
+        None => {
+            return RgbaFramebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let byte_len = match pixel_count.checked_mul(4) {
+        Some(n) => n,
+        None => {
+            return RgbaFramebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
+    let mut i: usize = 0;
+    while i < pixel_count {
+        pixels.push(r);
+        pixels.push(g);
+        pixels.push(b);
+        pixels.push(a);
+        i += 1;
+    }
+    RgbaFramebuffer {
+        width,
+        height,
+        pixels,
+    }
+}
+
+pub(crate) fn fill_rgba_framebuffer_gradient(
     width: usize,
     height: usize,
     top_r: u8,
@@ -441,26 +516,30 @@ pub(crate) fn fill_framebuffer_gradient(
     bot_r: u8,
     bot_g: u8,
     bot_b: u8,
-) -> Framebuffer
-    ensures valid { specs.valid_fb result }
+    transparent_bg: bool,
+) -> RgbaFramebuffer
+    ensures valid { specs.valid_rgba_fb result }
 {
+    if transparent_bg {
+        return fill_rgba_framebuffer(width, height, 0, 0, 0, 0);
+    }
     if (top_r == bot_r && top_g == bot_g && top_b == bot_b) || height <= 1 {
-        return fill_framebuffer(width, height, top_r, top_g, top_b);
+        return fill_rgba_framebuffer(width, height, top_r, top_g, top_b, 255);
     }
     let pixel_count = match width.checked_mul(height) {
         Some(n) => n,
         None => {
-            return Framebuffer {
+            return RgbaFramebuffer {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
             };
         }
     };
-    let byte_len = match pixel_count.checked_mul(3) {
+    let byte_len = match pixel_count.checked_mul(4) {
         Some(n) => n,
         None => {
-            return Framebuffer {
+            return RgbaFramebuffer {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
@@ -476,6 +555,7 @@ pub(crate) fn fill_framebuffer_gradient(
         pixels.push(row_rgb.0);
         pixels.push(row_rgb.1);
         pixels.push(row_rgb.2);
+        pixels.push(255);
         x = x.saturating_add(1);
         if x >= width {
             x = 0;
@@ -486,14 +566,124 @@ pub(crate) fn fill_framebuffer_gradient(
         }
         i += 1;
     }
-    Framebuffer {
+    RgbaFramebuffer {
         width,
         height,
         pixels,
     }
 }
 
-fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> PreparedScene {
+pub(crate) fn rgba_to_rgb(src: &RgbaFramebuffer) -> Framebuffer
+    requires valid_in { specs.valid_rgba_fb src.now }
+    ensures valid_out { specs.valid_fb result }
+{
+    let pixel_count = match src.width.checked_mul(src.height) {
+        Some(n) => n,
+        None => {
+            return Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let rgb_len = match pixel_count.checked_mul(3) {
+        Some(n) => n,
+        None => {
+            return Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let mut pixels: Vec<u8> = Vec::with_capacity(rgb_len);
+    let mut i: usize = 0;
+    while i < pixel_count {
+        let (r, g, b) = match i.checked_mul(4) {
+            Some(base) => match base.checked_add(2) {
+                Some(end) if end < src.pixels.len() => (
+                    src.pixels[base],
+                    src.pixels[base + 1],
+                    src.pixels[base + 2],
+                ),
+                _ => (0, 0, 0),
+            },
+            None => (0, 0, 0),
+        };
+        pixels.push(r);
+        pixels.push(g);
+        pixels.push(b);
+        i += 1;
+    }
+    Framebuffer {
+        width: src.width,
+        height: src.height,
+        pixels,
+    }
+}
+
+fn compute_uv_ortho_bounds(mesh: &Mesh, aspect: f32) -> (f32, f32, f32, f32) {
+    let mut min_u: f32 = 0.0;
+    let mut max_u: f32 = 1.0;
+    let mut min_y: f32 = 0.0;
+    let mut max_y: f32 = 1.0;
+
+    let vlen = mesh.positions.len();
+    let mut ti: usize = 0;
+    while ti < mesh.triangles.len() {
+        let tri = mesh.triangles[ti];
+        if tri.i0 < vlen && tri.i1 < vlen && tri.i2 < vlen {
+            let uvs = [tri.uv0, tri.uv1, tri.uv2];
+            let mut k: usize = 0;
+            while k < 3 {
+                let uv = uvs[k];
+                if uv.u.is_finite() && uv.v.is_finite() {
+                    let cu = f32_clamp(uv.u, -1.0, 2.0);
+                    let cy = f32_clamp(f32_sub(1.0, uv.v), -1.0, 2.0);
+                    min_u = f32_min(min_u, cu);
+                    max_u = f32_max(max_u, cu);
+                    min_y = f32_min(min_y, cy);
+                    max_y = f32_max(max_y, cy);
+                }
+                k += 1;
+            }
+        }
+        ti += 1;
+    }
+
+    let raw_w = f32_max(f32_sub(max_u, min_u), 1.0);
+    let raw_h = f32_max(f32_sub(max_y, min_y), 1.0);
+    let pad_u = f32_mul(raw_w, 0.05);
+    let pad_y = f32_mul(raw_h, 0.05);
+    let span_w = f32_add(raw_w, f32_mul(pad_u, 2.0));
+    let span_h = f32_add(raw_h, f32_mul(pad_y, 2.0));
+    let cx = f32_mul(f32_add(min_u, max_u), 0.5);
+    let cy = f32_mul(f32_add(min_y, max_y), 0.5);
+
+    let safe_aspect = f32_clamp(if aspect.is_finite() { aspect } else { 1.0 }, 0.01, 100.0);
+    let (half_w, half_h) = if f32_gt(safe_div(span_w, span_h), safe_aspect) {
+        let hw = f32_mul(span_w, 0.5);
+        (hw, f32_max(safe_div(hw, safe_aspect), 1.0e-4))
+    } else {
+        let hh = f32_mul(span_h, 0.5);
+        (f32_max(f32_mul(hh, safe_aspect), 1.0e-4), hh)
+    };
+
+    (
+        f32_sub(cx, half_w),
+        f32_add(cx, half_w),
+        f32_sub(cy, half_h),
+        f32_add(cy, half_h),
+    )
+}
+
+fn prepare_scene(
+    mesh: &Mesh,
+    program: &Program,
+    camera: &Camera,
+    config: &RenderConfig,
+) -> PreparedScene {
     let width = config.width;
     let height = config.height;
     let ssaa: usize = if config.ssaa >= 2 { 2 } else { 1 };
@@ -511,17 +701,46 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
         bi += 1;
     }
 
-    let safe_near = f32_max(if camera.near.is_finite() { camera.near } else { 0.01 }, 1.0e-4);
-    let safe_far = f32_max(
-        if camera.far.is_finite() { camera.far } else { 100.0 },
-        f32_add(safe_near, 1.0e-3),
-    );
+    let is_uv_layout = match config.layout {
+        ViewLayout::UvLayout => true,
+        _ => false,
+    };
+    let is_ortho = camera.ortho || is_uv_layout;
+    let uses_front_facing = program.uses_front_facing();
+
     let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
-    let view = mat4_look_at(camera.eye, camera.target, camera.up);
+    let (safe_near, safe_far, camera_eye, view, proj) = if is_uv_layout {
+        let (uv_l, uv_r, uv_b, uv_t) = compute_uv_ortho_bounds(mesh, aspect);
+        let eye = vec3(0.0, 0.0, 1.0);
+        let v = mat4_look_at(eye, vec3(0.0, 0.0, 0.0), vec3(0.0, 1.0, 0.0));
+        let p = mat4_ortho(uv_l, uv_r, uv_b, uv_t, 0.1, 2.0);
+        (0.1, 2.0, eye, v, p)
+    } else {
+        let near = f32_max(if camera.near.is_finite() { camera.near } else { 0.01 }, 1.0e-4);
+        let far = f32_max(
+            if camera.far.is_finite() { camera.far } else { 100.0 },
+            f32_add(near, 1.0e-3),
+        );
+        let v = mat4_look_at(camera.eye, camera.target, camera.up);
+        let p = if is_ortho {
+            let half_h = f32_max(
+                if camera.ortho_half_height.is_finite() {
+                    camera.ortho_half_height
+                } else {
+                    1.0
+                },
+                1.0e-4,
+            );
+            let half_w = f32_max(f32_mul(half_h, aspect), 1.0e-4);
+            mat4_ortho(f32_neg(half_w), half_w, f32_neg(half_h), half_h, near, far)
+        } else {
+            mat4_perspective(camera.fov_y_deg, aspect, near, far)
+        };
+        (near, far, camera.eye, v, p)
+    };
     let cam_right = vec3(view.m[0], view.m[1], view.m[2]);
     let cam_up = vec3(view.m[4], view.m[5], view.m[6]);
     let cam_back = vec3(view.m[8], view.m[9], view.m[10]);
-    let proj = mat4_perspective(camera.fov_y_deg, aspect, safe_near, safe_far);
     let vp = mat4_mul(&proj, &view);
 
     let ss_w = width.saturating_mul(ssaa);
@@ -542,7 +761,8 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             tile_size,
             tiles_x,
             tiles_y,
-            camera_eye: camera.eye,
+            ortho: is_ortho,
+            camera_eye,
             cam_right,
             cam_up,
             cam_back,
@@ -553,6 +773,12 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             blend_tile_bins,
         };
     }
+
+    let islands = if program.uses_island_id() {
+        mesh_io::compute_triangle_islands(mesh)
+    } else {
+        Vec::new()
+    };
 
     let max_ss_x = ss_w - 1;
     let max_ss_y = ss_h - 1;
@@ -572,26 +798,29 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             continue;
         }
 
-        let cross = vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0));
-        let area2_3d = vec3_len(cross);
-        if !area2_3d.is_finite() || f32_le(area2_3d, 1.0e-12) {
-            ti += 1;
-            continue;
-        }
-        let face_normal = vec3_normalize_or(cross, vec3(0.0, 1.0, 0.0));
-        let view_face_normal = vec3_normalize_or(
-            vec3(
-                vec3_dot(face_normal, cam_right),
-                vec3_dot(face_normal, cam_up),
-                vec3_dot(face_normal, cam_back),
-            ),
-            vec3(0.0, 0.0, 1.0),
-        );
-        let tri_quality = compute_tri_quality(p0, p1, p2, area2_3d);
-
-        let c0 = mat4_mul_vec4(&vp, Vec4 { x: p0.x, y: p0.y, z: p0.z, w: 1.0 });
-        let c1 = mat4_mul_vec4(&vp, Vec4 { x: p1.x, y: p1.y, z: p1.z, w: 1.0 });
-        let c2 = mat4_mul_vec4(&vp, Vec4 { x: p2.x, y: p2.y, z: p2.z, w: 1.0 });
+        let (c0, c1, c2) = if is_uv_layout {
+            if !tri.uv0.u.is_finite()
+                || !tri.uv0.v.is_finite()
+                || !tri.uv1.u.is_finite()
+                || !tri.uv1.v.is_finite()
+                || !tri.uv2.u.is_finite()
+                || !tri.uv2.v.is_finite()
+            {
+                ti += 1;
+                continue;
+            }
+            (
+                mat4_mul_vec4(&vp, Vec4 { x: tri.uv0.u, y: f32_sub(1.0, tri.uv0.v), z: 0.0, w: 1.0 }),
+                mat4_mul_vec4(&vp, Vec4 { x: tri.uv1.u, y: f32_sub(1.0, tri.uv1.v), z: 0.0, w: 1.0 }),
+                mat4_mul_vec4(&vp, Vec4 { x: tri.uv2.u, y: f32_sub(1.0, tri.uv2.v), z: 0.0, w: 1.0 }),
+            )
+        } else {
+            (
+                mat4_mul_vec4(&vp, Vec4 { x: p0.x, y: p0.y, z: p0.z, w: 1.0 }),
+                mat4_mul_vec4(&vp, Vec4 { x: p1.x, y: p1.y, z: p1.z, w: 1.0 }),
+                mat4_mul_vec4(&vp, Vec4 { x: p2.x, y: p2.y, z: p2.z, w: 1.0 }),
+            )
+        };
 
         if !c0.w.is_finite()
             || !c1.w.is_finite()
@@ -604,9 +833,11 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             continue;
         }
 
-        let inv_w0 = safe_div(1.0, c0.w);
-        let inv_w1 = safe_div(1.0, c1.w);
-        let inv_w2 = safe_div(1.0, c2.w);
+        let (inv_w0, inv_w1, inv_w2) = if is_ortho {
+            (1.0, 1.0, 1.0)
+        } else {
+            (safe_div(1.0, c0.w), safe_div(1.0, c1.w), safe_div(1.0, c2.w))
+        };
 
         let ndc_x0 = f32_mul(c0.x, inv_w0);
         let ndc_y0 = f32_mul(c0.y, inv_w0);
@@ -652,8 +883,11 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             ti += 1;
             continue;
         }
-        // With Y flipped downward, CCW front-facing triangles have negative signed area.
-        let front_facing = f32_lt(area, 0.0);
+        let inv_area = safe_div(1.0, area);
+        if !inv_area.is_finite() || inv_area == 0.0 {
+            ti += 1;
+            continue;
+        }
 
         let min_sx = f32_min(f32_min(sx0, sx1), sx2);
         let max_sx = f32_max(f32_max(sx0, sx1), sx2);
@@ -680,6 +914,60 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             ti += 1;
             continue;
         }
+
+        // With Y flipped downward, CCW front-facing triangles have negative signed area.
+        // In UvLayout, mirrored islands remain visible and front_facing is forced true.
+        let front_facing = if is_uv_layout { true } else { f32_lt(area, 0.0) };
+
+        let mat_opt: Option<&Material> = if tri.material_id < mesh.materials.len() {
+            Some(&mesh.materials[tri.material_id])
+        } else {
+            None
+        };
+        let is_blend = match mat_opt {
+            Some(mat) => match mat.alpha_mode {
+                AlphaMode::Blend => true,
+                _ => false,
+            },
+            None => false,
+        };
+        let can_cull_back = if is_uv_layout || uses_front_facing || is_blend {
+            false
+        } else {
+            match mat_opt {
+                Some(mat) => !mat.double_sided,
+                None => false,
+            }
+        };
+        if can_cull_back && !front_facing {
+            ti += 1;
+            continue;
+        }
+
+        let cross = vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0));
+        let area2_3d = vec3_len(cross);
+        if !is_uv_layout && (!area2_3d.is_finite() || f32_le(area2_3d, 1.0e-12)) {
+            ti += 1;
+            continue;
+        }
+        let face_normal = if is_uv_layout && (!area2_3d.is_finite() || f32_le(area2_3d, 1.0e-12)) {
+            vec3(0.0, 0.0, 1.0)
+        } else {
+            vec3_normalize_or(cross, vec3(0.0, 1.0, 0.0))
+        };
+        let view_face_normal = vec3_normalize_or(
+            vec3(
+                vec3_dot(face_normal, cam_right),
+                vec3_dot(face_normal, cam_up),
+                vec3_dot(face_normal, cam_back),
+            ),
+            vec3(0.0, 0.0, 1.0),
+        );
+        let tri_quality = if is_uv_layout && (!area2_3d.is_finite() || f32_le(area2_3d, 1.0e-12)) {
+            0.0
+        } else {
+            compute_tri_quality(p0, p1, p2, area2_3d)
+        };
 
         let n0 = vertex_normal(mesh, tri.i0, face_normal);
         let n1 = vertex_normal(mesh, tri.i1, face_normal);
@@ -712,15 +1000,15 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             (ft, ft, ft, fs)
         };
 
-        let is_blend = if tri.material_id < mesh.materials.len() {
-            match mesh.materials[tri.material_id].alpha_mode {
-                AlphaMode::Blend => true,
-                _ => false,
-            }
+        let sort_depth = if is_ortho {
+            safe_div(f32_add(f32_add(ndc_z0, ndc_z1), ndc_z2), 3.0)
         } else {
-            false
+            safe_div(f32_add(f32_add(c0.w, c1.w), c2.w), 3.0)
         };
-        let sort_depth = safe_div(f32_add(f32_add(c0.w, c1.w), c2.w), 3.0);
+        let island_id = if ti < islands.len() { islands[ti] } else { 0 };
+        let e0_dx = f32_sub(sy1, sy2);
+        let e1_dx = f32_sub(sy2, sy0);
+        let e2_dx = f32_sub(sy0, sy1);
 
         let prepared_idx = tris.len();
         tris.push(PreparedTri {
@@ -738,6 +1026,7 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             t2,
             tangent_sign,
             material_id: tri.material_id,
+            island_id,
             face_normal,
             view_face_normal,
             sx0,
@@ -746,13 +1035,19 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
             sy1,
             sx2,
             sy2,
+            e0_dx,
+            e1_dx,
+            e2_dx,
             inv_w0,
             inv_w1,
             inv_w2,
             w0: c0.w,
             w1: c1.w,
             w2: c2.w,
-            area,
+            z0: ndc_z0,
+            z1: ndc_z1,
+            z2: ndc_z2,
+            inv_area,
             front_facing,
             face_id: ti,
             tri_quality,
@@ -821,7 +1116,8 @@ fn prepare_scene(mesh: &Mesh, camera: &Camera, config: &RenderConfig) -> Prepare
         tile_size,
         tiles_x,
         tiles_y,
-        camera_eye: camera.eye,
+        ortho: is_ortho,
+        camera_eye,
         cam_right,
         cam_up,
         cam_back,
@@ -944,7 +1240,11 @@ fn shade_fragment(
         ),
         tri.view_face_normal,
     );
-    let view_dir = vec3_normalize_or(vec3_sub(scene.camera_eye, pos), vec3(0.0, 0.0, 1.0));
+    let view_dir = if scene.ortho {
+        scene.cam_back
+    } else {
+        vec3_normalize_or(vec3_sub(scene.camera_eye, pos), vec3(0.0, 0.0, 1.0))
+    };
 
     let ctx = FragCtx {
         pos_x: pos.x,
@@ -985,6 +1285,8 @@ fn shade_fragment(
         emissive_g,
         emissive_b,
         has_texture,
+        material_id: usize_to_f32(tri.material_id),
+        island_id: usize_to_f32(tri.island_id),
     };
     let rgb = eval_vm(program, &ctx);
     (rgb.r, rgb.g, rgb.b)
@@ -1031,103 +1333,123 @@ fn rasterize_blend_bin(
         while py < ry1 {
             let ly = py.saturating_sub(ss_y0);
             let sample_y = f32_add(usize_to_f32(py), 0.5);
+            let start_x = f32_add(usize_to_f32(rx0), 0.5);
+            let mut e0 = edge_fn(tri.sx1, tri.sy1, tri.sx2, tri.sy2, start_x, sample_y);
+            let mut e1 = edge_fn(tri.sx2, tri.sy2, tri.sx0, tri.sy0, start_x, sample_y);
+            let mut e2 = edge_fn(tri.sx0, tri.sy0, tri.sx1, tri.sy1, start_x, sample_y);
             let mut px = rx0;
             while px < rx1 {
                 let lx = px.saturating_sub(ss_x0);
-                let sample_x = f32_add(usize_to_f32(px), 0.5);
 
-                let e0 = edge_fn(tri.sx1, tri.sy1, tri.sx2, tri.sy2, sample_x, sample_y);
-                let e1 = edge_fn(tri.sx2, tri.sy2, tri.sx0, tri.sy0, sample_x, sample_y);
-                let e2 = edge_fn(tri.sx0, tri.sy0, tri.sx1, tri.sy1, sample_x, sample_y);
+                let b0 = f32_mul(e0, tri.inv_area);
+                if f32_ge(b0, EDGE_EPS) {
+                    let b1 = f32_mul(e1, tri.inv_area);
+                    if f32_ge(b1, EDGE_EPS) {
+                        let b2 = f32_mul(e2, tri.inv_area);
+                        if f32_ge(b2, EDGE_EPS) {
+                            let cb0 = f32_clamp(b0, 0.0, 1.0);
+                            let cb1 = f32_clamp(b1, 0.0, 1.0);
+                            let cb2 = f32_clamp(b2, 0.0, 1.0);
 
-                let b0 = safe_div(e0, tri.area);
-                let b1 = safe_div(e1, tri.area);
-                let b2 = safe_div(e2, tri.area);
-
-                if f32_ge(b0, EDGE_EPS) && f32_ge(b1, EDGE_EPS) && f32_ge(b2, EDGE_EPS) {
-                    let cb0 = f32_clamp(b0, 0.0, 1.0);
-                    let cb1 = f32_clamp(b1, 0.0, 1.0);
-                    let cb2 = f32_clamp(b2, 0.0, 1.0);
-
-                    let denom = f32_add(
-                        f32_add(f32_mul(cb0, tri.inv_w0), f32_mul(cb1, tri.inv_w1)),
-                        f32_mul(cb2, tri.inv_w2),
-                    );
-                    let (pc0, pc1, pc2, frag_w) = if denom.is_finite() && f32_gt(denom, 1.0e-12) {
-                        (
-                            safe_div(f32_mul(cb0, tri.inv_w0), denom),
-                            safe_div(f32_mul(cb1, tri.inv_w1), denom),
-                            safe_div(f32_mul(cb2, tri.inv_w2), denom),
-                            safe_div(1.0, denom),
-                        )
-                    } else {
-                        let w_aff = f32_add(
-                            f32_add(f32_mul(cb0, tri.w0), f32_mul(cb1, tri.w1)),
-                            f32_mul(cb2, tri.w2),
-                        );
-                        (cb0, cb1, cb2, w_aff)
-                    };
-
-                    let depth = safe_div(f32_sub(frag_w, scene.near), depth_span);
-                    let local_idx_opt = ly.checked_mul(ss_tw).and_then(|r| r.checked_add(lx));
-                    if let Some(local_idx) = local_idx_opt {
-                        if depth.is_finite()
-                            && f32_ge(depth, 0.0)
-                            && f32_le(depth, 1.0)
-                            && local_idx < zbuf.len()
-                            && f32_lt(depth, zbuf[local_idx])
-                        {
-                            let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
-                            let mat_opt: Option<&Material> = if tri.material_id < mesh.materials.len() {
-                                Some(&mesh.materials[tri.material_id])
-                            } else {
-                                None
-                            };
-                            let (albedo_r, albedo_g, albedo_b, alpha, has_texture) = match mat_opt {
-                                Some(mat) => sample_material_albedo(mesh, mat, uv),
-                                None => (0.54, 0.56, 0.59, 1.0, false),
-                            };
-                            let a = f32_clamp(alpha, 0.0, 1.0);
-                            if f32_gt(a, 0.0) {
-                                let (sr_srgb, sg_srgb, sb_srgb) = shade_fragment(
-                                    mesh,
-                                    scene,
-                                    program,
-                                    &tri,
-                                    pc0,
-                                    pc1,
-                                    pc2,
-                                    depth,
-                                    uv,
-                                    mat_opt,
-                                    albedo_r,
-                                    albedo_g,
-                                    albedo_b,
-                                    a,
-                                    has_texture,
+                            let (pc0, pc1, pc2, depth) = if scene.ortho {
+                                let lin_z = f32_add(
+                                    f32_add(f32_mul(cb0, tri.z0), f32_mul(cb1, tri.z1)),
+                                    f32_mul(cb2, tri.z2),
                                 );
-                                if let Some(base) = local_idx.checked_mul(3) {
-                                    if let Some(base_end) = base.checked_add(2) {
-                                        if base_end < color.len() {
-                                            let inv_a = f32_sub(1.0, a);
-                                            let sr = srgb_f32_to_linear(sr_srgb);
-                                            let sg = srgb_f32_to_linear(sg_srgb);
-                                            let sb = srgb_f32_to_linear(sb_srgb);
-                                            let dr = srgb_u8_to_linear(color[base]);
-                                            let dg = srgb_u8_to_linear(color[base + 1]);
-                                            let db = srgb_u8_to_linear(color[base + 2]);
-                                            color[base] = linear_to_srgb_u8(f32_add(
-                                                f32_mul(sr, a),
-                                                f32_mul(dr, inv_a),
-                                            ));
-                                            color[base + 1] = linear_to_srgb_u8(f32_add(
-                                                f32_mul(sg, a),
-                                                f32_mul(dg, inv_a),
-                                            ));
-                                            color[base + 2] = linear_to_srgb_u8(f32_add(
-                                                f32_mul(sb, a),
-                                                f32_mul(db, inv_a),
-                                            ));
+                                (cb0, cb1, cb2, lin_z)
+                            } else {
+                                let denom = f32_add(
+                                    f32_add(f32_mul(cb0, tri.inv_w0), f32_mul(cb1, tri.inv_w1)),
+                                    f32_mul(cb2, tri.inv_w2),
+                                );
+                                let (p0_c, p1_c, p2_c, frag_w) =
+                                    if denom.is_finite() && f32_gt(denom, 1.0e-12) {
+                                        (
+                                            safe_div(f32_mul(cb0, tri.inv_w0), denom),
+                                            safe_div(f32_mul(cb1, tri.inv_w1), denom),
+                                            safe_div(f32_mul(cb2, tri.inv_w2), denom),
+                                            safe_div(1.0, denom),
+                                        )
+                                    } else {
+                                        let w_aff = f32_add(
+                                            f32_add(f32_mul(cb0, tri.w0), f32_mul(cb1, tri.w1)),
+                                            f32_mul(cb2, tri.w2),
+                                        );
+                                        (cb0, cb1, cb2, w_aff)
+                                    };
+                                (p0_c, p1_c, p2_c, safe_div(f32_sub(frag_w, scene.near), depth_span))
+                            };
+
+                            let local_idx_opt = ly.checked_mul(ss_tw).and_then(|r| r.checked_add(lx));
+                            if let Some(local_idx) = local_idx_opt {
+                                if depth.is_finite()
+                                    && f32_ge(depth, 0.0)
+                                    && f32_le(depth, 1.0)
+                                    && local_idx < zbuf.len()
+                                    && f32_lt(depth, zbuf[local_idx])
+                                {
+                                    let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
+                                    let mat_opt: Option<&Material> = if tri.material_id < mesh.materials.len() {
+                                        Some(&mesh.materials[tri.material_id])
+                                    } else {
+                                        None
+                                    };
+                                    let (albedo_r, albedo_g, albedo_b, alpha, has_texture) = match mat_opt {
+                                        Some(mat) => sample_material_albedo(mesh, mat, uv),
+                                        None => (0.54, 0.56, 0.59, 1.0, false),
+                                    };
+                                    let a = f32_clamp(alpha, 0.0, 1.0);
+                                    if f32_gt(a, 0.0) {
+                                        let (sr_srgb, sg_srgb, sb_srgb) = shade_fragment(
+                                            mesh,
+                                            scene,
+                                            program,
+                                            &tri,
+                                            pc0,
+                                            pc1,
+                                            pc2,
+                                            depth,
+                                            uv,
+                                            mat_opt,
+                                            albedo_r,
+                                            albedo_g,
+                                            albedo_b,
+                                            a,
+                                            has_texture,
+                                        );
+                                        if let Some(base) = local_idx.checked_mul(4) {
+                                            if let Some(base_end) = base.checked_add(3) {
+                                                if base_end < color.len() {
+                                                    let inv_a = f32_sub(1.0, a);
+                                                    let dst_a = u8_to_linear(color[base + 3]);
+                                                    let dst_w = f32_mul(dst_a, inv_a);
+                                                    let out_a = f32_clamp(f32_add(a, dst_w), 0.0, 1.0);
+                                                    if f32_gt(out_a, 1.0e-6) {
+                                                        let sr = srgb_f32_to_linear(sr_srgb);
+                                                        let sg = srgb_f32_to_linear(sg_srgb);
+                                                        let sb = srgb_f32_to_linear(sb_srgb);
+                                                        let dr = srgb_u8_to_linear(color[base]);
+                                                        let dg = srgb_u8_to_linear(color[base + 1]);
+                                                        let db = srgb_u8_to_linear(color[base + 2]);
+                                                        let or_lin = safe_div(
+                                                            f32_add(f32_mul(sr, a), f32_mul(dr, dst_w)),
+                                                            out_a,
+                                                        );
+                                                        let og_lin = safe_div(
+                                                            f32_add(f32_mul(sg, a), f32_mul(dg, dst_w)),
+                                                            out_a,
+                                                        );
+                                                        let ob_lin = safe_div(
+                                                            f32_add(f32_mul(sb, a), f32_mul(db, dst_w)),
+                                                            out_a,
+                                                        );
+                                                        color[base] = linear_to_srgb_u8(or_lin);
+                                                        color[base + 1] = linear_to_srgb_u8(og_lin);
+                                                        color[base + 2] = linear_to_srgb_u8(ob_lin);
+                                                        color[base + 3] = f32_to_u8_color(out_a);
+                                                    }
+                                                }
+                                            }
                                         }
                                     }
                                 }
@@ -1136,6 +1458,9 @@ fn rasterize_blend_bin(
                     }
                 }
 
+                e0 = f32_add(e0, tri.e0_dx);
+                e1 = f32_add(e1, tri.e1_dx);
+                e2 = f32_add(e2, tri.e2_dx);
                 px += 1;
             }
             py += 1;
@@ -1250,7 +1575,7 @@ fn rasterize_tile(
         Some(v) => v,
         None => return empty_tile_output(),
     };
-    let ss_bytes = match ss_count.checked_mul(3) {
+    let ss_bytes = match ss_count.checked_mul(4) {
         Some(v) => v,
         None => return empty_tile_output(),
     };
@@ -1258,26 +1583,32 @@ fn rasterize_tile(
     let mut color: Vec<u8> = Vec::with_capacity(ss_bytes);
     let mut bg_x: usize = 0;
     let mut bg_y: usize = 0;
-    let mut bg_rgb = bg_color_at_row(
-        y0,
-        scene.height,
-        config.bg_r,
-        config.bg_g,
-        config.bg_b,
-        config.bg_bottom_r,
-        config.bg_bottom_g,
-        config.bg_bottom_b,
-    );
+    let mut bg_rgb = if config.transparent_bg {
+        (0, 0, 0)
+    } else {
+        bg_color_at_row(
+            y0,
+            scene.height,
+            config.bg_r,
+            config.bg_g,
+            config.bg_b,
+            config.bg_bottom_r,
+            config.bg_bottom_g,
+            config.bg_bottom_b,
+        )
+    };
+    let bg_a: u8 = if config.transparent_bg { 0 } else { 255 };
     let mut ci: usize = 0;
     while ci < ss_count {
         color.push(bg_rgb.0);
         color.push(bg_rgb.1);
         color.push(bg_rgb.2);
+        color.push(bg_a);
         bg_x = bg_x.saturating_add(1);
         if bg_x >= ss_tw {
             bg_x = 0;
             bg_y = bg_y.saturating_add(1);
-            if bg_y < ss_th {
+            if bg_y < ss_th && !config.transparent_bg {
                 let row_off = if ssaa > 0 { bg_y / ssaa } else { 0 };
                 bg_rgb = bg_color_at_row(
                     y0.saturating_add(row_off),
@@ -1324,100 +1655,110 @@ fn rasterize_tile(
         while py < ry1 {
             let ly = py - ss_y0;
             let sample_y = f32_add(usize_to_f32(py), 0.5);
+            let start_x = f32_add(usize_to_f32(rx0), 0.5);
+            let mut e0 = edge_fn(tri.sx1, tri.sy1, tri.sx2, tri.sy2, start_x, sample_y);
+            let mut e1 = edge_fn(tri.sx2, tri.sy2, tri.sx0, tri.sy0, start_x, sample_y);
+            let mut e2 = edge_fn(tri.sx0, tri.sy0, tri.sx1, tri.sy1, start_x, sample_y);
             let mut px = rx0;
             while px < rx1 {
                 let lx = px - ss_x0;
-                let sample_x = f32_add(usize_to_f32(px), 0.5);
 
-                let e0 = edge_fn(tri.sx1, tri.sy1, tri.sx2, tri.sy2, sample_x, sample_y);
-                let e1 = edge_fn(tri.sx2, tri.sy2, tri.sx0, tri.sy0, sample_x, sample_y);
-                let e2 = edge_fn(tri.sx0, tri.sy0, tri.sx1, tri.sy1, sample_x, sample_y);
+                let b0 = f32_mul(e0, tri.inv_area);
+                if f32_ge(b0, EDGE_EPS) {
+                    let b1 = f32_mul(e1, tri.inv_area);
+                    if f32_ge(b1, EDGE_EPS) {
+                        let b2 = f32_mul(e2, tri.inv_area);
+                        if f32_ge(b2, EDGE_EPS) {
+                            let cb0 = f32_clamp(b0, 0.0, 1.0);
+                            let cb1 = f32_clamp(b1, 0.0, 1.0);
+                            let cb2 = f32_clamp(b2, 0.0, 1.0);
 
-                let b0 = safe_div(e0, tri.area);
-                let b1 = safe_div(e1, tri.area);
-                let b2 = safe_div(e2, tri.area);
-
-                if f32_ge(b0, EDGE_EPS) && f32_ge(b1, EDGE_EPS) && f32_ge(b2, EDGE_EPS) {
-                    let cb0 = f32_clamp(b0, 0.0, 1.0);
-                    let cb1 = f32_clamp(b1, 0.0, 1.0);
-                    let cb2 = f32_clamp(b2, 0.0, 1.0);
-
-                    let denom = f32_add(
-                        f32_add(f32_mul(cb0, tri.inv_w0), f32_mul(cb1, tri.inv_w1)),
-                        f32_mul(cb2, tri.inv_w2),
-                    );
-                    let (pc0, pc1, pc2, frag_w) = if denom.is_finite() && f32_gt(denom, 1.0e-12) {
-                        (
-                            safe_div(f32_mul(cb0, tri.inv_w0), denom),
-                            safe_div(f32_mul(cb1, tri.inv_w1), denom),
-                            safe_div(f32_mul(cb2, tri.inv_w2), denom),
-                            safe_div(1.0, denom),
-                        )
-                    } else {
-                        let w_aff = f32_add(
-                            f32_add(f32_mul(cb0, tri.w0), f32_mul(cb1, tri.w1)),
-                            f32_mul(cb2, tri.w2),
-                        );
-                        (cb0, cb1, cb2, w_aff)
-                    };
-
-                    let depth = safe_div(f32_sub(frag_w, scene.near), depth_span);
-                    let local_idx_opt = ly.checked_mul(ss_tw).and_then(|r| r.checked_add(lx));
-                    if let Some(local_idx) = local_idx_opt {
-                        if depth.is_finite()
-                            && f32_ge(depth, 0.0)
-                            && f32_le(depth, 1.0)
-                            && local_idx < zbuf.len()
-                            && f32_lt(depth, zbuf[local_idx])
-                        {
-                            let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
-                            let mat_opt: Option<&Material> = if tri.material_id < mesh.materials.len() {
-                                Some(&mesh.materials[tri.material_id])
+                            let (pc0, pc1, pc2, depth) = if scene.ortho {
+                                let lin_z = f32_add(
+                                    f32_add(f32_mul(cb0, tri.z0), f32_mul(cb1, tri.z1)),
+                                    f32_mul(cb2, tri.z2),
+                                );
+                                (cb0, cb1, cb2, lin_z)
                             } else {
-                                None
+                                let denom = f32_add(
+                                    f32_add(f32_mul(cb0, tri.inv_w0), f32_mul(cb1, tri.inv_w1)),
+                                    f32_mul(cb2, tri.inv_w2),
+                                );
+                                let (p0_c, p1_c, p2_c, frag_w) =
+                                    if denom.is_finite() && f32_gt(denom, 1.0e-12) {
+                                        (
+                                            safe_div(f32_mul(cb0, tri.inv_w0), denom),
+                                            safe_div(f32_mul(cb1, tri.inv_w1), denom),
+                                            safe_div(f32_mul(cb2, tri.inv_w2), denom),
+                                            safe_div(1.0, denom),
+                                        )
+                                    } else {
+                                        let w_aff = f32_add(
+                                            f32_add(f32_mul(cb0, tri.w0), f32_mul(cb1, tri.w1)),
+                                            f32_mul(cb2, tri.w2),
+                                        );
+                                        (cb0, cb1, cb2, w_aff)
+                                    };
+                                (p0_c, p1_c, p2_c, safe_div(f32_sub(frag_w, scene.near), depth_span))
                             };
 
-                            let (albedo_r, albedo_g, albedo_b, alpha, has_texture) = match mat_opt {
-                                Some(mat) => sample_material_albedo(mesh, mat, uv),
-                                None => (0.54, 0.56, 0.59, 1.0, false),
-                            };
+                            let local_idx_opt = ly.checked_mul(ss_tw).and_then(|r| r.checked_add(lx));
+                            if let Some(local_idx) = local_idx_opt {
+                                if depth.is_finite()
+                                    && f32_ge(depth, 0.0)
+                                    && f32_le(depth, 1.0)
+                                    && local_idx < zbuf.len()
+                                    && f32_lt(depth, zbuf[local_idx])
+                                {
+                                    let uv = interp_vec2(tri.uv0, tri.uv1, tri.uv2, pc0, pc1, pc2);
+                                    let mat_opt: Option<&Material> = if tri.material_id < mesh.materials.len() {
+                                        Some(&mesh.materials[tri.material_id])
+                                    } else {
+                                        None
+                                    };
 
-                            if let Some(mat) = mat_opt {
-                                match mat.alpha_mode {
-                                    AlphaMode::Mask => {
-                                        if f32_lt(alpha, mat.alpha_cutoff) {
-                                            px += 1;
-                                            continue;
+                                    let (albedo_r, albedo_g, albedo_b, alpha, has_texture) = match mat_opt {
+                                        Some(mat) => sample_material_albedo(mesh, mat, uv),
+                                        None => (0.54, 0.56, 0.59, 1.0, false),
+                                    };
+
+                                    let masked = match mat_opt {
+                                        Some(mat) => match mat.alpha_mode {
+                                            AlphaMode::Mask => f32_lt(alpha, mat.alpha_cutoff),
+                                            _ => false,
+                                        },
+                                        None => false,
+                                    };
+
+                                    if !masked {
+                                        zbuf[local_idx] = depth;
+                                        let (r, g, b) = shade_fragment(
+                                            mesh,
+                                            scene,
+                                            program,
+                                            &tri,
+                                            pc0,
+                                            pc1,
+                                            pc2,
+                                            depth,
+                                            uv,
+                                            mat_opt,
+                                            albedo_r,
+                                            albedo_g,
+                                            albedo_b,
+                                            alpha,
+                                            has_texture,
+                                        );
+                                        if let Some(base) = local_idx.checked_mul(4) {
+                                            if let Some(base_end) = base.checked_add(3) {
+                                                if base_end < color.len() {
+                                                    color[base] = f32_to_u8_color(r);
+                                                    color[base + 1] = f32_to_u8_color(g);
+                                                    color[base + 2] = f32_to_u8_color(b);
+                                                    color[base + 3] = 255;
+                                                }
+                                            }
                                         }
-                                    }
-                                    _ => {}
-                                }
-                            }
-
-                            zbuf[local_idx] = depth;
-                            let (r, g, b) = shade_fragment(
-                                mesh,
-                                scene,
-                                program,
-                                &tri,
-                                pc0,
-                                pc1,
-                                pc2,
-                                depth,
-                                uv,
-                                mat_opt,
-                                albedo_r,
-                                albedo_g,
-                                albedo_b,
-                                alpha,
-                                has_texture,
-                            );
-                            if let Some(base) = local_idx.checked_mul(3) {
-                                if let Some(base_end) = base.checked_add(2) {
-                                    if base_end < color.len() {
-                                        color[base] = f32_to_u8_color(r);
-                                        color[base + 1] = f32_to_u8_color(g);
-                                        color[base + 2] = f32_to_u8_color(b);
                                     }
                                 }
                             }
@@ -1425,6 +1766,9 @@ fn rasterize_tile(
                     }
                 }
 
+                e0 = f32_add(e0, tri.e0_dx);
+                e1 = f32_add(e1, tri.e1_dx);
+                e2 = f32_add(e2, tri.e2_dx);
                 px += 1;
             }
             py += 1;
@@ -1463,20 +1807,24 @@ fn rasterize_tile(
         Vec::new()
     };
 
-    let out_bytes = tw.saturating_mul(th).saturating_mul(3);
+    let out_bytes = tw.saturating_mul(th).saturating_mul(4);
     let mut downsampled: Vec<u8> = Vec::with_capacity(out_bytes);
     let mut oy: usize = 0;
     while oy < th {
-        let out_bg = bg_color_at_row(
-            y0.saturating_add(oy),
-            scene.height,
-            config.bg_r,
-            config.bg_g,
-            config.bg_b,
-            config.bg_bottom_r,
-            config.bg_bottom_g,
-            config.bg_bottom_b,
-        );
+        let out_bg = if config.transparent_bg {
+            (0, 0, 0)
+        } else {
+            bg_color_at_row(
+                y0.saturating_add(oy),
+                scene.height,
+                config.bg_r,
+                config.bg_g,
+                config.bg_b,
+                config.bg_bottom_r,
+                config.bg_bottom_g,
+                config.bg_bottom_b,
+            )
+        };
         let sy_a = match oy.checked_mul(2) {
             Some(v) => v,
             None => return empty_tile_output(),
@@ -1495,49 +1843,92 @@ fn rasterize_tile(
                 Some(v) => v,
                 None => return empty_tile_output(),
             };
-            let i0_opt = sy_a.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_a)).and_then(|p| p.checked_mul(3));
-            let i1_opt = sy_a.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_b)).and_then(|p| p.checked_mul(3));
-            let i2_opt = sy_b.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_a)).and_then(|p| p.checked_mul(3));
-            let i3_opt = sy_b.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_b)).and_then(|p| p.checked_mul(3));
+            let i0_opt = sy_a.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_a)).and_then(|p| p.checked_mul(4));
+            let i1_opt = sy_a.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_b)).and_then(|p| p.checked_mul(4));
+            let i2_opt = sy_b.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_a)).and_then(|p| p.checked_mul(4));
+            let i3_opt = sy_b.checked_mul(ss_tw).and_then(|r| r.checked_add(sx_b)).and_then(|p| p.checked_mul(4));
             if let (Some(i0), Some(i1), Some(i2), Some(i3)) = (i0_opt, i1_opt, i2_opt, i3_opt) {
-                let e0 = i0.checked_add(2);
-                let e1 = i1.checked_add(2);
-                let e2 = i2.checked_add(2);
-                let e3 = i3.checked_add(2);
+                let e0 = i0.checked_add(3);
+                let e1 = i1.checked_add(3);
+                let e2 = i2.checked_add(3);
+                let e3 = i3.checked_add(3);
                 if let (Some(end0), Some(end1), Some(end2), Some(end3)) = (e0, e1, e2, e3) {
                     if end0 < color.len() && end1 < color.len() && end2 < color.len() && end3 < color.len() {
-                        let r_sum = (color[i0] as u32)
-                            + (color[i1] as u32)
-                            + (color[i2] as u32)
-                            + (color[i3] as u32)
-                            + 2;
-                        let g_sum = (color[i0 + 1] as u32)
-                            + (color[i1 + 1] as u32)
-                            + (color[i2 + 1] as u32)
-                            + (color[i3 + 1] as u32)
-                            + 2;
-                        let b_sum = (color[i0 + 2] as u32)
-                            + (color[i1 + 2] as u32)
-                            + (color[i2 + 2] as u32)
-                            + (color[i3 + 2] as u32)
-                            + 2;
-                        downsampled.push((r_sum / 4) as u8);
-                        downsampled.push((g_sum / 4) as u8);
-                        downsampled.push((b_sum / 4) as u8);
+                        let a0 = color[i0 + 3] as u32;
+                        let a1 = color[i1 + 3] as u32;
+                        let a2 = color[i2 + 3] as u32;
+                        let a3 = color[i3 + 3] as u32;
+                        if a0 == 255 && a1 == 255 && a2 == 255 && a3 == 255 {
+                            let r_sum = (color[i0] as u32)
+                                + (color[i1] as u32)
+                                + (color[i2] as u32)
+                                + (color[i3] as u32)
+                                + 2;
+                            let g_sum = (color[i0 + 1] as u32)
+                                + (color[i1 + 1] as u32)
+                                + (color[i2 + 1] as u32)
+                                + (color[i3 + 1] as u32)
+                                + 2;
+                            let b_sum = (color[i0 + 2] as u32)
+                                + (color[i1 + 2] as u32)
+                                + (color[i2 + 2] as u32)
+                                + (color[i3 + 2] as u32)
+                                + 2;
+                            downsampled.push((r_sum / 4) as u8);
+                            downsampled.push((g_sum / 4) as u8);
+                            downsampled.push((b_sum / 4) as u8);
+                            downsampled.push(255);
+                        } else {
+                            let a_sum = a0 + a1 + a2 + a3;
+                            if a_sum == 0 {
+                                downsampled.push(0);
+                                downsampled.push(0);
+                                downsampled.push(0);
+                                downsampled.push(0);
+                            } else {
+                                let half_a = a_sum / 2;
+                                let r_sum = (color[i0] as u32) * a0
+                                    + (color[i1] as u32) * a1
+                                    + (color[i2] as u32) * a2
+                                    + (color[i3] as u32) * a3
+                                    + half_a;
+                                let g_sum = (color[i0 + 1] as u32) * a0
+                                    + (color[i1 + 1] as u32) * a1
+                                    + (color[i2 + 1] as u32) * a2
+                                    + (color[i3 + 1] as u32) * a3
+                                    + half_a;
+                                let b_sum = (color[i0 + 2] as u32) * a0
+                                    + (color[i1 + 2] as u32) * a1
+                                    + (color[i2 + 2] as u32) * a2
+                                    + (color[i3 + 2] as u32) * a3
+                                    + half_a;
+                                let r_q = r_sum / a_sum;
+                                let g_q = g_sum / a_sum;
+                                let b_q = b_sum / a_sum;
+                                let a_q = (a_sum + 2) / 4;
+                                downsampled.push(if r_q > 255 { 255 } else { r_q as u8 });
+                                downsampled.push(if g_q > 255 { 255 } else { g_q as u8 });
+                                downsampled.push(if b_q > 255 { 255 } else { b_q as u8 });
+                                downsampled.push(if a_q > 255 { 255 } else { a_q as u8 });
+                            }
+                        }
                     } else {
                         downsampled.push(out_bg.0);
                         downsampled.push(out_bg.1);
                         downsampled.push(out_bg.2);
+                        downsampled.push(bg_a);
                     }
                 } else {
                     downsampled.push(out_bg.0);
                     downsampled.push(out_bg.1);
                     downsampled.push(out_bg.2);
+                    downsampled.push(bg_a);
                 }
             } else {
                 downsampled.push(out_bg.0);
                 downsampled.push(out_bg.1);
                 downsampled.push(out_bg.2);
+                downsampled.push(bg_a);
             }
             ox += 1;
         }
@@ -1615,8 +2006,8 @@ fn render_tile_range(
     left_out
 }
 
-fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput)
-    requires valid_in { specs.valid_fb fb.old }
+fn blit_tile_rgba(fb: &mut RgbaFramebuffer, tile: &TileOutput)
+    requires valid_in { specs.valid_rgba_fb fb.old }
     ensures valid_out { (fb.new.width ≡ fb.old.width) × (fb.new.height ≡ fb.old.height) × (length fb.new.pixels ≡ length fb.old.pixels) }
 {
     let mut ly: usize = 0;
@@ -1627,14 +2018,15 @@ fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput)
             while lx < tile.tw {
                 let gx = tile.x0.saturating_add(lx);
                 if gx < fb.width {
-                    let src_opt = ly.checked_mul(tile.tw).and_then(|r| r.checked_add(lx)).and_then(|p| p.checked_mul(3));
-                    let dst_opt = gy.checked_mul(fb.width).and_then(|r| r.checked_add(gx)).and_then(|p| p.checked_mul(3));
+                    let src_opt = ly.checked_mul(tile.tw).and_then(|r| r.checked_add(lx)).and_then(|p| p.checked_mul(4));
+                    let dst_opt = gy.checked_mul(fb.width).and_then(|r| r.checked_add(gx)).and_then(|p| p.checked_mul(4));
                     if let (Some(src), Some(dst)) = (src_opt, dst_opt) {
-                        if let (Some(src_end), Some(dst_end)) = (src.checked_add(2), dst.checked_add(2)) {
+                        if let (Some(src_end), Some(dst_end)) = (src.checked_add(3), dst.checked_add(3)) {
                             if src_end < tile.pixels.len() && dst_end < fb.pixels.len() {
                                 fb.pixels[dst] = tile.pixels[src];
                                 fb.pixels[dst + 1] = tile.pixels[src + 1];
                                 fb.pixels[dst + 2] = tile.pixels[src + 2];
+                                fb.pixels[dst + 3] = tile.pixels[src + 3];
                             }
                         }
                     }
@@ -1643,6 +2035,38 @@ fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput)
             }
         }
         ly += 1;
+    }
+}
+
+pub(crate) fn blit_region_rgba(fb: &mut RgbaFramebuffer, src: &RgbaFramebuffer, dst_x0: usize, dst_y0: usize)
+    requires valid_in { specs.valid_rgba_fb fb.old }
+    ensures valid_out { (fb.new.width ≡ fb.old.width) × (fb.new.height ≡ fb.old.height) × (length fb.new.pixels ≡ length fb.old.pixels) }
+{
+    let mut sy: usize = 0;
+    while sy < src.height {
+        let gy = dst_y0.saturating_add(sy);
+        if gy < fb.height {
+            let mut sx: usize = 0;
+            while sx < src.width {
+                let gx = dst_x0.saturating_add(sx);
+                if gx < fb.width {
+                    let si_opt = sy.checked_mul(src.width).and_then(|r| r.checked_add(sx)).and_then(|p| p.checked_mul(4));
+                    let di_opt = gy.checked_mul(fb.width).and_then(|r| r.checked_add(gx)).and_then(|p| p.checked_mul(4));
+                    if let (Some(si), Some(di)) = (si_opt, di_opt) {
+                        if let (Some(si_end), Some(di_end)) = (si.checked_add(3), di.checked_add(3)) {
+                            if si_end < src.pixels.len() && di_end < fb.pixels.len() {
+                                fb.pixels[di] = src.pixels[si];
+                                fb.pixels[di + 1] = src.pixels[si + 1];
+                                fb.pixels[di + 2] = src.pixels[si + 2];
+                                fb.pixels[di + 3] = src.pixels[si + 3];
+                            }
+                        }
+                    }
+                }
+                sx += 1;
+            }
+        }
+        sy += 1;
     }
 }
 
@@ -1677,18 +2101,18 @@ pub(crate) fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize
     }
 }
 
-fn render_with_camera_impl(
+fn render_with_camera_rgba_impl(
     mesh: &Mesh,
     program: &Program,
     camera: &Camera,
     config: &RenderConfig,
     always_export_depths: bool,
-) -> RenderedFrame
-    ensures valid { specs.valid_fb result.fb }
+) -> RenderedFrameRgba
+    ensures valid { specs.valid_rgba_fb result.fb }
 {
     if config.width == 0 || config.height == 0 {
-        return RenderedFrame {
-            fb: Framebuffer {
+        return RenderedFrameRgba {
+            fb: RgbaFramebuffer {
                 width: config.width,
                 height: config.height,
                 pixels: Vec::new(),
@@ -1696,9 +2120,9 @@ fn render_with_camera_impl(
             depths: Vec::new(),
         };
     }
-    if checked_rgb_len(config.width, config.height).is_none() {
-        return RenderedFrame {
-            fb: Framebuffer {
+    if checked_rgba_len(config.width, config.height).is_none() {
+        return RenderedFrameRgba {
+            fb: RgbaFramebuffer {
                 width: 0,
                 height: 0,
                 pixels: Vec::new(),
@@ -1707,7 +2131,7 @@ fn render_with_camera_impl(
         };
     }
 
-    let scene = prepare_scene(mesh, camera, config);
+    let scene = prepare_scene(mesh, program, camera, config);
     let total_tiles = scene.tile_bins.len();
     let workers = if config.threads > 1 && total_tiles > 1 {
         if config.threads < total_tiles {
@@ -1719,8 +2143,12 @@ fn render_with_camera_impl(
         1
     };
 
+    let is_uv_layout = match config.layout {
+        ViewLayout::UvLayout => true,
+        _ => false,
+    };
     let ssao_strength = clamp_ssao_strength(config.ssao_strength);
-    let use_ssao = f32_gt(ssao_strength, 0.0);
+    let use_ssao = !is_uv_layout && f32_gt(ssao_strength, 0.0);
     let need_depths = use_ssao || always_export_depths;
 
     let tiles = render_tile_range(
@@ -1746,7 +2174,7 @@ fn render_with_camera_impl(
         Vec::new()
     };
 
-    let mut fb = fill_framebuffer_gradient(
+    let mut fb = fill_rgba_framebuffer_gradient(
         config.width,
         config.height,
         config.bg_r,
@@ -1755,10 +2183,11 @@ fn render_with_camera_impl(
         config.bg_bottom_r,
         config.bg_bottom_g,
         config.bg_bottom_b,
+        config.transparent_bg,
     );
     let mut i: usize = 0;
     while i < tiles.len() {
-        blit_tile(&mut fb, &tiles[i]);
+        blit_tile_rgba(&mut fb, &tiles[i]);
         if need_depths {
             blit_tile_depths(depth_buf.as_mut_slice(), config.width, config.height, &tiles[i]);
         }
@@ -1783,7 +2212,7 @@ fn render_with_camera_impl(
             ssao_workers,
         );
     }
-    RenderedFrame {
+    RenderedFrameRgba {
         fb,
         depths: depth_buf,
     }
@@ -1797,7 +2226,24 @@ pub(crate) fn render_with_camera_and_depth(
 ) -> RenderedFrame
     ensures valid { specs.valid_fb result.fb }
 {
-    render_with_camera_impl(mesh, program, camera, config, true)
+    let mut rgb_cfg = *config;
+    rgb_cfg.transparent_bg = false;
+    let frame = render_with_camera_rgba_impl(mesh, program, camera, &rgb_cfg, true);
+    RenderedFrame {
+        fb: rgba_to_rgb(&frame.fb),
+        depths: frame.depths,
+    }
+}
+
+pub fn render_with_camera_rgba(
+    mesh: &Mesh,
+    program: &Program,
+    camera: &Camera,
+    config: &RenderConfig,
+) -> RgbaFramebuffer
+    ensures valid { specs.valid_rgba_fb result }
+{
+    render_with_camera_rgba_impl(mesh, program, camera, config, false).fb
 }
 
 pub fn render_with_camera(
@@ -1808,10 +2254,29 @@ pub fn render_with_camera(
 ) -> Framebuffer
     ensures valid { specs.valid_fb result }
 {
-    render_with_camera_impl(mesh, program, camera, config, false).fb
+    let mut rgb_cfg = *config;
+    rgb_cfg.transparent_bg = false;
+    let rgba = render_with_camera_rgba_impl(mesh, program, camera, &rgb_cfg, false).fb;
+    rgba_to_rgb(&rgba)
 }
 
-fn render_quadrant(
+fn frame_single_camera(stats: &MeshStats, width: usize, height: usize, config: &RenderConfig) -> Camera {
+    let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
+    if config.ortho {
+        auto_frame_ortho_camera_with_up(stats, aspect, config.yaw_deg, config.pitch_deg, config.up_axis)
+    } else {
+        auto_frame_camera_with_up(
+            stats,
+            aspect,
+            config.yaw_deg,
+            config.pitch_deg,
+            config.fov_y_deg,
+            config.up_axis,
+        )
+    }
+}
+
+fn render_view_cell_rgba(
     mesh: &Mesh,
     stats: &MeshStats,
     program: &Program,
@@ -1820,8 +2285,8 @@ fn render_quadrant(
     height: usize,
     yaw_deg: f32,
     pitch_deg: f32,
-) -> Framebuffer
-    ensures valid { specs.valid_fb result }
+) -> RgbaFramebuffer
+    ensures valid { specs.valid_rgba_fb result }
 {
     let sub_cfg = RenderConfig {
         width,
@@ -1841,10 +2306,189 @@ fn render_quadrant(
         bg_bottom_g: base.bg_bottom_g,
         bg_bottom_b: base.bg_bottom_b,
         ssao_strength: base.ssao_strength,
+        ortho: base.ortho,
+        transparent_bg: base.transparent_bg,
     };
-    let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));
-    let cam = auto_frame_camera_with_up(stats, aspect, yaw_deg, pitch_deg, base.fov_y_deg, base.up_axis);
-    render_with_camera(mesh, program, &cam, &sub_cfg)
+    let cam = frame_single_camera(stats, width, height, &sub_cfg);
+    render_with_camera_rgba(mesh, program, &cam, &sub_cfg)
+}
+
+fn grid_cell_extent(total: usize, count: usize, idx: usize) -> (usize, usize) {
+    let avail = total.saturating_sub(count.saturating_sub(1));
+    let base = if count > 0 { avail / count } else { 0 };
+    let rem = if count > 0 { avail % count } else { 0 };
+    let mut offset: usize = 0;
+    let mut k: usize = 0;
+    while k < idx {
+        let sz = if k < rem { base.saturating_add(1) } else { base };
+        offset = offset.saturating_add(sz).saturating_add(1);
+        k += 1;
+    }
+    let size = if idx < rem { base.saturating_add(1) } else { base };
+    (offset, size)
+}
+
+fn render_grid_rgba(
+    mesh: &Mesh,
+    stats: &MeshStats,
+    program: &Program,
+    config: &RenderConfig,
+    cols: usize,
+    rows: usize,
+    views: &[(f32, f32)],
+) -> RgbaFramebuffer
+    ensures valid { specs.valid_rgba_fb result }
+{
+    let min_w = cols.saturating_mul(2).saturating_sub(1);
+    let min_h = rows.saturating_mul(2).saturating_sub(1);
+    if cols == 0 || rows == 0 || config.width < min_w || config.height < min_h {
+        let cam = frame_single_camera(stats, config.width, config.height, config);
+        let mut single_cfg = *config;
+        single_cfg.layout = ViewLayout::Single;
+        return render_with_camera_rgba(mesh, program, &cam, &single_cfg);
+    }
+
+    let mut fb = fill_rgba_framebuffer(
+        config.width,
+        config.height,
+        DIVIDER_R,
+        DIVIDER_G,
+        DIVIDER_B,
+        255,
+    );
+    let mut k: usize = 0;
+    while k < views.len() {
+        let col = k % cols;
+        let row = k / cols;
+        if row < rows {
+            let (x0, cw) = grid_cell_extent(config.width, cols, col);
+            let (y0, ch) = grid_cell_extent(config.height, rows, row);
+            let (yaw, pitch) = views[k];
+            let cell = render_view_cell_rgba(mesh, stats, program, config, cw, ch, yaw, pitch);
+            blit_region_rgba(&mut fb, &cell, x0, y0);
+        }
+        k += 1;
+    }
+    fb
+}
+
+fn build_turntable_views(yaw_deg: f32, pitch_deg: f32, raw_n: usize) -> (usize, usize, Vec<(f32, f32)>) {
+    let n = if raw_n < 2 {
+        2
+    } else if raw_n > 16 {
+        16
+    } else {
+        raw_n
+    };
+    let mut cols: usize = 1;
+    while cols.saturating_mul(cols) < n {
+        cols = cols.saturating_add(1);
+    }
+    let rows = (n - 1) / cols + 1;
+    let step = safe_div(360.0, usize_to_f32(n));
+    let mut views: Vec<(f32, f32)> = Vec::with_capacity(n);
+    let mut k: usize = 0;
+    while k < n {
+        let yaw = f32_add(yaw_deg, f32_mul(usize_to_f32(k), step));
+        views.push((yaw, pitch_deg));
+        k += 1;
+    }
+    (cols, rows, views)
+}
+
+pub fn render_rgba(
+    mesh: &Mesh,
+    stats: &MeshStats,
+    program: &Program,
+    config: &RenderConfig,
+) -> RgbaFramebuffer
+    ensures valid { specs.valid_rgba_fb result }
+{
+    if config.width == 0 || config.height == 0 {
+        return RgbaFramebuffer {
+            width: config.width,
+            height: config.height,
+            pixels: Vec::new(),
+        };
+    }
+    if checked_rgba_len(config.width, config.height).is_none() {
+        return RgbaFramebuffer {
+            width: 0,
+            height: 0,
+            pixels: Vec::new(),
+        };
+    }
+
+    match config.layout {
+        ViewLayout::Single => {
+            let cam = frame_single_camera(stats, config.width, config.height, config);
+            render_with_camera_rgba(mesh, program, &cam, config)
+        }
+        ViewLayout::UvLayout => {
+            let cam = Camera {
+                eye: vec3(0.0, 0.0, 1.0),
+                target: vec3(0.0, 0.0, 0.0),
+                up: vec3(0.0, 1.0, 0.0),
+                fov_y_deg: 45.0,
+                near: 0.1,
+                far: 2.0,
+                ortho: true,
+                ortho_half_height: 1.0,
+            };
+            render_with_camera_rgba(mesh, program, &cam, config)
+        }
+        ViewLayout::FourView => {
+            if config.width < 3 || config.height < 3 {
+                let cam = frame_single_camera(stats, config.width, config.height, config);
+                let mut single_cfg = *config;
+                single_cfg.layout = ViewLayout::Single;
+                return render_with_camera_rgba(mesh, program, &cam, &single_cfg);
+            }
+
+            let mid_x = config.width / 2;
+            let mid_y = config.height / 2;
+            let left_w = mid_x;
+            let right_w = config.width - mid_x - 1;
+            let top_h = mid_y;
+            let bottom_h = config.height - mid_y - 1;
+
+            let mut fb = fill_rgba_framebuffer(
+                config.width,
+                config.height,
+                DIVIDER_R,
+                DIVIDER_G,
+                DIVIDER_B,
+                255,
+            );
+
+            // Top-left: Front, Top-right: Iso, Bottom-left: Back, Bottom-right: Top.
+            let front = render_view_cell_rgba(mesh, stats, program, config, left_w, top_h, 0.0, 0.0);
+            let iso = render_view_cell_rgba(mesh, stats, program, config, right_w, top_h, 35.0, 25.0);
+            let back = render_view_cell_rgba(mesh, stats, program, config, left_w, bottom_h, 180.0, 0.0);
+            let top = render_view_cell_rgba(mesh, stats, program, config, right_w, bottom_h, 0.0, 85.0);
+
+            blit_region_rgba(&mut fb, &front, 0, 0);
+            blit_region_rgba(&mut fb, &iso, mid_x + 1, 0);
+            blit_region_rgba(&mut fb, &back, 0, mid_y + 1);
+            blit_region_rgba(&mut fb, &top, mid_x + 1, mid_y + 1);
+            fb
+        }
+        ViewLayout::SixView => {
+            let views: [(f32, f32); 6] = [
+                (0.0, 0.0),
+                (180.0, 0.0),
+                (-90.0, 0.0),
+                (90.0, 0.0),
+                (0.0, 85.0),
+                (35.0, 25.0),
+            ];
+            render_grid_rgba(mesh, stats, program, config, 3, 2, &views)
+        }
+        ViewLayout::Turntable(raw_n) => {
+            let (cols, rows, views) = build_turntable_views(config.yaw_deg, config.pitch_deg, raw_n);
+            render_grid_rgba(mesh, stats, program, config, cols, rows, views.as_slice())
+        }
+    }
 }
 
 pub fn render(
@@ -1855,74 +2499,8 @@ pub fn render(
 ) -> Framebuffer
     ensures valid { specs.valid_fb result }
 {
-    if config.width == 0 || config.height == 0 {
-        return Framebuffer {
-            width: config.width,
-            height: config.height,
-            pixels: Vec::new(),
-        };
-    }
-    if checked_rgb_len(config.width, config.height).is_none() {
-        return Framebuffer {
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
-        };
-    }
-
-    match config.layout {
-        ViewLayout::Single => {
-            let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
-            let cam = auto_frame_camera_with_up(
-                stats,
-                aspect,
-                config.yaw_deg,
-                config.pitch_deg,
-                config.fov_y_deg,
-                config.up_axis,
-            );
-            render_with_camera(mesh, program, &cam, config)
-        }
-        ViewLayout::FourView => {
-            if config.width < 3 || config.height < 3 {
-                let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
-                let cam = auto_frame_camera_with_up(
-                    stats,
-                    aspect,
-                    config.yaw_deg,
-                    config.pitch_deg,
-                    config.fov_y_deg,
-                    config.up_axis,
-                );
-                return render_with_camera(mesh, program, &cam, config);
-            }
-
-            let mid_x = config.width / 2;
-            let mid_y = config.height / 2;
-            let left_w = mid_x;
-            let right_w = config.width - mid_x - 1;
-            let top_h = mid_y;
-            let bottom_h = config.height - mid_y - 1;
-
-            let mut fb = fill_framebuffer(
-                config.width,
-                config.height,
-                DIVIDER_R,
-                DIVIDER_G,
-                DIVIDER_B,
-            );
-
-            // Top-left: Front, Top-right: Iso, Bottom-left: Back, Bottom-right: Top.
-            let front = render_quadrant(mesh, stats, program, config, left_w, top_h, 0.0, 0.0);
-            let iso = render_quadrant(mesh, stats, program, config, right_w, top_h, 35.0, 25.0);
-            let back = render_quadrant(mesh, stats, program, config, left_w, bottom_h, 180.0, 0.0);
-            let top = render_quadrant(mesh, stats, program, config, right_w, bottom_h, 0.0, 85.0);
-
-            blit_region(&mut fb, &front, 0, 0);
-            blit_region(&mut fb, &iso, mid_x + 1, 0);
-            blit_region(&mut fb, &back, 0, mid_y + 1);
-            blit_region(&mut fb, &top, mid_x + 1, mid_y + 1);
-            fb
-        }
-    }
+    let mut rgb_cfg = *config;
+    rgb_cfg.transparent_bg = false;
+    let rgba = render_rgba(mesh, stats, program, &rgb_cfg);
+    rgba_to_rgb(&rgba)
 }

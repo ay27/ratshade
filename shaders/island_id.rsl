@@ -1,0 +1,26 @@
+// Deterministic connected-component island ID diagnostic shader (v0.2 .rsl)
+param light_dir: vec3 = vec3(0.45, 0.72, 0.53);
+param ambient: f32 = 0.25;
+param exposure: f32 = 1.0;
+param shading: f32 = 0.7;
+
+let id = floor(island_id + 0.5);
+let h_raw = id * 0.618034 + 0.08;
+let h = h_raw - floor(h_raw);
+let hg_raw = h + 0.666667;
+let hb_raw = h + 0.333333;
+let hg = hg_raw - floor(hg_raw);
+let hb = hb_raw - floor(hb_raw);
+let hue = vec3(
+    clamp(abs(h * 6.0 - 3.0) - 1.0, 0.0, 1.0),
+    clamp(abs(hg * 6.0 - 3.0) - 1.0, 0.0, 1.0),
+    clamp(abs(hb * 6.0 - 3.0) - 1.0, 0.0, 1.0)
+);
+let base_color = mix(vec3(1.0), hue, 0.68) * 0.90;
+
+let l = normalize(light_dir);
+let n = normalize(view_normal);
+let ndl = clamp(dot(n, l), 0.0, 1.0);
+let lambert = ambient + (1.0 - ambient) * ndl;
+let shade = mix(1.0, lambert, clamp(shading, 0.0, 1.0));
+clamp(base_color * shade * exposure, 0.0, 1.0)

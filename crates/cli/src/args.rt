@@ -1,9 +1,10 @@
 //! Command-line argument parsing and validation for `ratshade`.
 
 use crate::gate::{GateRule, parse_gate_rules};
-use rasterizer::{UpAxis, ViewLayout};
+use mesh_io::{MeshStats, Vec3};
+use rasterizer::{Camera, UpAxis, ViewLayout};
 
-pub const VERSION_STR: &str = "ratshade 1.0.0";
+pub const VERSION_STR: &str = "ratshade 1.1.0";
 pub const DEFAULT_OUT: &str = "out.png";
 pub const DEFAULT_DIFF_OUT: &str = "diff.png";
 pub const DEFAULT_SHADER: &str = "clay";
@@ -13,11 +14,17 @@ pub const DEFAULT_DIFF_WIDTH: usize = 1200;
 pub const DEFAULT_DIFF_HEIGHT: usize = 400;
 pub const MAX_DIMENSION: usize = 8192;
 pub const MAX_AUTO_THREADS: usize = 64;
+pub const MAX_TURNTABLE: usize = 16;
+pub const MAX_JOBS: usize = 64;
+const PI_F64: f64 = 3.14159265358979323846;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewMode {
     Single,
     FourView,
+    SixView,
+    Turntable(usize),
+    UvLayout,
 }
 
 impl ViewMode {
@@ -25,6 +32,9 @@ impl ViewMode {
         match self {
             ViewMode::Single => ViewLayout::Single,
             ViewMode::FourView => ViewLayout::FourView,
+            ViewMode::SixView => ViewLayout::SixView,
+            ViewMode::Turntable(n) => ViewLayout::Turntable(n),
+            ViewMode::UvLayout => ViewLayout::UvLayout,
         }
     }
 }
@@ -37,14 +47,23 @@ pub struct BgSpec {
     pub bottom_r: u8,
     pub bottom_g: u8,
     pub bottom_b: u8,
+    pub transparent: bool,
 }
 
 impl BgSpec {
     pub fn is_solid(self) -> bool {
-        self.top_r == self.bottom_r
+        !self.transparent
+            && self.top_r == self.bottom_r
             && self.top_g == self.bottom_g
             && self.top_b == self.bottom_b
     }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub struct CameraSpec {
+    pub eye: [f32; 3],
+    pub target: [f32; 3],
+    pub up: Option<[f32; 3]>,
 }
 
 pub enum RawParamVal {
@@ -119,12 +138,16 @@ pub struct CliOptions {
     pub width: usize,
     pub height: usize,
     pub views: ViewMode,
+    pub views_explicit: bool,
     pub up_axis: Option<UpAxis>,
     pub ssaa: usize,
     pub threads: usize,
     pub yaw_deg: Option<f32>,
     pub pitch_deg: Option<f32>,
     pub fov_y_deg: Option<f32>,
+    pub ortho: bool,
+    pub camera: Option<CameraSpec>,
+    pub only_object: Option<String>,
     pub stats_json_path: Option<String>,
     pub use_blend_camera: bool,
     pub ssao: Option<f32>,
@@ -152,6 +175,7 @@ pub struct DiffOptions {
     pub yaw_deg: Option<f32>,
     pub pitch_deg: Option<f32>,
     pub fov_y_deg: Option<f32>,
+    pub ortho: bool,
     pub ssao: Option<f32>,
     pub no_ssao: bool,
     pub fail_on_diff: Option<f32>,
@@ -160,12 +184,25 @@ pub struct DiffOptions {
 pub struct BatchOptions {
     pub manifest_path: String,
     pub threads: usize,
+    pub jobs: usize,
+}
+
+pub struct ListObjectsOptions {
+    pub input: String,
+    pub stats_json_path: Option<String>,
+    pub threads: usize,
+}
+
+pub struct ServeOptions {
+    pub threads: usize,
 }
 
 pub enum CliAction {
     Run(CliOptions),
     Diff(DiffOptions),
     Batch(BatchOptions),
+    ListObjects(ListObjectsOptions),
+    ServeJsonl(ServeOptions),
     Help,
     Version,
     ListPresets,
@@ -173,7 +210,7 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "Usage:\n  ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend>\n  ratshade diff [OPTIONS] <mesh_a> <mesh_b>\n  ratshade --batch <manifest.json> [--threads <N>]\n\nRender & Inspect Options:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --param <key=val>     Override a shader parameter (repeatable; vec3 accepts x,y,z or #RRGGBB/#RGB)\n      --list-params         List declared parameters for -s/--shader (default: clay) and exit\n      --bg <color>          Backdrop: #RRGGBB, #RGB, R,G,B, or dark|light|white|black|gray|studio\n      --bg-gradient <T:B>   Vertical backdrop gradient from top color T to bottom color B (solid colors)\n      --light-dir <x,y,z>   Shortcut for shader key_dir param (explicit --param wins)\n      --ambient <f32>       Shortcut for shader ambient param (explicit --param wins)\n      --exposure <f32>      Shortcut for shader exposure param (explicit --param wins)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600; 1200x400 for diff)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh diagnostics as JSON, or '-' for stdout\n      --stats-only          Skip rendering/PNG output; print diagnostics JSON to stdout if --stats-json is omitted\n      --fail-on <rules>     Repeatable comma-separated quality gates:\n                            non-manifold, boundary, degenerate, flipped-normals,\n                            missing-uvs[=ratio], missing-textures, max-tris=N,\n                            max-verts=N, max-islands=N\n      --batch <manifest>    Run jobs from a JSON manifest (array or {defaults, jobs}), emitting JSONL\n      --list-presets        List built-in shader presets and exit\n  -V, --version             Print version and exit\n  -h, --help                Show this help message and exit\n\nDiff Options (with `ratshade diff`):\n  -o, --out <path>          Output side-by-side + heatmap PNG, or '-' for stdout (default: diff.png)\n      --diff-json <path>    Write diff metrics as JSON, or '-' for stdout\n      --fail-on-diff <0..1> Fail (exit 2) when changed_ratio exceeds threshold\n\nExit Codes:\n  0  Success\n  1  Runtime or usage error\n  2  Quality or diff gate failed\n"
+    "Usage:\n  ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend|input.fbx>\n  ratshade diff [OPTIONS] <mesh_a> <mesh_b>\n  ratshade --batch <manifest.json> [--threads <N>] [--jobs <N>]\n  ratshade --serve-jsonl [--threads <N>]\n\nRender & Inspect Options:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --param <key=val>     Override a shader parameter (repeatable; vec3 accepts x,y,z or #RRGGBB/#RGB)\n      --list-params         List declared parameters for -s/--shader (default: clay) and exit\n      --list-objects        List object names and triangle counts (JSON with --stats-json) and exit\n      --only-object <name>  Filter loaded mesh to a single named object before stats/gates/render\n      --bg <color>          Backdrop: #RRGGBB, #RGB, R,G,B, or dark|light|white|black|gray|studio|transparent\n      --bg-gradient <T:B>   Vertical backdrop gradient from top color T to bottom color B (solid colors)\n      --light-dir <x,y,z>   Shortcut for shader key_dir param (explicit --param wins)\n      --ambient <f32>       Shortcut for shader ambient param (explicit --param wins)\n      --exposure <f32>      Shortcut for shader exposure param (explicit --param wins)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600; 1200x400 for diff)\n      --views <1|4|6|uv>    View layout: single, 2x2 four-view, 3x2 six-view, or 2D UV atlas (default: 1; uv for -s uv_layout)\n      --turntable <N>       Turntable grid with N views around Y/up axis (2..=16; conflicts with --views)\n      --ortho               Use orthographic projection\n      --camera <spec>       Explicit camera eye:target[:up] as ex,ey,ez:tx,ty,tz[:ux,uy,uz] (single view)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh diagnostics (or --list-objects) as JSON, or '-' for stdout\n      --stats-only          Skip rendering/PNG output; print diagnostics JSON to stdout if --stats-json is omitted\n      --fail-on <rules>     Repeatable comma-separated quality gates:\n                            non-manifold, boundary, degenerate, flipped-normals,\n                            missing-uvs[=ratio], missing-textures, max-tris=N,\n                            max-verts=N, max-islands=N\n      --batch <manifest>    Run jobs from a JSON manifest (array or {defaults, jobs}), emitting JSONL\n      --jobs <N>            Concurrent batch jobs, 1..=64 (default: 1; requires --batch)\n      --serve-jsonl         Persistent JSONL daemon reading requests from stdin\n      --list-presets        List built-in shader presets and exit\n  -V, --version             Print version and exit\n  -h, --help                Show this help message and exit\n\nBuilt-in Shader Presets:\n  clay, wireframe, backface, normal, uv_checker, depth, pbr, albedo,\n  material_id, island_id, uv_layout\n\nDiff Options (with `ratshade diff`):\n  -o, --out <path>          Output side-by-side + heatmap PNG, or '-' for stdout (default: diff.png)\n      --ortho               Use orthographic projection for diff framing\n      --diff-json <path>    Write diff metrics as JSON, or '-' for stdout\n      --fail-on-diff <0..1> Fail (exit 2) when changed_ratio exceeds threshold\n\nExit Codes:\n  0  Success\n  1  Runtime or usage error\n  2  Quality or diff gate failed\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -388,6 +425,17 @@ pub fn parse_solid_color(s: &str, label: &str) -> Result<(u8, u8, u8), String> {
 }
 
 pub fn parse_bg(s: &str) -> Result<BgSpec, String> {
+    if s == "transparent" {
+        return Ok(BgSpec {
+            top_r: 0,
+            top_g: 0,
+            top_b: 0,
+            bottom_r: 0,
+            bottom_g: 0,
+            bottom_b: 0,
+            transparent: true,
+        });
+    }
     if s == "studio" {
         return Ok(BgSpec {
             top_r: 43,
@@ -396,13 +444,14 @@ pub fn parse_bg(s: &str) -> Result<BgSpec, String> {
             bottom_r: 18,
             bottom_g: 21,
             bottom_b: 27,
+            transparent: false,
         });
     }
     let (r, g, b) = match parse_solid_color(s, "--bg") {
         Ok(c) => c,
         Err(_) => {
             return Err(format!(
-                "invalid --bg '{s}': expected #RRGGBB, #RGB, R,G,B, or preset (dark, light, white, black, gray, studio)"
+                "invalid --bg '{s}': expected #RRGGBB, #RGB, R,G,B, or preset (dark, light, white, black, gray, studio, transparent)"
             ));
         }
     };
@@ -413,10 +462,16 @@ pub fn parse_bg(s: &str) -> Result<BgSpec, String> {
         bottom_r: r,
         bottom_g: g,
         bottom_b: b,
+        transparent: false,
     })
 }
 
 pub fn parse_bg_gradient(s: &str) -> Result<BgSpec, String> {
+    if s == "transparent" {
+        return Err(String::from(
+            "invalid --bg-gradient 'transparent': transparent cannot be used as a gradient",
+        ));
+    }
     let (top_s, bot_s) = match s.split_once(':') {
         Some(pair) => pair,
         None => {
@@ -430,6 +485,11 @@ pub fn parse_bg_gradient(s: &str) -> Result<BgSpec, String> {
             "invalid --bg-gradient '{s}': expected exactly two colors separated by ':'"
         ));
     }
+    if top_s == "transparent" || bot_s == "transparent" {
+        return Err(format!(
+            "invalid --bg-gradient '{s}': transparent cannot be used in a gradient"
+        ));
+    }
     let top = parse_solid_color(top_s, "--bg-gradient top")?;
     let bottom = parse_solid_color(bot_s, "--bg-gradient bottom")?;
     Ok(BgSpec {
@@ -439,7 +499,237 @@ pub fn parse_bg_gradient(s: &str) -> Result<BgSpec, String> {
         bottom_r: bottom.0,
         bottom_g: bottom.1,
         bottom_b: bottom.2,
+        transparent: false,
     })
+}
+
+pub fn parse_turntable(s: &str, label: &str) -> Result<usize, String> {
+    let n = parse_strict_usize(s, label)?;
+    if n < 2 || n > MAX_TURNTABLE {
+        return Err(format!(
+            "invalid {label} '{s}': expected integer in 2..={MAX_TURNTABLE}"
+        ));
+    }
+    Ok(n)
+}
+
+pub fn parse_jobs(s: &str, label: &str) -> Result<usize, String> {
+    let n = parse_strict_usize(s, label)?;
+    if n < 1 || n > MAX_JOBS {
+        return Err(format!(
+            "invalid {label} '{s}': expected integer in 1..={MAX_JOBS}"
+        ));
+    }
+    Ok(n)
+}
+
+pub fn parse_views_str(s: &str, label: &str) -> Result<ViewMode, String> {
+    match s {
+        "1" => Ok(ViewMode::Single),
+        "4" => Ok(ViewMode::FourView),
+        "6" => Ok(ViewMode::SixView),
+        "uv" => Ok(ViewMode::UvLayout),
+        _ => Err(format!(
+            "invalid {label} '{s}': expected 1, 4, 6, or uv"
+        )),
+    }
+}
+
+fn vec3_dist_f64(a: [f32; 3], b: [f32; 3]) -> f64 {
+    let dx = (a[0] as f64) - (b[0] as f64);
+    let dy = (a[1] as f64) - (b[1] as f64);
+    let dz = (a[2] as f64) - (b[2] as f64);
+    let sq = dx * dx + dy * dy + dz * dz;
+    if sq.is_finite() && sq >= 0.0 {
+        sq.sqrt()
+    } else {
+        f64::NAN
+    }
+}
+
+pub fn parse_camera(s: &str) -> Result<CameraSpec, String> {
+    let (eye_s, rest) = match s.split_once(':') {
+        Some(p) => p,
+        None => {
+            return Err(format!(
+                "invalid --camera '{s}': expected ex,ey,ez:tx,ty,tz[:ux,uy,uz]"
+            ));
+        }
+    };
+    let (target_s, up_opt_s) = match rest.split_once(':') {
+        Some((t, u)) => {
+            if u.split_once(':').is_some() {
+                return Err(format!(
+                    "invalid --camera '{s}': expected at most 3 colon-separated vectors"
+                ));
+            }
+            (t, Some(u))
+        }
+        None => (rest, None),
+    };
+    let eye = parse_vec3_csv(eye_s, "--camera eye")?;
+    let target = parse_vec3_csv(target_s, "--camera target")?;
+    let dist = vec3_dist_f64(eye, target);
+    if !dist.is_finite() || dist <= 1.0e-6 {
+        return Err(format!(
+            "invalid --camera '{s}': eye and target must be distinct (distance > 1e-6)"
+        ));
+    }
+    let up = match up_opt_s {
+        Some(u_str) => {
+            let u = parse_vec3_csv(u_str, "--camera up")?;
+            let ulen = vec3_dist_f64(u, [0.0, 0.0, 0.0]);
+            if !ulen.is_finite() || ulen <= 1.0e-6 {
+                return Err(format!(
+                    "invalid --camera '{s}': up vector must be non-zero"
+                ));
+            }
+            Some(u)
+        }
+        None => None,
+    };
+    Ok(CameraSpec { eye, target, up })
+}
+
+pub fn up_axis_vec3(axis: UpAxis) -> Vec3 {
+    match axis {
+        UpAxis::PosY => Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        UpAxis::NegY => Vec3 { x: 0.0, y: -1.0, z: 0.0 },
+        UpAxis::PosZ => Vec3 { x: 0.0, y: 0.0, z: 1.0 },
+        UpAxis::NegZ => Vec3 { x: 0.0, y: 0.0, z: -1.0 },
+        UpAxis::PosX => Vec3 { x: 1.0, y: 0.0, z: 0.0 },
+        UpAxis::NegX => Vec3 { x: -1.0, y: 0.0, z: 0.0 },
+    }
+}
+
+pub fn derive_ortho_half_height(eye: Vec3, target: Vec3, fov_y_deg: f32) -> f32 {
+    let dist = vec3_dist_f64([eye.x, eye.y, eye.z], [target.x, target.y, target.z]);
+    let safe_fov = if fov_y_deg.is_finite() {
+        (fov_y_deg as f64).max(1.0).min(179.0)
+    } else {
+        45.0
+    };
+    let half_rad = safe_fov * PI_F64 / 360.0;
+    let hh = dist * half_rad.tan();
+    if hh.is_finite() && hh > 1.0e-3 {
+        let out = hh as f32;
+        if out.is_finite() && out > 1.0e-3 {
+            out
+        } else {
+            1.0
+        }
+    } else {
+        1.0e-3
+    }
+}
+
+pub fn build_explicit_camera(
+    spec: CameraSpec,
+    up_axis: UpAxis,
+    fov_y_deg: f32,
+    ortho: bool,
+    stats: &MeshStats,
+) -> Camera {
+    let eye = Vec3 {
+        x: spec.eye[0],
+        y: spec.eye[1],
+        z: spec.eye[2],
+    };
+    let target = Vec3 {
+        x: spec.target[0],
+        y: spec.target[1],
+        z: spec.target[2],
+    };
+    let up = match spec.up {
+        Some(u) => Vec3 {
+            x: u[0],
+            y: u[1],
+            z: u[2],
+        },
+        None => up_axis_vec3(up_axis),
+    };
+    let dist = vec3_dist_f64(spec.eye, spec.target);
+    let safe_dist = if dist.is_finite() && dist > 1.0e-6 {
+        dist
+    } else {
+        1.0
+    };
+    let valid_bbox = stats.vertex_count > 0
+        && stats.bbox_min.x.is_finite()
+        && stats.bbox_min.y.is_finite()
+        && stats.bbox_min.z.is_finite()
+        && stats.bbox_max.x.is_finite()
+        && stats.bbox_max.y.is_finite()
+        && stats.bbox_max.z.is_finite()
+        && stats.bbox_min.x <= stats.bbox_max.x
+        && stats.bbox_min.y <= stats.bbox_max.y
+        && stats.bbox_min.z <= stats.bbox_max.z;
+    let (d_center, radius) = if valid_bbox {
+        let cx = ((stats.bbox_min.x as f64) + (stats.bbox_max.x as f64)) * 0.5;
+        let cy = ((stats.bbox_min.y as f64) + (stats.bbox_max.y as f64)) * 0.5;
+        let cz = ((stats.bbox_min.z as f64) + (stats.bbox_max.z as f64)) * 0.5;
+        let hx = ((stats.bbox_max.x as f64) - (stats.bbox_min.x as f64)) * 0.5;
+        let hy = ((stats.bbox_max.y as f64) - (stats.bbox_min.y as f64)) * 0.5;
+        let hz = ((stats.bbox_max.z as f64) - (stats.bbox_min.z as f64)) * 0.5;
+        let r_sq = hx * hx + hy * hy + hz * hz;
+        let dc_sq = (cx - (eye.x as f64)) * (cx - (eye.x as f64))
+            + (cy - (eye.y as f64)) * (cy - (eye.y as f64))
+            + (cz - (eye.z as f64)) * (cz - (eye.z as f64));
+        let r = if r_sq.is_finite() && r_sq >= 0.0 {
+            r_sq.sqrt()
+        } else {
+            0.0
+        };
+        let dc = if dc_sq.is_finite() && dc_sq >= 0.0 {
+            dc_sq.sqrt()
+        } else {
+            safe_dist
+        };
+        (dc, r)
+    } else {
+        (safe_dist, 0.0)
+    };
+    let near_cap = (safe_dist * 0.25).max(1.0e-4);
+    let raw_near = if radius > 0.0 && d_center > radius * 1.1 {
+        ((d_center - radius * 1.1) * 0.5).min(near_cap).max(1.0e-4)
+    } else {
+        (safe_dist * 0.01).min(near_cap).max(1.0e-4)
+    };
+    let far_cand = (d_center + radius * 1.5).max(safe_dist * 2.0);
+    let min_span = (safe_dist * 0.5).max(1.0e-2);
+    let raw_far = if far_cand > raw_near + min_span {
+        far_cand
+    } else {
+        raw_near + min_span
+    };
+    let near = {
+        let n = raw_near as f32;
+        if n.is_finite() && n >= 1.0e-4 { n } else { 1.0e-3 }
+    };
+    let far = {
+        let f = raw_far as f32;
+        if f.is_finite() && f > near { f } else { near + 1.0 }
+    };
+    let safe_fov = if fov_y_deg.is_finite() && fov_y_deg > 1.0 && fov_y_deg < 179.0 {
+        fov_y_deg
+    } else {
+        45.0
+    };
+    let ortho_half_height = if ortho {
+        derive_ortho_half_height(eye, target, safe_fov)
+    } else {
+        1.0
+    };
+    Camera {
+        eye,
+        target,
+        up,
+        fov_y_deg: safe_fov,
+        near,
+        far,
+        ortho,
+        ortho_half_height,
+    }
 }
 
 fn parse_csv_floats(s: &str, expected: usize, label: &str) -> Result<Vec<f32>, String> {
@@ -627,6 +917,7 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
     let mut yaw_deg: Option<f32> = None;
     let mut pitch_deg: Option<f32> = None;
     let mut fov_y_deg: Option<f32> = None;
+    let mut ortho = false;
     let mut ssao: Option<f32> = None;
     let mut no_ssao = false;
     let mut fail_on_diff: Option<f32> = None;
@@ -693,7 +984,13 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--bg" => {
                 let val = take_value(args, &mut i, inline, flag)?;
-                bg = Some(parse_bg(val)?);
+                let parsed = parse_bg(val)?;
+                if parsed.transparent {
+                    return Err(String::from(
+                        "--bg transparent is not supported for 'diff'",
+                    ));
+                }
+                bg = Some(parsed);
             }
             "--bg-gradient" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -754,6 +1051,12 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
                     ));
                 }
                 fov_y_deg = Some(fov);
+            }
+            "--ortho" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                ortho = true;
             }
             "--ssao" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -823,6 +1126,7 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
         yaw_deg,
         pitch_deg,
         fov_y_deg,
+        ortho,
         ssao,
         no_ssao,
         fail_on_diff,
@@ -839,20 +1143,30 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut out_path = String::from(DEFAULT_OUT);
     let mut shader: Option<String> = None;
     let mut bg: Option<BgSpec> = None;
+    let mut saw_bg_gradient = false;
     let mut light_dir: Option<[f32; 3]> = None;
     let mut ambient: Option<f32> = None;
     let mut exposure: Option<f32> = None;
     let mut params: Vec<RawParam> = Vec::new();
+    let mut list_presets = false;
     let mut list_params = false;
+    let mut list_objects = false;
+    let mut only_object: Option<String> = None;
     let mut width: usize = DEFAULT_WIDTH;
     let mut height: usize = DEFAULT_HEIGHT;
     let mut views = ViewMode::Single;
+    let mut views_explicit = false;
+    let mut turntable_explicit = false;
     let mut up_axis: Option<UpAxis> = None;
     let mut ssaa: usize = 1;
     let mut threads: usize = 0;
+    let mut jobs: usize = 1;
+    let mut jobs_explicit = false;
     let mut yaw_deg: Option<f32> = None;
     let mut pitch_deg: Option<f32> = None;
     let mut fov_y_deg: Option<f32> = None;
+    let mut ortho = false;
+    let mut camera: Option<CameraSpec> = None;
     let mut stats_json_path: Option<String> = None;
     let mut use_blend_camera = false;
     let mut ssao: Option<f32> = None;
@@ -860,6 +1174,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut stats_only = false;
     let mut fail_on: Vec<GateRule> = Vec::new();
     let mut batch_path: Option<String> = None;
+    let mut serve_jsonl = false;
     let mut saw_run_only_flag = false;
     let mut positional_only = false;
 
@@ -902,13 +1217,27 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 if inline.is_some() {
                     return Err(format!("option {flag} does not accept a value"));
                 }
-                return Ok(CliAction::ListPresets);
+                list_presets = true;
             }
             "--list-params" => {
                 if inline.is_some() {
                     return Err(format!("option {flag} does not accept a value"));
                 }
                 list_params = true;
+            }
+            "--list-objects" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                list_objects = true;
+            }
+            "--only-object" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(String::from("value for --only-object must not be empty"));
+                }
+                only_object = Some(String::from(val));
+                saw_run_only_flag = true;
             }
             "--batch" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -919,6 +1248,17 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     return Err(String::from("duplicate --batch option"));
                 }
                 batch_path = Some(String::from(val));
+            }
+            "--jobs" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                jobs = parse_jobs(val, "--jobs")?;
+                jobs_explicit = true;
+            }
+            "--serve-jsonl" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                serve_jsonl = true;
             }
             "-o" | "--out" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -938,12 +1278,27 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--bg" => {
                 let val = take_value(args, &mut i, inline, flag)?;
-                bg = Some(parse_bg(val)?);
+                let parsed = parse_bg(val)?;
+                if parsed.transparent && saw_bg_gradient {
+                    return Err(String::from(
+                        "--bg transparent cannot be combined with --bg-gradient",
+                    ));
+                }
+                bg = Some(parsed);
                 saw_run_only_flag = true;
             }
             "--bg-gradient" => {
                 let val = take_value(args, &mut i, inline, flag)?;
-                bg = Some(parse_bg_gradient(val)?);
+                let parsed = parse_bg_gradient(val)?;
+                if let Some(prev) = bg {
+                    if prev.transparent {
+                        return Err(String::from(
+                            "--bg-gradient cannot be combined with --bg transparent",
+                        ));
+                    }
+                }
+                saw_bg_gradient = true;
+                bg = Some(parsed);
                 saw_run_only_flag = true;
             }
             "--light-dir" => {
@@ -975,11 +1330,37 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
             }
             "--views" => {
                 let val = take_value(args, &mut i, inline, flag)?;
-                match val {
-                    "1" => views = ViewMode::Single,
-                    "4" => views = ViewMode::FourView,
-                    _ => return Err(format!("invalid --views '{val}': expected 1 or 4")),
+                if turntable_explicit {
+                    return Err(String::from(
+                        "--views and --turntable cannot both be specified",
+                    ));
                 }
+                views = parse_views_str(val, "--views")?;
+                views_explicit = true;
+                saw_run_only_flag = true;
+            }
+            "--turntable" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if views_explicit {
+                    return Err(String::from(
+                        "--turntable and --views cannot both be specified",
+                    ));
+                }
+                let n = parse_turntable(val, "--turntable")?;
+                views = ViewMode::Turntable(n);
+                turntable_explicit = true;
+                saw_run_only_flag = true;
+            }
+            "--ortho" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                ortho = true;
+                saw_run_only_flag = true;
+            }
+            "--camera" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                camera = Some(parse_camera(val)?);
                 saw_run_only_flag = true;
             }
             "--up" => {
@@ -1027,6 +1408,12 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 use_blend_camera = true;
                 saw_run_only_flag = true;
+            }
+            "--ortho" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                ortho = true;
             }
             "--ssao" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -1082,10 +1469,63 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
 
+    if serve_jsonl {
+        if input.is_some() {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with a positional input mesh path",
+            ));
+        }
+        if batch_path.is_some() {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with --batch",
+            ));
+        }
+        if list_params {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with --list-params",
+            ));
+        }
+        if list_presets {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with --list-presets",
+            ));
+        }
+        if list_objects {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with --list-objects",
+            ));
+        }
+        if jobs_explicit {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with --jobs",
+            ));
+        }
+        if saw_run_only_flag {
+            return Err(String::from(
+                "--serve-jsonl cannot be combined with single-file render or gate options",
+            ));
+        }
+        return Ok(CliAction::ServeJsonl(ServeOptions { threads }));
+    }
+
+    if list_presets {
+        if list_params || list_objects || batch_path.is_some() || input.is_some() || jobs_explicit || saw_run_only_flag {
+            return Err(String::from(
+                "--list-presets cannot be combined with other action options",
+            ));
+        }
+        return Ok(CliAction::ListPresets);
+    }
+
     if list_params {
         if batch_path.is_some() {
             return Err(String::from(
                 "--list-params cannot be combined with --batch",
+            ));
+        }
+        if list_objects {
+            return Err(String::from(
+                "--list-params cannot be combined with --list-objects",
             ));
         }
         if input.is_some() {
@@ -1093,7 +1533,38 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 "--list-params cannot be combined with a positional input mesh path",
             ));
         }
+        if jobs_explicit {
+            return Err(String::from(
+                "--list-params cannot be combined with --jobs",
+            ));
+        }
         return Ok(CliAction::ListParams(shader));
+    }
+
+    if list_objects {
+        if batch_path.is_some() {
+            return Err(String::from(
+                "--list-objects cannot be combined with --batch",
+            ));
+        }
+        if jobs_explicit {
+            return Err(String::from(
+                "--list-objects cannot be combined with --jobs",
+            ));
+        }
+        let input_path = match input {
+            Some(p) => p,
+            None => {
+                return Err(String::from(
+                    "--list-objects requires an input mesh path",
+                ));
+            }
+        };
+        return Ok(CliAction::ListObjects(ListObjectsOptions {
+            input: input_path,
+            stats_json_path,
+            threads,
+        }));
     }
 
     if let Some(manifest_path) = batch_path {
@@ -1110,17 +1581,27 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         return Ok(CliAction::Batch(BatchOptions {
             manifest_path,
             threads,
+            jobs,
         }));
+    }
+
+    if jobs_explicit {
+        return Err(String::from("--jobs can only be used with --batch"));
     }
 
     let input_path = match input {
         Some(p) => p,
         None => {
             return Err(String::from(
-                "missing input mesh path (.obj, .ply, .stl, .glb, .gltf, or .blend); try --help",
+                "missing input mesh path (.obj, .ply, .stl, .glb, .gltf, .blend, or .fbx); try --help",
             ));
         }
     };
+    if camera.is_some() && views != ViewMode::Single {
+        return Err(String::from(
+            "--camera can only be used with single view (--views 1)",
+        ));
+    }
     if !stats_only && out_path.as_str() == "-" && is_stdout_path(&stats_json_path) {
         return Err(String::from(
             "cannot write both PNG and --stats-json to stdout ('-')",
@@ -1139,12 +1620,16 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         width,
         height,
         views,
+        views_explicit: views_explicit || turntable_explicit,
         up_axis,
         ssaa,
         threads,
         yaw_deg,
         pitch_deg,
         fov_y_deg,
+        ortho,
+        camera,
+        only_object,
         stats_json_path,
         use_blend_camera,
         ssao,

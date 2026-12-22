@@ -1,0 +1,19 @@
+// 2D UV atlas wireframe layout diagnostic shader (v0.2 .rsl)
+param wire_color: vec3 = vec3(0.15, 0.85, 0.95);
+param wire_width: f32 = 1.2;
+param fill_color: vec3 = vec3(0.16, 0.22, 0.30);
+param oob_color: vec3 = vec3(0.95, 0.22, 0.18);
+
+let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
+let edge = wireframe(bary, wire_width);
+let base = if out_of_range {
+    oob_color
+} else {
+    fill_color
+};
+let line = if out_of_range {
+    mix(oob_color, vec3(1.0, 0.92, 0.80), 0.55)
+} else {
+    wire_color
+};
+clamp(mix(base, line, edge), 0.0, 1.0)

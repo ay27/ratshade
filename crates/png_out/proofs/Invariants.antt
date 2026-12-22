@@ -15,7 +15,7 @@ from Rattle.png_out.crate.given use
     deflate-write_stored_deflate-given,
     filter-choose_row_filter-given,
     filter-emit_filtered_row-given,
-    filter-filter_rgb_scanlines-given
+    filter-filter_scanlines-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -48,8 +48,8 @@ filter-emit_filtered_row = record {
   emit_col-measure = λ now. now.row_bytes - now.x;
 }
 
-abbrev pub filter-filter_rgb_scanlines {𝓁} : filter-filter_rgb_scanlines-given {𝓁, _}
-filter-filter_rgb_scanlines = record {
+abbrev pub filter-filter_scanlines {𝓁} : filter-filter_scanlines-given {𝓁, _}
+filter-filter_scanlines = record {
   rows = λ now.
     (now.y ≤ now.height)
     × (now.row_start ≡ now.y * now.row_bytes)

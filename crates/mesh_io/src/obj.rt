@@ -7,9 +7,9 @@
 //! strictly less than `positions.len()`.
 
 use crate::types::{
-    Mesh, ParseError, Triangle, Vec2, Vec3, Vec3f64, compute_smooth_normals, eq_bytes, next_line,
-    next_token, parse_ascii_f32, parse_ascii_i64, trim_ascii_ws, vec2_zero, vec3_default_up,
-    vec3_to_f64, vec3f64_add, vec3f64_normalize_or, vec3f64_zero,
+    Mesh, ParseError, Triangle, Vec2, Vec3, Vec3f64, compute_smooth_normals, eq_bytes,
+    intern_object_name, next_line, next_token, parse_ascii_f32, parse_ascii_i64, trim_ascii_ws,
+    vec2_zero, vec3_default_up, vec3_to_f64, vec3f64_add, vec3f64_normalize_or, vec3f64_zero,
 };
 
 #[derive(Clone, Copy, Drop)]
@@ -272,6 +272,32 @@ fn build_normals(
 }
 
 #[total]
+fn parse_obj_name_slice<'a>(line: &'a [u8], start: usize) -> &'a [u8] {
+    if start >= line.len() {
+        return b"default";
+    }
+    let mut end = start;
+    while end < line.len() && line[end] != b'#' {
+        end += 1;
+    }
+    let trimmed = trim_ascii_ws(&line[start..end]);
+    if trimmed.len() == 0 {
+        b"default"
+    } else {
+        trimmed
+    }
+}
+
+#[total]
+fn intern_obj_name_bytes(names: &mut Vec<String>, raw: &[u8]) -> usize {
+    let text = match core::str::from_utf8(raw) {
+        Ok(s) if s.len() > 0 => s,
+        _ => "default",
+    };
+    intern_object_name(names, text)
+}
+
+#[total]
 pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
     ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
 {
@@ -283,6 +309,9 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
     let mut texcoords: Vec<Vec2> = Vec::new();
     let mut raw_normals: Vec<Vec3> = Vec::new();
     let mut triangles: Vec<Triangle> = Vec::new();
+    let mut object_names: Vec<String> = Vec::new();
+    let mut triangle_objects: Vec<usize> = Vec::new();
+    let mut active_obj_bytes: &[u8] = b"default";
     let mut vn_refs: Vec<VnRef> = Vec::new();
     let mut corners: Vec<FaceCorner> = Vec::new();
 
@@ -332,6 +361,7 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
                 c += 1;
             }
 
+            let obj_id = intern_obj_name_bytes(&mut object_names, active_obj_bytes);
             let c0 = corners[0];
             let mut k: usize = 1;
             while k + 1 < corners.len() {
@@ -347,13 +377,16 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
                         uv2: c2.uv,
                         material_id: 0,
                     });
+                    triangle_objects.push(obj_id);
                 } else {
                     return Err(ParseError::MalformedData);
                 }
                 k += 1;
             }
+        } else if eq_bytes(kw, b"o") || eq_bytes(kw, b"g") {
+            active_obj_bytes = parse_obj_name_slice(line, lpos);
         }
-        // Other OBJ directives (o, g, s, mtllib, usemtl, l, p, vp, ...) are skipped gracefully.
+        // Other OBJ directives (s, mtllib, usemtl, l, p, vp, ...) are skipped gracefully.
     }
 
     if positions.len() == 0 && texcoords.len() == 0 && raw_normals.len() == 0 && triangles.len() == 0 {
@@ -368,5 +401,7 @@ pub fn parse_obj(bytes: &[u8]) -> Result<Mesh, ParseError>
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names,
+        triangle_objects,
     })
 }

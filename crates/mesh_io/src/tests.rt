@@ -8,9 +8,10 @@ use crate::types::{
     is_finite_vec3,
 };
 use crate::{
-    JsonDoc, JsonVal, compute_diagnostics, compute_stats, parse_blend,
-    parse_blend_scene_with_options, parse_blend_with_options, parse_glb, parse_glb_with_threads,
-    parse_gltf_with_options, parse_json, parse_obj, parse_ply, parse_stl,
+    JsonDoc, JsonVal, compute_diagnostics, compute_stats, compute_triangle_islands,
+    filter_mesh_by_object, parse_blend, parse_blend_scene_with_options, parse_blend_with_options,
+    parse_fbx, parse_fbx_with_options, parse_glb, parse_glb_with_threads, parse_gltf_with_options,
+    parse_json, parse_obj, parse_ply, parse_stl,
 };
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -476,6 +477,8 @@ fn stats_degenerate_and_non_manifold_edges() {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let stats = compute_stats(&mesh);
     assert!(stats.vertex_count == 6);
@@ -1431,6 +1434,8 @@ fn diagnostics_disjoint_islands_and_flipped_winding() {
         triangles: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let ed = compute_diagnostics(&empty);
     assert!(ed.stats.vertex_count == 0 && ed.stats.triangle_count == 0);
@@ -1470,6 +1475,8 @@ fn diagnostics_disjoint_islands_and_flipped_winding() {
         triangles: tris2,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let id = compute_diagnostics(&islands);
     assert!(id.connected_components == 2);
@@ -1499,6 +1506,8 @@ fn diagnostics_disjoint_islands_and_flipped_winding() {
         triangles: qtris,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let qd = compute_diagnostics(&flipped_quad);
     assert!(qd.connected_components == 1);
@@ -1551,6 +1560,8 @@ fn diagnostics_inverted_normals_and_uvs() {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let d = compute_diagnostics(&mesh);
     assert!(d.inverted_normal_triangles == 3);
@@ -1611,6 +1622,8 @@ fn diagnostics_materials_and_textures_and_missing_refs() {
         triangles: Vec::new(),
         materials,
         textures,
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let d = compute_diagnostics(&mesh);
     assert!(d.material_count == 1);
@@ -1794,6 +1807,8 @@ fn build_strip_mesh(tri_count: usize, order: usize) -> Mesh {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     }
 }
 
@@ -1943,6 +1958,8 @@ fn stats_and_diagnostics_three_four_way_and_flipped_winding() {
             triangles: t_copy,
             materials: Vec::new(),
             textures: Vec::new(),
+            object_names: Vec::new(),
+            triangle_objects: Vec::new(),
         };
         let d = compute_diagnostics(&mesh);
         assert!(d.stats.vertex_count == 15);
@@ -1954,4 +1971,956 @@ fn stats_and_diagnostics_three_four_way_and_flipped_winding() {
         assert!(d.flipped_winding_edges == 1);
         rev += 1;
     }
+}
+
+// ---------------------------------------------------------------------------
+// Object metadata, triangle islands, filter_mesh_by_object, and Binary FBX
+// ---------------------------------------------------------------------------
+
+fn fbx_push_prop_i64(out: &mut Vec<u8>, v: i64) {
+    out.push(b'L');
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn fbx_push_prop_i32(out: &mut Vec<u8>, v: i32) {
+    out.push(b'I');
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn fbx_push_prop_f64(out: &mut Vec<u8>, v: f64) {
+    out.push(b'D');
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
+fn fbx_push_prop_str(out: &mut Vec<u8>, s: &[u8]) {
+    assert!(s.len() <= (u32::MAX as usize));
+    out.push(b'S');
+    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+    out.extend_from_slice(s);
+}
+
+fn fbx_push_prop_raw(out: &mut Vec<u8>, raw: &[u8]) {
+    assert!(raw.len() <= (u32::MAX as usize));
+    out.push(b'R');
+    out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+    out.extend_from_slice(raw);
+}
+
+fn fbx_zlib_store(raw: &[u8]) -> Vec<u8> {
+    assert!(raw.len() <= 65535);
+    let mut out: Vec<u8> = Vec::with_capacity(raw.len() + 11);
+    out.push(0x78);
+    out.push(0x01);
+    out.push(0x01); // BFINAL=1, BTYPE=00 (stored)
+    let len16 = raw.len() as u16;
+    out.extend_from_slice(&len16.to_le_bytes());
+    out.extend_from_slice(&(!len16).to_le_bytes());
+    out.extend_from_slice(raw);
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    let mut i: usize = 0;
+    while i < raw.len() {
+        s1 = s1.wrapping_add(raw[i] as u32) % 65521;
+        s2 = s2.wrapping_add(s1) % 65521;
+        i += 1;
+    }
+    let adler = (s2 << 16) | s1;
+    out.extend_from_slice(&adler.to_be_bytes());
+    out
+}
+
+fn fbx_push_prop_f64_arr(out: &mut Vec<u8>, vals: &[f64], compress: bool) {
+    assert!(vals.len() <= 8191);
+    let mut raw: Vec<u8> = Vec::with_capacity(vals.len() * 8);
+    let mut i: usize = 0;
+    while i < vals.len() {
+        push_f64_le(&mut raw, vals[i]);
+        i += 1;
+    }
+    assert!(raw.len() <= 65535);
+    out.push(b'd');
+    out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    if compress {
+        let z = fbx_zlib_store(raw.as_slice());
+        assert!(z.len() <= (u32::MAX as usize));
+        out.extend_from_slice(&(1_u32).to_le_bytes());
+        out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        out.extend_from_slice(z.as_slice());
+    } else {
+        out.extend_from_slice(&(0_u32).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(raw.as_slice());
+    }
+}
+
+fn fbx_push_prop_i32_arr(out: &mut Vec<u8>, vals: &[i32], compress: bool) {
+    assert!(vals.len() <= 16383);
+    let mut raw: Vec<u8> = Vec::with_capacity(vals.len() * 4);
+    let mut i: usize = 0;
+    while i < vals.len() {
+        push_i32_le(&mut raw, vals[i]);
+        i += 1;
+    }
+    assert!(raw.len() <= 65535);
+    out.push(b'i');
+    out.extend_from_slice(&(vals.len() as u32).to_le_bytes());
+    if compress {
+        let z = fbx_zlib_store(raw.as_slice());
+        assert!(z.len() <= (u32::MAX as usize));
+        out.extend_from_slice(&(1_u32).to_le_bytes());
+        out.extend_from_slice(&(z.len() as u32).to_le_bytes());
+        out.extend_from_slice(z.as_slice());
+    } else {
+        out.extend_from_slice(&(0_u32).to_le_bytes());
+        out.extend_from_slice(&(raw.len() as u32).to_le_bytes());
+        out.extend_from_slice(raw.as_slice());
+    }
+}
+
+fn fbx_node(
+    is_64bit: bool,
+    base_off: usize,
+    name: &[u8],
+    num_props: usize,
+    props: &[u8],
+    children: &[u8],
+) -> Vec<u8> {
+    assert!(name.len() < 256);
+    assert!(num_props <= (u32::MAX as usize));
+    assert!(props.len() <= (u32::MAX as usize));
+    let hdr_len: usize = if is_64bit { 25 } else { 13 };
+    let null_len: usize = if is_64bit { 25 } else { 13 };
+    let child_block_len = if children.is_empty() {
+        0
+    } else {
+        children.len().checked_add(null_len).unwrap()
+    };
+    let end_off = base_off
+        .checked_add(hdr_len)
+        .and_then(|v| v.checked_add(name.len()))
+        .and_then(|v| v.checked_add(props.len()))
+        .and_then(|v| v.checked_add(child_block_len))
+        .unwrap();
+    assert!(end_off >= base_off && end_off <= (u32::MAX as usize));
+    let mut out: Vec<u8> = Vec::with_capacity(end_off - base_off);
+    if is_64bit {
+        push_u64_le(&mut out, end_off as u64);
+        push_u64_le(&mut out, num_props as u64);
+        push_u64_le(&mut out, props.len() as u64);
+    } else {
+        out.extend_from_slice(&(end_off as u32).to_le_bytes());
+        out.extend_from_slice(&(num_props as u32).to_le_bytes());
+        out.extend_from_slice(&(props.len() as u32).to_le_bytes());
+    }
+    out.push(name.len() as u8);
+    out.extend_from_slice(name);
+    out.extend_from_slice(props);
+    if !children.is_empty() {
+        out.extend_from_slice(children);
+        let mut z: usize = 0;
+        while z < null_len {
+            out.push(0);
+            z += 1;
+        }
+    }
+    out
+}
+
+fn fbx_finish_doc(version: u32, body: &[u8]) -> Vec<u8> {
+    let is_64bit = version >= 7500;
+    let mut out: Vec<u8> = Vec::new();
+    out.extend_from_slice(b"Kaydara FBX Binary  \x00\x1a\x00");
+    out.extend_from_slice(&version.to_le_bytes());
+    out.extend_from_slice(body);
+    let null_len: usize = if is_64bit { 25 } else { 13 };
+    let mut z: usize = 0;
+    while z < null_len {
+        out.push(0);
+        z += 1;
+    }
+    out
+}
+
+fn fbx_p_i32(is_64bit: bool, base: usize, key: &[u8], val: i32) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    fbx_push_prop_str(&mut p, key);
+    fbx_push_prop_str(&mut p, b"int");
+    fbx_push_prop_str(&mut p, b"Integer");
+    fbx_push_prop_str(&mut p, b"");
+    fbx_push_prop_i32(&mut p, val);
+    fbx_node(is_64bit, base, b"P", 5, p.as_slice(), &[])
+}
+
+fn fbx_p_vec3(is_64bit: bool, base: usize, key: &[u8], pty: &[u8], x: f64, y: f64, z: f64) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    fbx_push_prop_str(&mut p, key);
+    fbx_push_prop_str(&mut p, pty);
+    fbx_push_prop_str(&mut p, b"");
+    fbx_push_prop_str(&mut p, b"A");
+    fbx_push_prop_f64(&mut p, x);
+    fbx_push_prop_f64(&mut p, y);
+    fbx_push_prop_f64(&mut p, z);
+    fbx_node(is_64bit, base, b"P", 7, p.as_slice(), &[])
+}
+
+fn fbx_p_f64(is_64bit: bool, base: usize, key: &[u8], val: f64) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    fbx_push_prop_str(&mut p, key);
+    fbx_push_prop_str(&mut p, b"Number");
+    fbx_push_prop_str(&mut p, b"");
+    fbx_push_prop_str(&mut p, b"A");
+    fbx_push_prop_f64(&mut p, val);
+    fbx_node(is_64bit, base, b"P", 5, p.as_slice(), &[])
+}
+
+fn fbx_conn_oo(is_64bit: bool, base: usize, child: i64, parent: i64) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    fbx_push_prop_str(&mut p, b"OO");
+    fbx_push_prop_i64(&mut p, child);
+    fbx_push_prop_i64(&mut p, parent);
+    fbx_node(is_64bit, base, b"C", 3, p.as_slice(), &[])
+}
+
+fn fbx_conn_op(is_64bit: bool, base: usize, child: i64, parent: i64, prop: &[u8]) -> Vec<u8> {
+    let mut p: Vec<u8> = Vec::new();
+    fbx_push_prop_str(&mut p, b"OP");
+    fbx_push_prop_i64(&mut p, child);
+    fbx_push_prop_i64(&mut p, parent);
+    fbx_push_prop_str(&mut p, prop);
+    fbx_node(is_64bit, base, b"C", 4, p.as_slice(), &[])
+}
+
+fn fbx_hdr_len(is_64bit: bool) -> usize {
+    if is_64bit { 25 } else { 13 }
+}
+
+fn fbx_add(a: usize, b: usize) -> usize {
+    a.checked_add(b).unwrap()
+}
+
+fn fbx_build_v7400_sample(include_bad_zlib: bool) -> Vec<u8> {
+    let png_1x1: [u8; 69] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+        0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let root_off: usize = 27;
+    let is64 = false;
+    {
+        let h = fbx_hdr_len(is64);
+        // Objects node
+        let mut objs_ch: Vec<u8> = Vec::new();
+        let objs_ch_base = fbx_add(fbx_add(root_off, h), 7); // "Objects"
+
+        // Geometry 1001
+        let mut gp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut gp, 1001);
+        fbx_push_prop_str(&mut gp, b"TriGeom\x00\x01Geometry");
+        fbx_push_prop_str(&mut gp, b"Mesh");
+        let g_ch_base = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 8), gp.len());
+        let mut g_ch: Vec<u8> = Vec::new();
+
+        let mut vp: Vec<u8> = Vec::new();
+        if include_bad_zlib {
+            vp.push(b'd');
+            vp.extend_from_slice(&(9_u32).to_le_bytes());
+            vp.extend_from_slice(&(1_u32).to_le_bytes());
+            vp.extend_from_slice(&(4_u32).to_le_bytes());
+            vp.extend_from_slice(&[0x78, 0x9c, 0xff, 0xff]);
+        } else {
+            fbx_push_prop_f64_arr(&mut vp, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], false);
+        }
+        let vn = fbx_node(is64, fbx_add(g_ch_base, g_ch.len()), b"Vertices", 1, vp.as_slice(), &[]);
+        g_ch.extend_from_slice(vn.as_slice());
+
+        let mut pvip: Vec<u8> = Vec::new();
+        fbx_push_prop_i32_arr(&mut pvip, &[0, 1, -3], false);
+        let pvin = fbx_node(is64, fbx_add(g_ch_base, g_ch.len()), b"PolygonVertexIndex", 1, pvip.as_slice(), &[]);
+        g_ch.extend_from_slice(pvin.as_slice());
+
+        // LayerElementNormal (ByPolygonVertex, Direct)
+        let mut lnp: Vec<u8> = Vec::new();
+        fbx_push_prop_i32(&mut lnp, 0);
+        let ln_base = fbx_add(fbx_add(fbx_add(fbx_add(g_ch_base, g_ch.len()), h), 18), lnp.len());
+        let mut ln_ch: Vec<u8> = Vec::new();
+        let mut mp: Vec<u8> = Vec::new();
+        fbx_push_prop_str(&mut mp, b"ByPolygonVertex");
+        let mn = fbx_node(is64, fbx_add(ln_base, ln_ch.len()), b"MappingInformationType", 1, mp.as_slice(), &[]);
+        ln_ch.extend_from_slice(mn.as_slice());
+        let mut rp: Vec<u8> = Vec::new();
+        fbx_push_prop_str(&mut rp, b"Direct");
+        let rn = fbx_node(is64, fbx_add(ln_base, ln_ch.len()), b"ReferenceInformationType", 1, rp.as_slice(), &[]);
+        ln_ch.extend_from_slice(rn.as_slice());
+        let mut np: Vec<u8> = Vec::new();
+        fbx_push_prop_f64_arr(&mut np, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0], false);
+        let nn = fbx_node(is64, fbx_add(ln_base, ln_ch.len()), b"Normals", 1, np.as_slice(), &[]);
+        ln_ch.extend_from_slice(nn.as_slice());
+        let lnn = fbx_node(is64, fbx_add(g_ch_base, g_ch.len()), b"LayerElementNormal", 1, lnp.as_slice(), ln_ch.as_slice());
+        g_ch.extend_from_slice(lnn.as_slice());
+
+        // LayerElementUV (ByPolygonVertex, IndexToDirect, check v = 1 - raw_v)
+        let mut lup: Vec<u8> = Vec::new();
+        fbx_push_prop_i32(&mut lup, 0);
+        let lu_base = fbx_add(fbx_add(fbx_add(fbx_add(g_ch_base, g_ch.len()), h), 14), lup.len());
+        let mut lu_ch: Vec<u8> = Vec::new();
+        let um = fbx_node(is64, fbx_add(lu_base, lu_ch.len()), b"MappingInformationType", 1, mp.as_slice(), &[]);
+        lu_ch.extend_from_slice(um.as_slice());
+        let mut urp: Vec<u8> = Vec::new();
+        fbx_push_prop_str(&mut urp, b"IndexToDirect");
+        let ur = fbx_node(is64, fbx_add(lu_base, lu_ch.len()), b"ReferenceInformationType", 1, urp.as_slice(), &[]);
+        lu_ch.extend_from_slice(ur.as_slice());
+        let mut uvp: Vec<u8> = Vec::new();
+        fbx_push_prop_f64_arr(&mut uvp, &[0.0, 0.25, 1.0, 0.25, 0.5, 0.75], false);
+        let uvn = fbx_node(is64, fbx_add(lu_base, lu_ch.len()), b"UV", 1, uvp.as_slice(), &[]);
+        lu_ch.extend_from_slice(uvn.as_slice());
+        let mut uvip: Vec<u8> = Vec::new();
+        fbx_push_prop_i32_arr(&mut uvip, &[0, 1, 2], false);
+        let uvin = fbx_node(is64, fbx_add(lu_base, lu_ch.len()), b"UVIndex", 1, uvip.as_slice(), &[]);
+        lu_ch.extend_from_slice(uvin.as_slice());
+        let lun = fbx_node(is64, fbx_add(g_ch_base, g_ch.len()), b"LayerElementUV", 1, lup.as_slice(), lu_ch.as_slice());
+        g_ch.extend_from_slice(lun.as_slice());
+
+        let geom_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Geometry", 3, gp.as_slice(), g_ch.as_slice());
+        objs_ch.extend_from_slice(geom_node.as_slice());
+
+        // Model 2001 ("HeroTri")
+        let mut modp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut modp, 2001);
+        fbx_push_prop_str(&mut modp, b"HeroTri\x00\x01Model");
+        fbx_push_prop_str(&mut modp, b"Mesh");
+        let mod_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Model", 3, modp.as_slice(), &[]);
+        objs_ch.extend_from_slice(mod_node.as_slice());
+
+        // Material 3001
+        let mut matp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut matp, 3001);
+        fbx_push_prop_str(&mut matp, b"RedMat\x00\x01Material");
+        fbx_push_prop_str(&mut matp, b"");
+        let mat_p70_off = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 8), matp.len());
+        let mp70_base = fbx_add(fbx_add(mat_p70_off, h), 12);
+        let mut mp70_ch: Vec<u8> = Vec::new();
+        let p_diff = fbx_p_vec3(is64, fbx_add(mp70_base, mp70_ch.len()), b"DiffuseColor", b"Color", 0.2, 0.4, 0.8);
+        mp70_ch.extend_from_slice(p_diff.as_slice());
+        let p_emit = fbx_p_vec3(is64, fbx_add(mp70_base, mp70_ch.len()), b"EmissiveColor", b"Color", 0.1, 0.0, 0.0);
+        mp70_ch.extend_from_slice(p_emit.as_slice());
+        let p_met = fbx_p_f64(is64, fbx_add(mp70_base, mp70_ch.len()), b"Metallic", 0.5);
+        mp70_ch.extend_from_slice(p_met.as_slice());
+        let p_rgh = fbx_p_f64(is64, fbx_add(mp70_base, mp70_ch.len()), b"Roughness", 0.3);
+        mp70_ch.extend_from_slice(p_rgh.as_slice());
+        let mp70 = fbx_node(is64, mat_p70_off, b"Properties70", 0, &[], mp70_ch.as_slice());
+        let mat_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Material", 3, matp.as_slice(), mp70.as_slice());
+        objs_ch.extend_from_slice(mat_node.as_slice());
+
+        // Texture 4001 & Video 5001 (embedded 1x1 red PNG)
+        let mut texp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut texp, 4001);
+        fbx_push_prop_str(&mut texp, b"RedTex\x00\x01Texture");
+        fbx_push_prop_str(&mut texp, b"");
+        let tex_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Texture", 3, texp.as_slice(), &[]);
+        objs_ch.extend_from_slice(tex_node.as_slice());
+
+        let mut vidp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut vidp, 5001);
+        fbx_push_prop_str(&mut vidp, b"RedVid\x00\x01Video");
+        fbx_push_prop_str(&mut vidp, b"Clip");
+        let v_ch_base = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 5), vidp.len());
+        let mut cp: Vec<u8> = Vec::new();
+        fbx_push_prop_raw(&mut cp, &png_1x1);
+        let c_node = fbx_node(is64, v_ch_base, b"Content", 1, cp.as_slice(), &[]);
+        let vid_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Video", 3, vidp.as_slice(), c_node.as_slice());
+        objs_ch.extend_from_slice(vid_node.as_slice());
+
+        let mut top: Vec<u8> = Vec::new();
+        let objs_node = fbx_node(is64, root_off, b"Objects", 0, &[], objs_ch.as_slice());
+        top.extend_from_slice(objs_node.as_slice());
+
+        // Connections
+        let con_ch_base = fbx_add(fbx_add(fbx_add(root_off, top.len()), h), 11);
+        let mut con_ch: Vec<u8> = Vec::new();
+        let c1 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 2001, 0);
+        con_ch.extend_from_slice(c1.as_slice());
+        let c2 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 1001, 2001);
+        con_ch.extend_from_slice(c2.as_slice());
+        let c3 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 3001, 2001);
+        con_ch.extend_from_slice(c3.as_slice());
+        let c4 = fbx_conn_op(is64, fbx_add(con_ch_base, con_ch.len()), 4001, 3001, b"DiffuseColor");
+        con_ch.extend_from_slice(c4.as_slice());
+        let c5 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 5001, 4001);
+        con_ch.extend_from_slice(c5.as_slice());
+        let con_node = fbx_node(is64, fbx_add(root_off, top.len()), b"Connections", 0, &[], con_ch.as_slice());
+        top.extend_from_slice(con_node.as_slice());
+        fbx_finish_doc(7400, top.as_slice())
+    }
+}
+
+fn fbx_build_v7500_zup_multi_obj(create_cycle: bool) -> Vec<u8> {
+    let root_off: usize = 27;
+    let is64 = true;
+    {
+        let h = fbx_hdr_len(is64);
+        let mut top: Vec<u8> = Vec::new();
+
+        // GlobalSettings: LH Z-up (UpAxis=2, FrontAxis=1 (+Y), CoordAxis=0 (+X)) -> det = -1!
+        let gs_p70_off = fbx_add(fbx_add(root_off, h), 14);
+        let gs_p70_base = fbx_add(fbx_add(gs_p70_off, h), 12);
+        let mut gsp: Vec<u8> = Vec::new();
+        let a1 = fbx_p_i32(is64, fbx_add(gs_p70_base, gsp.len()), b"UpAxis", 2);
+        gsp.extend_from_slice(a1.as_slice());
+        let a2 = fbx_p_i32(is64, fbx_add(gs_p70_base, gsp.len()), b"UpAxisSign", 1);
+        gsp.extend_from_slice(a2.as_slice());
+        let a3 = fbx_p_i32(is64, fbx_add(gs_p70_base, gsp.len()), b"FrontAxis", 1);
+        gsp.extend_from_slice(a3.as_slice());
+        let a4 = fbx_p_i32(is64, fbx_add(gs_p70_base, gsp.len()), b"FrontAxisSign", 1);
+        gsp.extend_from_slice(a4.as_slice());
+        let a5 = fbx_p_i32(is64, fbx_add(gs_p70_base, gsp.len()), b"CoordAxis", 0);
+        gsp.extend_from_slice(a5.as_slice());
+        let a6 = fbx_p_i32(is64, fbx_add(gs_p70_base, gsp.len()), b"CoordAxisSign", 1);
+        gsp.extend_from_slice(a6.as_slice());
+        let gs_p70 = fbx_node(is64, gs_p70_off, b"Properties70", 0, &[], gsp.as_slice());
+        let gs_node = fbx_node(is64, root_off, b"GlobalSettings", 0, &[], gs_p70.as_slice());
+        top.extend_from_slice(gs_node.as_slice());
+
+        // Objects
+        let objs_ch_base = fbx_add(fbx_add(fbx_add(root_off, top.len()), h), 7);
+        let mut objs_ch: Vec<u8> = Vec::new();
+
+        // Geometry 101: two triangles (0,1,2) and (0,2,3) in XY plane with Z=0, compressed via zlib
+        let mut g1p: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut g1p, 101);
+        fbx_push_prop_str(&mut g1p, b"QuadGeom\x00\x01Geometry");
+        fbx_push_prop_str(&mut g1p, b"Mesh");
+        let g1_ch_base = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 8), g1p.len());
+        let mut g1_ch: Vec<u8> = Vec::new();
+        let mut v1p: Vec<u8> = Vec::new();
+        fbx_push_prop_f64_arr(
+            &mut v1p,
+            &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0],
+            true,
+        );
+        let v1n = fbx_node(is64, fbx_add(g1_ch_base, g1_ch.len()), b"Vertices", 1, v1p.as_slice(), &[]);
+        g1_ch.extend_from_slice(v1n.as_slice());
+        let mut pvi1p: Vec<u8> = Vec::new();
+        fbx_push_prop_i32_arr(&mut pvi1p, &[0, 1, -3, 0, 2, -4], true);
+        let pvi1n = fbx_node(is64, fbx_add(g1_ch_base, g1_ch.len()), b"PolygonVertexIndex", 1, pvi1p.as_slice(), &[]);
+        g1_ch.extend_from_slice(pvi1n.as_slice());
+        // Multi-material ByPolygon: tri 0 -> slot 0, tri 1 -> slot 1
+        let mut lmp: Vec<u8> = Vec::new();
+        fbx_push_prop_i32(&mut lmp, 0);
+        let lm_base = fbx_add(fbx_add(fbx_add(fbx_add(g1_ch_base, g1_ch.len()), h), 20), lmp.len());
+        let mut lm_ch: Vec<u8> = Vec::new();
+        let mut lmm: Vec<u8> = Vec::new();
+        fbx_push_prop_str(&mut lmm, b"ByPolygon");
+        let lmmn = fbx_node(is64, fbx_add(lm_base, lm_ch.len()), b"MappingInformationType", 1, lmm.as_slice(), &[]);
+        lm_ch.extend_from_slice(lmmn.as_slice());
+        let mut lmarr: Vec<u8> = Vec::new();
+        fbx_push_prop_i32_arr(&mut lmarr, &[0, 1], true);
+        let lmarrn = fbx_node(is64, fbx_add(lm_base, lm_ch.len()), b"Materials", 1, lmarr.as_slice(), &[]);
+        lm_ch.extend_from_slice(lmarrn.as_slice());
+        let lmn = fbx_node(is64, fbx_add(g1_ch_base, g1_ch.len()), b"LayerElementMaterial", 1, lmp.as_slice(), lm_ch.as_slice());
+        g1_ch.extend_from_slice(lmn.as_slice());
+        // Normal (ByVertice) pointing +Z (0, 0, 1) -> after Z-up basis maps to +Y (0, 1, 0)!
+        let mut lnp: Vec<u8> = Vec::new();
+        fbx_push_prop_i32(&mut lnp, 0);
+        let ln_base = fbx_add(fbx_add(fbx_add(fbx_add(g1_ch_base, g1_ch.len()), h), 18), lnp.len());
+        let mut ln_ch: Vec<u8> = Vec::new();
+        let mut lnm: Vec<u8> = Vec::new();
+        fbx_push_prop_str(&mut lnm, b"ByVertice");
+        let lnmn = fbx_node(is64, fbx_add(ln_base, ln_ch.len()), b"MappingInformationType", 1, lnm.as_slice(), &[]);
+        ln_ch.extend_from_slice(lnmn.as_slice());
+        let mut lnarr: Vec<u8> = Vec::new();
+        fbx_push_prop_f64_arr(
+            &mut lnarr,
+            &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0],
+            true,
+        );
+        let lnarrn = fbx_node(is64, fbx_add(ln_base, ln_ch.len()), b"Normals", 1, lnarr.as_slice(), &[]);
+        ln_ch.extend_from_slice(lnarrn.as_slice());
+        let lnn = fbx_node(is64, fbx_add(g1_ch_base, g1_ch.len()), b"LayerElementNormal", 1, lnp.as_slice(), ln_ch.as_slice());
+        g1_ch.extend_from_slice(lnn.as_slice());
+
+        let g1_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Geometry", 3, g1p.as_slice(), g1_ch.as_slice());
+        objs_ch.extend_from_slice(g1_node.as_slice());
+
+        // Parent Model 201 ("ParentRig"): translated (10, 0, 0) in source coords
+        let mut m1p: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut m1p, 201);
+        fbx_push_prop_str(&mut m1p, b"ParentRig\x00\x01Model");
+        fbx_push_prop_str(&mut m1p, b"Null");
+        let m1p70_off = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 5), m1p.len());
+        let m1p70_base = fbx_add(fbx_add(m1p70_off, h), 12);
+        let m1_t = fbx_p_vec3(is64, m1p70_base, b"Lcl Translation", b"Lcl Translation", 10.0, 0.0, 0.0);
+        let m1p70 = fbx_node(is64, m1p70_off, b"Properties70", 0, &[], m1_t.as_slice());
+        let m1_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Model", 3, m1p.as_slice(), m1p70.as_slice());
+        objs_ch.extend_from_slice(m1_node.as_slice());
+
+        // Child Model 202 ("QuadChild"): PreRotation Z=90, Lcl Translation (0, 2, 0), Lcl Scaling (1,1,1)
+        let mut m2p: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut m2p, 202);
+        fbx_push_prop_str(&mut m2p, b"QuadChild\x00\x01Model");
+        fbx_push_prop_str(&mut m2p, b"Mesh");
+        let m2p70_off = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 5), m2p.len());
+        let m2p70_base = fbx_add(fbx_add(m2p70_off, h), 12);
+        let mut m2p70_ch: Vec<u8> = Vec::new();
+        let m2_t = fbx_p_vec3(is64, fbx_add(m2p70_base, m2p70_ch.len()), b"Lcl Translation", b"Lcl Translation", 0.0, 2.0, 0.0);
+        m2p70_ch.extend_from_slice(m2_t.as_slice());
+        let m2_pre = fbx_p_vec3(is64, fbx_add(m2p70_base, m2p70_ch.len()), b"PreRotation", b"Vector3D", 0.0, 0.0, 90.0);
+        m2p70_ch.extend_from_slice(m2_pre.as_slice());
+        let m2p70 = fbx_node(is64, m2p70_off, b"Properties70", 0, &[], m2p70_ch.as_slice());
+        let m2_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Model", 3, m2p.as_slice(), m2p70.as_slice());
+        objs_ch.extend_from_slice(m2_node.as_slice());
+
+        // Second Model 203 ("SecondObj") reusing geometry 101 at (0, 0, 5)
+        let mut m3p: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut m3p, 203);
+        fbx_push_prop_str(&mut m3p, b"SecondObj\x00\x01Model");
+        fbx_push_prop_str(&mut m3p, b"Mesh");
+        let m3p70_off = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 5), m3p.len());
+        let m3p70_base = fbx_add(fbx_add(m3p70_off, h), 12);
+        let m3_t = fbx_p_vec3(is64, m3p70_base, b"Lcl Translation", b"Lcl Translation", 0.0, 0.0, 5.0);
+        let m3p70 = fbx_node(is64, m3p70_off, b"Properties70", 0, &[], m3_t.as_slice());
+        let m3_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Model", 3, m3p.as_slice(), m3p70.as_slice());
+        objs_ch.extend_from_slice(m3_node.as_slice());
+
+        // Materials 301 (red) and 302 (green)
+        let mut mat1p: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut mat1p, 301);
+        fbx_push_prop_str(&mut mat1p, b"MatA\x00\x01Material");
+        fbx_push_prop_str(&mut mat1p, b"");
+        let mp1_off = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 8), mat1p.len());
+        let mp1_base = fbx_add(fbx_add(mp1_off, h), 12);
+        let mp1_d = fbx_p_vec3(is64, mp1_base, b"DiffuseColor", b"Color", 1.0, 0.0, 0.0);
+        let mp1_p70 = fbx_node(is64, mp1_off, b"Properties70", 0, &[], mp1_d.as_slice());
+        let mat1_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Material", 3, mat1p.as_slice(), mp1_p70.as_slice());
+        objs_ch.extend_from_slice(mat1_node.as_slice());
+
+        let mut mat2p: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut mat2p, 302);
+        fbx_push_prop_str(&mut mat2p, b"MatB\x00\x01Material");
+        fbx_push_prop_str(&mut mat2p, b"");
+        let mp2_off = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 8), mat2p.len());
+        let mp2_base = fbx_add(fbx_add(mp2_off, h), 12);
+        let mp2_d = fbx_p_vec3(is64, mp2_base, b"DiffuseColor", b"Color", 0.0, 1.0, 0.0);
+        let mp2_p70 = fbx_node(is64, mp2_off, b"Properties70", 0, &[], mp2_d.as_slice());
+        let mat2_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Material", 3, mat2p.as_slice(), mp2_p70.as_slice());
+        objs_ch.extend_from_slice(mat2_node.as_slice());
+
+        let objs_node = fbx_node(is64, fbx_add(root_off, top.len()), b"Objects", 0, &[], objs_ch.as_slice());
+        top.extend_from_slice(objs_node.as_slice());
+
+        // Connections
+        let con_ch_base = fbx_add(fbx_add(fbx_add(root_off, top.len()), h), 11);
+        let mut con_ch: Vec<u8> = Vec::new();
+        let c1 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 202, 201);
+        con_ch.extend_from_slice(c1.as_slice());
+        if create_cycle {
+            let cyc = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 201, 202);
+            con_ch.extend_from_slice(cyc.as_slice());
+        }
+        let c2 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 101, 202);
+        con_ch.extend_from_slice(c2.as_slice());
+        let c3 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 101, 203);
+        con_ch.extend_from_slice(c3.as_slice());
+        let c4 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 301, 202);
+        con_ch.extend_from_slice(c4.as_slice());
+        let c5 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 302, 202);
+        con_ch.extend_from_slice(c5.as_slice());
+        let con_node = fbx_node(is64, fbx_add(root_off, top.len()), b"Connections", 0, &[], con_ch.as_slice());
+        top.extend_from_slice(con_node.as_slice());
+        fbx_finish_doc(7500, top.as_slice())
+    }
+}
+
+fn fbx_build_external_tex_doc(rel_path: &[u8]) -> Vec<u8> {
+    let root_off: usize = 27;
+    let is64 = false;
+    {
+        let h = fbx_hdr_len(is64);
+        let objs_ch_base = fbx_add(fbx_add(root_off, h), 7);
+        let mut objs_ch: Vec<u8> = Vec::new();
+
+        let mut gp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut gp, 1001);
+        fbx_push_prop_str(&mut gp, b"ExtGeom\x00\x01Geometry");
+        fbx_push_prop_str(&mut gp, b"Mesh");
+        let g_ch_base = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 8), gp.len());
+        let mut g_ch: Vec<u8> = Vec::new();
+        let mut vp: Vec<u8> = Vec::new();
+        fbx_push_prop_f64_arr(&mut vp, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0], false);
+        let vn = fbx_node(is64, fbx_add(g_ch_base, g_ch.len()), b"Vertices", 1, vp.as_slice(), &[]);
+        g_ch.extend_from_slice(vn.as_slice());
+        let mut pvip: Vec<u8> = Vec::new();
+        fbx_push_prop_i32_arr(&mut pvip, &[0, 1, -3], false);
+        let pvin = fbx_node(is64, fbx_add(g_ch_base, g_ch.len()), b"PolygonVertexIndex", 1, pvip.as_slice(), &[]);
+        g_ch.extend_from_slice(pvin.as_slice());
+        let geom_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Geometry", 3, gp.as_slice(), g_ch.as_slice());
+        objs_ch.extend_from_slice(geom_node.as_slice());
+
+        let mut modp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut modp, 2001);
+        fbx_push_prop_str(&mut modp, b"ExtObj\x00\x01Model");
+        fbx_push_prop_str(&mut modp, b"Mesh");
+        let mod_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Model", 3, modp.as_slice(), &[]);
+        objs_ch.extend_from_slice(mod_node.as_slice());
+
+        let mut matp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut matp, 3001);
+        fbx_push_prop_str(&mut matp, b"ExtMat\x00\x01Material");
+        fbx_push_prop_str(&mut matp, b"");
+        let mat_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Material", 3, matp.as_slice(), &[]);
+        objs_ch.extend_from_slice(mat_node.as_slice());
+
+        let mut texp: Vec<u8> = Vec::new();
+        fbx_push_prop_i64(&mut texp, 4001);
+        fbx_push_prop_str(&mut texp, b"ExtTex\x00\x01Texture");
+        fbx_push_prop_str(&mut texp, b"");
+        let t_ch_base = fbx_add(fbx_add(fbx_add(fbx_add(objs_ch_base, objs_ch.len()), h), 7), texp.len());
+        let mut rfp: Vec<u8> = Vec::new();
+        fbx_push_prop_str(&mut rfp, rel_path);
+        let rf_node = fbx_node(is64, t_ch_base, b"RelativeFilename", 1, rfp.as_slice(), &[]);
+        let tex_node = fbx_node(is64, fbx_add(objs_ch_base, objs_ch.len()), b"Texture", 3, texp.as_slice(), rf_node.as_slice());
+        objs_ch.extend_from_slice(tex_node.as_slice());
+
+        let mut top: Vec<u8> = Vec::new();
+        let objs_node = fbx_node(is64, root_off, b"Objects", 0, &[], objs_ch.as_slice());
+        top.extend_from_slice(objs_node.as_slice());
+
+        let con_ch_base = fbx_add(fbx_add(fbx_add(root_off, top.len()), h), 11);
+        let mut con_ch: Vec<u8> = Vec::new();
+        let c1 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 1001, 2001);
+        con_ch.extend_from_slice(c1.as_slice());
+        let c2 = fbx_conn_oo(is64, fbx_add(con_ch_base, con_ch.len()), 3001, 2001);
+        con_ch.extend_from_slice(c2.as_slice());
+        let c3 = fbx_conn_op(is64, fbx_add(con_ch_base, con_ch.len()), 4001, 3001, b"DiffuseColor");
+        con_ch.extend_from_slice(c3.as_slice());
+        let con_node = fbx_node(is64, fbx_add(root_off, top.len()), b"Connections", 0, &[], con_ch.as_slice());
+        top.extend_from_slice(con_node.as_slice());
+        fbx_finish_doc(7400, top.as_slice())
+    }
+}
+
+#[test]
+fn obj_object_and_group_names_and_filter() {
+    let src = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 2 0 0\nv 3 0 0\nv 2 1 0\no FirstObj\nf 1 2 3\ng SecondGrp\nf 4 5 6\n";
+    let mesh = match parse_obj(src) {
+        Ok(m) => m,
+        Err(_) => panic!("named obj failed to parse"),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.object_names.len() == 2);
+    assert!(mesh.object_names[0].as_str() == "FirstObj");
+    assert!(mesh.object_names[1].as_str() == "SecondGrp");
+    assert!(mesh.triangle_objects.len() == 2);
+    assert!(mesh.triangle_objects[0] == 0 && mesh.triangle_objects[1] == 1);
+
+    let sub = match filter_mesh_by_object(&mesh, "SecondGrp") {
+        Some(m) => m,
+        None => panic!("expected SecondGrp to match"),
+    };
+    assert_mesh_invariants(&sub);
+    assert!(sub.positions.len() == 3 && sub.triangles.len() == 1);
+    assert!(sub.object_names.len() == 1 && sub.object_names[0].as_str() == "SecondGrp");
+    assert!(sub.triangle_objects.len() == 1 && sub.triangle_objects[0] == 0);
+    assert!(approx_eq(sub.positions[0].x, 2.0, 1.0e-5));
+    assert!(filter_mesh_by_object(&mesh, "Missing").is_none());
+
+    let unnamed = b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n";
+    let um = match parse_obj(unnamed) {
+        Ok(m) => m,
+        Err(_) => panic!("unnamed obj failed"),
+    };
+    assert!(um.object_names.len() == 1 && um.object_names[0].as_str() == "default");
+    assert!(um.triangle_objects.len() == 1 && um.triangle_objects[0] == 0);
+}
+
+#[test]
+fn gltf_and_blend_object_name_extraction() {
+    let mut bin: Vec<u8> = Vec::new();
+    push_f32_le(&mut bin, 0.0); push_f32_le(&mut bin, 0.0); push_f32_le(&mut bin, 0.0);
+    push_f32_le(&mut bin, 1.0); push_f32_le(&mut bin, 0.0); push_f32_le(&mut bin, 0.0);
+    push_f32_le(&mut bin, 0.0); push_f32_le(&mut bin, 1.0); push_f32_le(&mut bin, 0.0);
+    let mut json_buf: Vec<u8> = Vec::new();
+    json_buf.extend_from_slice(
+        b"{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0,1]}],\"nodes\":[{\"name\":\"NodeAlpha\",\"mesh\":0},{\"mesh\":0}],\"meshes\":[{\"name\":\"MeshFallback\",\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}",
+    );
+    while json_buf.len() % 4 != 0 {
+        json_buf.push(b' ');
+    }
+    assert!(json_buf.len() < 4096 && bin.len() < 4096);
+    let total_len = 12 + 8 + json_buf.len() + 8 + bin.len();
+    assert!(total_len <= (u32::MAX as usize));
+    let mut glb: Vec<u8> = Vec::new();
+    glb.extend_from_slice(&(0x4654_6c67_u32).to_le_bytes());
+    glb.extend_from_slice(&(2_u32).to_le_bytes());
+    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&(json_buf.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&(0x4e4f_534a_u32).to_le_bytes());
+    glb.extend_from_slice(json_buf.as_slice());
+    glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&(0x004e_4942_u32).to_le_bytes());
+    glb.extend_from_slice(bin.as_slice());
+    let gm = match parse_glb(glb.as_slice()) {
+        Ok(m) => m,
+        Err(_) => panic!("named glb failed"),
+    };
+    assert_mesh_invariants(&gm);
+    assert!(gm.object_names.len() == 2);
+    assert!(gm.triangle_objects.len() == 2);
+    assert!(filter_mesh_by_object(&gm, "NodeAlpha").is_some());
+    assert!(filter_mesh_by_object(&gm, "MeshFallback").is_some());
+
+    // Synthetic .blend with ID.name = "OBBodyPart" -> stripped to "BodyPart"
+    let names: [&[u8]; 10] = [
+        b"name[16]", b"id", b"type", b"*data", b"totvert", b"totpoly", b"totloop",
+        b"*poly_offset_indices", b"vdata", b"ldata",
+    ];
+    let names2: [&[u8]; 12] = [
+        names[0], names[1], names[2], names[3], names[4], names[5], names[6],
+        names[7], names[8], names[9], b"*layers", b"totlayer",
+    ];
+    let types: [&[u8]; 8] = [
+        b"char", b"short", b"int", b"void", b"ID", b"Object", b"CustomDataLayer", b"CustomData",
+    ];
+    let types2: [&[u8]; 9] = [
+        types[0], types[1], types[2], types[3], types[4], types[5], types[6], types[7], b"Mesh",
+    ];
+    let tlens: [u16; 9] = [1, 2, 4, 0, 16, 26, 28, 12, 44];
+    let mut dna: Vec<u8> = Vec::new();
+    dna.extend_from_slice(b"SDNA");
+    push_dna_cstrs(&mut dna, *b"NAME", &names2);
+    push_dna_cstrs(&mut dna, *b"TYPE", &types2);
+    dna.extend_from_slice(b"TLEN");
+    let mut ti: usize = 0;
+    while ti < tlens.len() {
+        push_u16_le(&mut dna, tlens[ti]);
+        ti += 1;
+    }
+    align4_vec(&mut dna);
+    dna.extend_from_slice(b"STRC");
+    push_i32_le(&mut dna, 5);
+    // 0: ID (16B): char name[16]
+    push_dna_struct(&mut dna, 4, &[(0, 0)]);
+    // 1: Object (26B): ID id, short type, *data
+    push_dna_struct(&mut dna, 5, &[(4, 1), (1, 2), (3, 3)]);
+    // 2: CustomDataLayer (28B): int type, char name[16], *data
+    push_dna_struct(&mut dna, 6, &[(2, 2), (0, 0), (3, 3)]);
+    // 3: CustomData (12B): *layers, int totlayer
+    push_dna_struct(&mut dna, 7, &[(3, 10), (2, 11)]);
+    // 4: Mesh (44B): totvert, totpoly, totloop, *poly_offset_indices, vdata, ldata
+    push_dna_struct(&mut dna, 8, &[(2, 4), (2, 5), (2, 6), (3, 7), (7, 8), (7, 9)]);
+
+    let mut bout: Vec<u8> = Vec::new();
+    bout.extend_from_slice(b"BLENDER-v306");
+    let mut ob: Vec<u8> = Vec::new();
+    push_fixed_cstr(&mut ob, b"OBBodyPart", 16);
+    push_u16_le(&mut ob, 1); // OB_MESH
+    push_u64_le(&mut ob, 0x200);
+    push_bhead(&mut bout, *b"OB\0\0", 0x100, 1, 1, ob.as_slice());
+
+    let mut me: Vec<u8> = Vec::new();
+    push_i32_le(&mut me, 3); push_i32_le(&mut me, 1); push_i32_le(&mut me, 3);
+    push_u64_le(&mut me, 0x201);
+    push_u64_le(&mut me, 0x202); push_i32_le(&mut me, 1);
+    push_u64_le(&mut me, 0x203); push_i32_le(&mut me, 1);
+    push_bhead(&mut bout, *b"ME\0\0", 0x200, 4, 1, me.as_slice());
+    let mut po: Vec<u8> = Vec::new();
+    push_i32_le(&mut po, 0); push_i32_le(&mut po, 3);
+    push_bhead(&mut bout, *b"DATA", 0x201, 0, 1, po.as_slice());
+    let mut vl: Vec<u8> = Vec::new();
+    push_i32_le(&mut vl, 48); push_fixed_cstr(&mut vl, b"position", 16); push_u64_le(&mut vl, 0x210);
+    push_bhead(&mut bout, *b"DATA", 0x202, 2, 1, vl.as_slice());
+    let mut ll: Vec<u8> = Vec::new();
+    push_i32_le(&mut ll, 11); push_fixed_cstr(&mut ll, b".corner_vert", 16); push_u64_le(&mut ll, 0x211);
+    push_bhead(&mut bout, *b"DATA", 0x203, 2, 1, ll.as_slice());
+    let mut verts: Vec<u8> = Vec::new();
+    push_f32_le(&mut verts, 0.0); push_f32_le(&mut verts, 0.0); push_f32_le(&mut verts, 0.0);
+    push_f32_le(&mut verts, 1.0); push_f32_le(&mut verts, 0.0); push_f32_le(&mut verts, 0.0);
+    push_f32_le(&mut verts, 0.0); push_f32_le(&mut verts, 1.0); push_f32_le(&mut verts, 0.0);
+    push_bhead(&mut bout, *b"DATA", 0x210, 0, 1, verts.as_slice());
+    let mut loops: Vec<u8> = Vec::new();
+    push_i32_le(&mut loops, 0); push_i32_le(&mut loops, 1); push_i32_le(&mut loops, 2);
+    push_bhead(&mut bout, *b"DATA", 0x211, 0, 1, loops.as_slice());
+    push_bhead(&mut bout, *b"DNA1", 0, 0, 1, dna.as_slice());
+    push_bhead(&mut bout, *b"ENDB", 0, 0, 1, &[]);
+
+    let bm = match parse_blend(bout.as_slice()) {
+        Ok(m) => m,
+        Err(_) => panic!("named blend failed"),
+    };
+    assert_mesh_invariants(&bm);
+    assert!(bm.object_names.len() == 1 && bm.object_names[0].as_str() == "BodyPart");
+    assert!(bm.triangle_objects.len() == 1 && bm.triangle_objects[0] == 0);
+}
+
+#[test]
+fn triangle_islands_dense_first_seen_ids() {
+    let mut positions: Vec<Vec3> = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
+    let mut i: usize = 0;
+    while i < 8 {
+        positions.push(Vec3 { x: i as f32, y: 0.0, z: 0.0 });
+        normals.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+        i += 1;
+    }
+    let z = Vec2 { u: 0.0, v: 0.0 };
+    let mut triangles: Vec<Triangle> = Vec::new();
+    // Tri 0: island A (0,1,2)
+    triangles.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    // Tri 1: island B (3,4,5)
+    triangles.push(Triangle { i0: 3, i1: 4, i2: 5, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    // Tri 2: shares vertex 2 with Tri 0 -> island A (0)
+    triangles.push(Triangle { i0: 2, i1: 6, i2: 7, uv0: z, uv1: z, uv2: z, material_id: 0 });
+
+    let mesh = Mesh {
+        positions,
+        normals,
+        tangents: Vec::new(),
+        triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    };
+    let ids = compute_triangle_islands(&mesh);
+    assert!(ids.len() == 3);
+    assert!(ids[0] == 0 && ids[1] == 1 && ids[2] == 0);
+
+    let empty = Mesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: Vec::new(),
+        materials: Vec::new(),
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    };
+    assert!(compute_triangle_islands(&empty).is_empty());
+}
+
+#[test]
+fn fbx_v7400_raw_normals_uvs_and_material() {
+    let bytes = fbx_build_v7400_sample(false);
+    let mesh = match parse_fbx(bytes.as_slice()) {
+        Ok(m) => m,
+        Err(_) => panic!("valid v7400 fbx failed to parse"),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.positions.len() == 3 && mesh.triangles.len() == 1);
+    assert!(mesh.object_names.len() == 1 && mesh.object_names[0].as_str() == "HeroTri");
+    assert!(mesh.triangle_objects.len() == 1 && mesh.triangle_objects[0] == 0);
+    assert!(approx_eq(mesh.normals[0].z, 1.0, 1.0e-5));
+    // UV V-flip: raw (0.0, 0.25) -> (0.0, 0.75); raw (0.5, 0.75) -> (0.5, 0.25)
+    assert!(approx_eq(mesh.triangles[0].uv0.v, 0.75, 1.0e-5));
+    assert!(approx_eq(mesh.triangles[0].uv2.v, 0.25, 1.0e-5));
+    assert!(mesh.materials.len() == 1);
+    assert!(approx_eq(mesh.materials[0].base_color_factor.x, 0.2, 1.0e-5));
+    assert!(approx_eq(mesh.materials[0].base_color_factor.z, 0.8, 1.0e-5));
+    assert!(approx_eq(mesh.materials[0].emissive_factor.x, 0.1, 1.0e-5));
+    assert!(approx_eq(mesh.materials[0].metallic_factor, 0.5, 1.0e-5));
+    assert!(approx_eq(mesh.materials[0].roughness_factor, 0.3, 1.0e-5));
+    assert!(mesh.materials[0].base_color_tex == Some(0));
+    assert!(mesh.textures.len() == 1 && mesh.textures[0].width == 1 && mesh.textures[0].height == 1);
+    assert!(mesh.textures[0].pixels.len() >= 2);
+    assert!(mesh.textures[0].pixels[0] == 255 && mesh.textures[0].pixels[1] == 0);
+}
+
+#[test]
+fn fbx_v7500_zlib_zup_hierarchy_multimat_and_objects() {
+    let bytes = fbx_build_v7500_zup_multi_obj(false);
+    let mesh = match parse_fbx(bytes.as_slice()) {
+        Ok(m) => m,
+        Err(_) => panic!("valid v7500 fbx failed to parse"),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.triangles.len() == 4);
+    // 2 scene materials (MatA, MatB) + 1 default material allocated for unmaterialed SecondObj.
+    assert!(mesh.materials.len() == 3);
+    assert!(approx_eq(mesh.materials[0].base_color_factor.x, 1.0, 1.0e-5));
+    assert!(approx_eq(mesh.materials[1].base_color_factor.y, 1.0, 1.0e-5));
+    assert!(mesh.object_names.len() == 2);
+    let child = match filter_mesh_by_object(&mesh, "QuadChild") {
+        Some(m) => m,
+        None => panic!("expected QuadChild"),
+    };
+    assert_mesh_invariants(&child);
+    assert!(child.triangles.len() == 2);
+    assert!(child.triangles[0].material_id == 0 && child.triangles[1].material_id == 1);
+    // Parent (10,0,0) + Child T(0,2,0) * PreRotZ(90): v0=(0,0,0) -> (10, 2, 0) -> LH Z-up basis (x,z,y) -> (10, 0, 2)
+    let p0 = child.positions[child.triangles[0].i0];
+    assert!(approx_eq(p0.x, 10.0, 1.0e-4));
+    assert!(approx_eq(p0.y, 0.0, 1.0e-4));
+    assert!(approx_eq(p0.z, 2.0, 1.0e-4));
+    // Normal (0,0,+1) -> after Z-up basis (x,z,y) -> (0,+1,0)
+    let n0 = child.normals[child.triangles[0].i0];
+    assert!(approx_eq(n0.y, 1.0, 1.0e-4));
+    // Winding flipped because det(basis) = -1, so geometric face normal matches +Y!
+    let d = compute_diagnostics(&child);
+    assert!(d.inverted_normal_triangles == 0);
+    assert!(filter_mesh_by_object(&mesh, "SecondObj").is_some());
+}
+
+#[test]
+#[unconfined]
+fn fbx_external_and_missing_textures() {
+    let png_1x1: [u8; 69] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a,
+        0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0x90, 0x77, 0x53,
+        0xde, 0x00, 0x00, 0x00, 0x0c, 0x49, 0x44, 0x41,
+        0x54, 0x08, 0xd7, 0x63, 0xf8, 0xcf, 0xc0, 0x00,
+        0x00, 0x03, 0x01, 0x01, 0x00, 0x18, 0xdd, 0x8d,
+        0xb0, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e,
+        0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+    let dir = "/tmp/ratshade_fbx_ext_tex_v11";
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write("/tmp/ratshade_fbx_ext_tex_v11/albedo.png", &png_1x1);
+    let fbx = fbx_build_external_tex_doc(b"albedo.png");
+    let ok_res = parse_fbx_with_options(fbx.as_slice(), Some(dir), 2);
+    let _ = std::fs::remove_dir_all(dir);
+    let mesh = match ok_res {
+        Ok(m) => m,
+        Err(_) => panic!("fbx external texture failed to parse"),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.textures.len() == 1 && mesh.textures[0].width == 1 && mesh.textures[0].height == 1);
+    assert!(mesh.textures[0].pixels.len() > 0);
+    assert!(mesh.textures[0].pixels[0] == 255);
+
+    // Missing external texture degrades to 0x0 placeholder and reports missing ref.
+    let miss_mesh = match parse_fbx_with_options(fbx.as_slice(), Some("/tmp/ratshade_fbx_missing_v11"), 1) {
+        Ok(m) => m,
+        Err(_) => panic!("fbx missing external texture should emit 0x0 placeholder"),
+    };
+    let d = compute_diagnostics(&miss_mesh);
+    assert!(d.texture_count == 1 && d.valid_texture_count == 0 && d.missing_texture_refs == 1);
+}
+
+#[test]
+fn fbx_rejects_malformed_truncated_bad_magic_and_bad_zlib() {
+    assert!(matches!(parse_fbx(b""), Err(ParseError::EmptyInput)));
+    assert!(matches!(parse_fbx(b"not an fbx header at all!!"), Err(ParseError::InvalidHeader)));
+    assert!(matches!(parse_fbx(b"; FBX 7.4.0 project file\n"), Err(ParseError::UnsupportedFormat)));
+
+    let mut bad_ver: Vec<u8> = Vec::new();
+    bad_ver.extend_from_slice(b"Kaydara FBX Binary  \x00\x1a\x00");
+    bad_ver.extend_from_slice(&(6100_u32).to_le_bytes());
+    assert!(matches!(parse_fbx(bad_ver.as_slice()), Err(ParseError::UnsupportedFormat)));
+
+    let valid = fbx_build_v7400_sample(false);
+    assert!(parse_fbx(&valid[0..(valid.len() / 2)]).is_err());
+
+    let bad_zlib = fbx_build_v7400_sample(true);
+    assert!(matches!(parse_fbx(bad_zlib.as_slice()), Err(ParseError::MalformedData)));
+
+    let cyc = fbx_build_v7500_zup_multi_obj(true);
+    assert!(matches!(parse_fbx(cyc.as_slice()), Err(ParseError::MalformedData)));
 }

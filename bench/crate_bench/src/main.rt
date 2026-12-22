@@ -402,6 +402,48 @@ fn synth_gradient_rgb(width: usize, height: usize, total_bytes: usize) -> Vec<u8
     rgb
 }
 
+fn synth_gradient_rgba(width: usize, height: usize, total_bytes: usize) -> Vec<u8> {
+    let mut rgba: Vec<u8> = Vec::with_capacity(total_bytes);
+    let mut state: u32 = 0x9e37_79b9;
+    let mut y: usize = 0;
+    while y < height {
+        let yg = if height > 1 {
+            (y.saturating_mul(255) / (height - 1)) as u32
+        } else {
+            0
+        };
+        let mut x: usize = 0;
+        while x < width {
+            let xg = if width > 1 {
+                (x.saturating_mul(255) / (width - 1)) as u32
+            } else {
+                0
+            };
+            // Smooth gradient + subtle checkerboard + deterministic low-amplitude grain + alpha variation.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let checker = if ((x >> 4) ^ (y >> 4)) & 1 == 0 { 0_u32 } else { 20_u32 };
+            let grain = state & 0x07;
+            let r = (xg.saturating_add(checker).saturating_add(grain)) & 0xff;
+            let g = (yg.saturating_add(grain)) & 0xff;
+            let b = ((xg ^ yg).saturating_add(checker)) & 0xff;
+            let a = if ((x >> 5) ^ (y >> 5)) & 1 == 0 {
+                255_u32
+            } else {
+                ((xg.saturating_add(yg)) >> 1) & 0xff
+            };
+            rgba.push(r as u8);
+            rgba.push(g as u8);
+            rgba.push(b as u8);
+            rgba.push(a as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+    rgba
+}
+
 fn synth_noise_rgb(total_bytes: usize) -> Vec<u8> {
     let mut rgb: Vec<u8> = Vec::with_capacity(total_bytes);
     let mut state: u32 = 0x243f_6a88;
@@ -501,11 +543,16 @@ fn parse_ppm_p6(data: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
     Ok((w, h, rgb))
 }
 
-fn cmd_png(args: &[String]) -> Result<(), String> {
+fn cmd_png_with_mode(args: &[String], is_rgba: bool) -> Result<(), String> {
+    let op_name = if is_rgba { "png-rgba" } else { "png" };
+    let bpp: usize = if is_rgba { 4 } else { 3 };
     if args.len() < 3 {
-        return Err(String::from(
-            "usage: crate_bench png <raw_rgb_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]",
-        ));
+        let usage = if is_rgba {
+            "usage: crate_bench png-rgba <raw_rgba_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]"
+        } else {
+            "usage: crate_bench png <raw_rgb_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]"
+        };
+        return Err(String::from(usage));
     }
     let source = args[0].as_str();
     let req_w = parse_strict_usize(args[1].as_str(), "width")?;
@@ -525,7 +572,7 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
         } else if flag == "--warmup" {
             warmup = parse_strict_usize(val, flag)?;
         } else {
-            return Err(format!("unknown flag for png: {flag}"));
+            return Err(format!("unknown flag for {op_name}: {flag}"));
         }
         i += 2;
     }
@@ -538,11 +585,21 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
 
     let expected = req_w
         .checked_mul(req_h)
-        .and_then(|px| px.checked_mul(3))
-        .ok_or_else(|| String::from("RGB buffer size overflow"))?;
+        .and_then(|px| px.checked_mul(bpp))
+        .ok_or_else(|| {
+            if is_rgba {
+                String::from("RGBA buffer size overflow")
+            } else {
+                String::from("RGB buffer size overflow")
+            }
+        })?;
 
-    let (width, height, rgb) = if source == "--synth" {
-        (req_w, req_h, synth_gradient_rgb(req_w, req_h, expected))
+    let (width, height, pixels) = if source == "--synth" {
+        if is_rgba {
+            (req_w, req_h, synth_gradient_rgba(req_w, req_h, expected))
+        } else {
+            (req_w, req_h, synth_gradient_rgb(req_w, req_h, expected))
+        }
     } else if source == "--synth-noise" {
         (req_w, req_h, synth_noise_rgb(expected))
     } else {
@@ -550,7 +607,7 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
             Ok(b) => b,
             Err(e) => return Err(format!("failed to read '{source}': {e}")),
         };
-        if file_bytes.len() >= 2 && file_bytes[0] == b'P' && file_bytes[1] == b'6' {
+        if !is_rgba && file_bytes.len() >= 2 && file_bytes[0] == b'P' && file_bytes[1] == b'6' {
             let (pw, ph, prgb) = parse_ppm_p6(file_bytes.as_slice())?;
             if pw != req_w || ph != req_h {
                 return Err(format!(
@@ -560,8 +617,9 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
             (pw, ph, prgb)
         } else {
             if file_bytes.len() != expected {
+                let fmt_name = if is_rgba { "RGBA" } else { "RGB" };
                 return Err(format!(
-                    "raw RGB size mismatch: got {}, expected {expected}",
+                    "raw {fmt_name} size mismatch: got {}, expected {expected}",
                     file_bytes.len()
                 ));
             }
@@ -569,16 +627,21 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
         }
     };
 
-    let raw_bytes = rgb.len();
+    let raw_bytes = pixels.len();
     let w_u32 = width as u32;
     let h_u32 = height as u32;
     let mut png_bytes: usize = 0;
 
     let mut w: usize = 0;
     while w < warmup {
-        let enc = match png_out::encode_rgb_png(w_u32, h_u32, rgb.as_slice()) {
+        let res = if is_rgba {
+            png_out::encode_rgba_png(w_u32, h_u32, pixels.as_slice())
+        } else {
+            png_out::encode_rgb_png(w_u32, h_u32, pixels.as_slice())
+        };
+        let enc = match res {
             Ok(b) => b,
-            Err(e) => return Err(format!("png encode failed: {}", png_err_msg(e))),
+            Err(e) => return Err(format!("{op_name} encode failed: {}", png_err_msg(e))),
         };
         png_bytes = enc.len();
         w += 1;
@@ -588,16 +651,21 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
     let mut k: usize = 0;
     while k < iters {
         let t0 = Instant::now();
-        let enc = match png_out::encode_rgb_png(w_u32, h_u32, rgb.as_slice()) {
+        let res = if is_rgba {
+            png_out::encode_rgba_png(w_u32, h_u32, pixels.as_slice())
+        } else {
+            png_out::encode_rgb_png(w_u32, h_u32, pixels.as_slice())
+        };
+        let enc = match res {
             Ok(b) => b,
-            Err(e) => return Err(format!("png encode failed: {}", png_err_msg(e))),
+            Err(e) => return Err(format!("{op_name} encode failed: {}", png_err_msg(e))),
         };
         let ms = t0.elapsed().as_secs_f64() * 1000.0;
         let len = enc.len();
         if k == 0 && warmup == 0 {
             png_bytes = len;
         } else if len != png_bytes {
-            return Err(String::from("non-deterministic png output size across iterations"));
+            return Err(format!("non-deterministic {op_name} output size across iterations"));
         }
         samples.push(ms);
         k += 1;
@@ -612,16 +680,24 @@ fn cmd_png(args: &[String]) -> Result<(), String> {
     let mib_s = mib_per_sec(raw_bytes, median_ms);
     let esc_src = json_escape_str(source);
     println!(
-        "{{\"op\":\"png\",\"source\":\"{esc_src}\",\"width\":{width},\"height\":{height},\"raw_bytes\":{raw_bytes},\"png_bytes\":{png_bytes},\"ratio\":{ratio:.4},\"warmup\":{warmup},\"iters\":{iters},\"median_ms\":{median_ms:.4},\"min_ms\":{min_ms:.4},\"max_ms\":{max_ms:.4},\"mib_s\":{mib_s:.2},\"samples_ms\":{}}}",
+        "{{\"op\":\"{op_name}\",\"source\":\"{esc_src}\",\"width\":{width},\"height\":{height},\"raw_bytes\":{raw_bytes},\"png_bytes\":{png_bytes},\"ratio\":{ratio:.4},\"warmup\":{warmup},\"iters\":{iters},\"median_ms\":{median_ms:.4},\"min_ms\":{min_ms:.4},\"max_ms\":{max_ms:.4},\"mib_s\":{mib_s:.2},\"samples_ms\":{}}}",
         format_samples_ms(samples.as_slice()),
     );
     Ok(())
 }
 
+fn cmd_png(args: &[String]) -> Result<(), String> {
+    cmd_png_with_mode(args, false)
+}
+
+fn cmd_png_rgba(args: &[String]) -> Result<(), String> {
+    cmd_png_with_mode(args, true)
+}
+
 fn run(args: &[String]) -> Result<(), String> {
     if args.is_empty() {
         return Err(String::from(
-            "usage: crate_bench <zstd|img|png> ...",
+            "usage: crate_bench <zstd|img|png|png-rgba> ...",
         ));
     }
     let sub = args[0].as_str();
@@ -632,11 +708,14 @@ fn run(args: &[String]) -> Result<(), String> {
         cmd_img(rest)
     } else if sub == "png" {
         cmd_png(rest)
+    } else if sub == "png-rgba" {
+        cmd_png_rgba(rest)
     } else if sub == "-h" || sub == "--help" {
         println!("Usage:");
         println!("  crate_bench zstd <path> [--threads <n>] [--iters <n>] [--warmup <n>] [--max-out <bytes>]");
         println!("  crate_bench img <path> [--iters <n>] [--warmup <n>]");
         println!("  crate_bench png <raw_rgb_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]");
+        println!("  crate_bench png-rgba <raw_rgba_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]");
         Ok(())
     } else {
         Err(format!("unknown subcommand: {sub}"))

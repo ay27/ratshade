@@ -49,6 +49,7 @@ struct JpegHuff {
 }
 
 impl JpegHuff {
+    #[total]
     fn empty() -> JpegHuff {
         JpegHuff {
             valid: false,
@@ -57,6 +58,7 @@ impl JpegHuff {
         }
     }
 
+    #[total]
     fn decode(&self, er: &mut EntropyReader<'_>) -> Result<u8, DecodeError> {
         if !self.valid {
             return Err(DecodeError::CorruptData);
@@ -65,7 +67,7 @@ impl JpegHuff {
         let mut first: u32 = 0;
         let mut index: usize = 0;
         let mut len: usize = 1;
-        while len <= 16 {
+        'jhuff_dec: while len <= 16 {
             let bit = er.read_bit()?;
             code = (code << 1) | bit;
             let count = self.counts[len] as u32;
@@ -100,6 +102,7 @@ impl JpegHuff {
 #[derive(Drop)]
 struct EntropyReader<'a> {
     data: &'a [u8],
+    data_len: usize,
     pos: usize,
     cur_byte: u8,
     bits_left: u32,
@@ -107,9 +110,11 @@ struct EntropyReader<'a> {
 }
 
 impl<'a> EntropyReader<'a> {
+    #[total]
     fn new(data: &'a [u8], pos: usize) -> EntropyReader<'a> {
         EntropyReader {
             data,
+            data_len: data.len(),
             pos,
             cur_byte: 0,
             bits_left: 0,
@@ -117,6 +122,7 @@ impl<'a> EntropyReader<'a> {
         }
     }
 
+    #[total]
     fn read_bit(&mut self) -> Result<u32, DecodeError> {
         if self.bits_left == 0 {
             if self.hit_marker || self.pos >= self.data.len() {
@@ -147,6 +153,7 @@ impl<'a> EntropyReader<'a> {
         Ok(bit)
     }
 
+    #[total]
     fn read_bits(&mut self, n: u32) -> Result<i32, DecodeError> {
         if n == 0 {
             return Ok(0);
@@ -156,7 +163,7 @@ impl<'a> EntropyReader<'a> {
         }
         let mut val: i32 = 0;
         let mut i: u32 = 0;
-        while i < n {
+        'er_bits: while i < n {
             let bit = if self.read_bit()? == 1 { 1_i32 } else { 0_i32 };
             val = (val << 1) | bit;
             i += 1;
@@ -164,11 +171,16 @@ impl<'a> EntropyReader<'a> {
         Ok(val)
     }
 
+    #[total]
     fn reset_after_restart(&mut self) {
         self.cur_byte = 0;
         self.bits_left = 0;
         self.hit_marker = false;
-        while self.pos < self.data.len() && self.data.len() - self.pos >= 2 {
+        'er_rst: while self.pos < self.data.len()
+            && self.pos < self.data_len
+            && self.data.len() - self.pos >= 2
+            && self.data_len - self.pos >= 2
+        {
             if self.data[self.pos] == 0xff {
                 let next = self.data[self.pos + 1];
                 if next == 0xff {
@@ -185,14 +197,18 @@ impl<'a> EntropyReader<'a> {
         }
     }
 
+    #[total]
     fn finish_scan(&mut self) -> usize {
         if self.hit_marker {
             self.pos
         } else {
             // Advance past trailing fill bits to the next 0xFF marker.
-            while self.pos < self.data.len() {
+            'er_fin: while self.pos < self.data.len() && self.pos < self.data_len {
                 if self.data[self.pos] == 0xff {
-                    if self.pos + 1 < self.data.len() && self.data[self.pos + 1] == 0x00 {
+                    if self.pos + 1 < self.data.len()
+                        && self.pos + 1 < self.data_len
+                        && self.data[self.pos + 1] == 0x00
+                    {
                         self.pos += 2;
                     } else {
                         return self.pos;
@@ -206,6 +222,7 @@ impl<'a> EntropyReader<'a> {
     }
 }
 
+#[total]
 fn read_u16_be(data: &[u8], off: usize) -> Result<u16, DecodeError> {
     if off > data.len() || data.len() - off < 2 {
         return Err(DecodeError::CorruptData);
@@ -213,6 +230,7 @@ fn read_u16_be(data: &[u8], off: usize) -> Result<u16, DecodeError> {
     Ok(((data[off] as u16) << 8) | (data[off + 1] as u16))
 }
 
+#[total]
 fn extend_sign(val: i32, bits: u32) -> i32 {
     if bits == 0 || bits > 16 {
         return 0;
@@ -234,6 +252,7 @@ fn extend_sign(val: i32, bits: u32) -> i32 {
     }
 }
 
+#[total]
 fn clamp_i16(v: i32) -> i16 {
     if v < -32768 {
         -32768
@@ -244,6 +263,7 @@ fn clamp_i16(v: i32) -> i16 {
     }
 }
 
+#[total]
 fn clamp_u8(v: i64) -> u8 {
     if v < 0 {
         0
@@ -254,10 +274,12 @@ fn clamp_u8(v: i64) -> u8 {
     }
 }
 
+#[total]
 fn add_i16_sat(a: i16, b: i32) -> i16 {
     clamp_i16((a as i32).saturating_add(b))
 }
 
+#[total]
 fn decode_baseline_block(
     er: &mut EntropyReader<'_>,
     dc_huff: &JpegHuff,
@@ -282,7 +304,7 @@ fn decode_baseline_block(
     coeffs[base] = clamp_i16(*dc_pred);
 
     let mut k: usize = 1;
-    while k < 64 {
+    'base_ac: while k < 64 {
         let rs = ac_huff.decode(er)?;
         if rs == 0 {
             break;
@@ -313,6 +335,7 @@ fn decode_baseline_block(
     Ok(())
 }
 
+#[total]
 fn decode_ac_first(
     er: &mut EntropyReader<'_>,
     ac_huff: &JpegHuff,
@@ -331,7 +354,7 @@ fn decode_ac_first(
         return Ok(());
     }
     let mut k = ss;
-    while k <= se && k < 64 {
+    'ac_first: while k <= se && k < 64 {
         let rs = ac_huff.decode(er)?;
         let r = (rs >> 4) as usize;
         let s = (rs & 0x0f) as u32;
@@ -376,6 +399,7 @@ fn decode_ac_first(
     Ok(())
 }
 
+#[total]
 fn decode_ac_refine(
     er: &mut EntropyReader<'_>,
     ac_huff: &JpegHuff,
@@ -394,7 +418,7 @@ fn decode_ac_refine(
     let mut k = ss;
 
     if *eob_run == 0 {
-        while k <= se && k < 64 {
+        'ac_ref_outer: while k <= se && k < 64 {
             let rs = ac_huff.decode(er)?;
             let r = (rs >> 4) as usize;
             let s = rs & 0x0f;
@@ -425,7 +449,8 @@ fn decode_ac_refine(
                 return Err(DecodeError::CorruptData);
             }
 
-            while k <= se && k < 64 {
+            let k_start = k;
+            'ac_ref_inner: while k <= se && k < 64 {
                 let zi = ZIGZAG[k] as usize;
                 if zi >= 64 {
                     return Err(DecodeError::CorruptData);
@@ -462,7 +487,7 @@ fn decode_ac_refine(
     }
 
     if *eob_run > 0 {
-        while k <= se && k < 64 {
+        'ac_ref_eob: while k <= se && k < 64 {
             let zi = ZIGZAG[k] as usize;
             if zi >= 64 {
                 return Err(DecodeError::CorruptData);
@@ -487,6 +512,7 @@ fn decode_ac_refine(
     Ok(())
 }
 
+#[total]
 fn idct_block(coeffs: &[i16], base: usize, quant: &[i32; 64], out: &mut [u8], out_base: usize) {
     if base > coeffs.len() || coeffs.len() - base < 64 {
         return;
@@ -496,13 +522,13 @@ fn idct_block(coeffs: &[i16], base: usize, quant: &[i32; 64], out: &mut [u8], ou
     }
     let mut tmp = [0_i64; 64];
     let mut y: usize = 0;
-    while y < 8 {
+    'idct_y: while y < 8 {
         let row_off = y * 8;
         let mut x: usize = 0;
-        while x < 8 {
+        'idct_x: while x < 8 {
             let mut sum: i64 = 0;
             let mut u: usize = 0;
-            while u < 8 {
+            'idct_u: while u < 8 {
                 let c = (coeffs[base + row_off + u] as i64).saturating_mul(quant[row_off + u] as i64);
                 sum = sum.saturating_add(c.saturating_mul(IDCT_W[u * 8 + x]));
                 u += 1;
@@ -514,12 +540,12 @@ fn idct_block(coeffs: &[i16], base: usize, quant: &[i32; 64], out: &mut [u8], ou
     }
 
     let mut oy: usize = 0;
-    while oy < 8 {
+    'idct_oy: while oy < 8 {
         let mut ox: usize = 0;
-        while ox < 8 {
+        'idct_ox: while ox < 8 {
             let mut sum: i64 = 0;
             let mut v: usize = 0;
-            while v < 8 {
+            'idct_v: while v < 8 {
                 sum = sum.saturating_add(tmp[v * 8 + ox].saturating_mul(IDCT_W[v * 8 + oy]));
                 v += 1;
             }
@@ -531,6 +557,7 @@ fn idct_block(coeffs: &[i16], base: usize, quant: &[i32; 64], out: &mut [u8], ou
     }
 }
 
+#[total]
 fn decode_scan(
     bytes: &[u8],
     scan_start: usize,
@@ -587,9 +614,9 @@ fn decode_scan(
         }
 
         let mut by: usize = 0;
-        while by < bh {
+        'scan_by: while by < bh {
             let mut bx: usize = 0;
-            while bx < bw {
+            'scan_bx: while bx < bw {
                 let row_idx = match by.checked_mul(comp.blocks_x) {
                     Some(v) => match v.checked_add(bx) {
                         Some(w) => w,
@@ -671,11 +698,11 @@ fn decode_scan(
         let _ = (max_h, max_v);
 
         let mut my: usize = 0;
-        while my < mcus_y {
+        'scan_my: while my < mcus_y {
             let mut mx: usize = 0;
-            while mx < mcus_x {
+            'scan_mx: while mx < mcus_x {
                 let mut si: usize = 0;
-                while si < ns {
+                'scan_si: while si < ns {
                     let ci = scan_comp_idx[si];
                     let dc_id = scan_dc_id[si];
                     let ac_id = scan_ac_id[si];
@@ -684,9 +711,9 @@ fn decode_scan(
                     }
                     let comp = comps[ci];
                     let mut vy: usize = 0;
-                    while vy < comp.v_samp {
+                    'scan_vy: while vy < comp.v_samp {
                         let mut hx: usize = 0;
-                        while hx < comp.h_samp {
+                        'scan_hx: while hx < comp.h_samp {
                             let bx = match mx.checked_mul(comp.h_samp).and_then(|v| v.checked_add(hx)) {
                                 Some(v) => v,
                                 None => return Err(DecodeError::CorruptData),
@@ -767,6 +794,7 @@ fn decode_scan(
 }
 
 /// Decodes a Baseline (SOF0) or Progressive (SOF2) JPEG into RGBA8 pixels (`a = 255`).
+#[total]
 pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
     ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
 {
@@ -803,11 +831,12 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
     let mut saw_scan = false;
 
     let mut pos: usize = 2;
-    while pos < bytes.len() {
+    'jpg_markers: while pos < bytes.len() {
         if bytes[pos] != 0xff {
             return Err(DecodeError::CorruptData);
         }
-        while pos < bytes.len() && bytes[pos] == 0xff {
+        let pos_start = pos;
+        'jpg_ff: while pos < bytes.len() && bytes[pos] == 0xff {
             pos += 1;
         }
         if pos >= bytes.len() {
@@ -834,9 +863,10 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
         if marker == 0xdb {
             // DQT
             let mut p = seg_start;
-            while p < seg_end {
+            'jpg_dqt: while p < seg_end {
                 let pq_tq = bytes[p];
                 p += 1;
+                let p_after1 = p;
                 let pq = pq_tq >> 4;
                 let tq = (pq_tq & 0x0f) as usize;
                 if tq >= 4 || pq > 1 {
@@ -847,7 +877,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
                     return Err(DecodeError::CorruptData);
                 }
                 let mut i: usize = 0;
-                while i < 64 {
+                'jpg_dqt_i: while i < 64 {
                     if p >= seg_end {
                         return Err(DecodeError::CorruptData);
                     }
@@ -875,12 +905,13 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
         } else if marker == 0xc4 {
             // DHT
             let mut p = seg_start;
-            while p < seg_end {
+            'jpg_dht: while p < seg_end {
                 if seg_end - p < 17 {
                     return Err(DecodeError::CorruptData);
                 }
                 let tc_th = bytes[p];
                 p += 1;
+                let p_after1 = p;
                 let tc = tc_th >> 4;
                 let th = (tc_th & 0x0f) as usize;
                 if tc > 1 || th >= 4 {
@@ -889,7 +920,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
                 let mut counts = [0_u16; 17];
                 let mut total: usize = 0;
                 let mut b: usize = 1;
-                while b <= 16 {
+                'jpg_dht_b: while b <= 16 {
                     if p >= seg_end {
                         return Err(DecodeError::CorruptData);
                     }
@@ -950,7 +981,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
             let mut tmp_v = [1_usize; 4];
             let mut tmp_tq = [0_usize; 4];
             let mut i: usize = 0;
-            while i < nf {
+            'jpg_sof1: while i < nf {
                 let off = seg_start + 6 + i * 3;
                 let id = bytes[off];
                 let hv = bytes[off + 1];
@@ -983,7 +1014,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
 
             let mut total_coeffs: usize = 0;
             i = 0;
-            while i < nf {
+            'jpg_sof2: while i < nf {
                 let blocks_x = match mcus_x.checked_mul(tmp_h[i]) {
                     Some(v) => v,
                     None => return Err(DecodeError::ImageTooLarge),
@@ -1054,7 +1085,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
             let mut scan_dc_id = [0_usize; 4];
             let mut scan_ac_id = [0_usize; 4];
             let mut i: usize = 0;
-            while i < ns {
+            'jpg_sos_i: while i < ns {
                 let cs = bytes[seg_start + 1 + i * 2];
                 let td_ta = bytes[seg_start + 2 + i * 2];
                 let td = (td_ta >> 4) as usize;
@@ -1064,7 +1095,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
                 }
                 let mut found: Option<usize> = None;
                 let mut ci: usize = 0;
-                while ci < comps.len() {
+                'jpg_sos_ci: while ci < comps.len() {
                     if comps[ci].id == cs {
                         found = Some(ci);
                         break;
@@ -1088,7 +1119,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
                 return Err(DecodeError::CorruptData);
             }
             saw_scan = true;
-            pos = decode_scan(
+            let next_pos = decode_scan(
                 bytes,
                 seg_end,
                 is_progressive,
@@ -1110,6 +1141,10 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
                 al,
                 coeffs.as_mut_slice(),
             )?;
+            if next_pos < seg_end || next_pos > bytes.len() {
+                return Err(DecodeError::CorruptData);
+            }
+            pos = next_pos;
         } else {
             // Skip APPn, COM, and unknown metadata markers.
             pos = seg_end;
@@ -1122,7 +1157,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
 
     // Check required quantization tables exist.
     let mut ci: usize = 0;
-    while ci < comps.len() {
+    'jpg_qchk: while ci < comps.len() {
         let tq = comps[ci].tq;
         if tq >= 4 || !quant_valid[tq] {
             return Err(DecodeError::CorruptData);
@@ -1138,7 +1173,7 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
     let mut planes: Vec<Vec<u8>> = Vec::with_capacity(comps.len());
     let mut plane_strides: Vec<usize> = Vec::with_capacity(comps.len());
     ci = 0;
-    while ci < comps.len() {
+    'jpg_idct_ci: while ci < comps.len() {
         let comp = comps[ci];
         if comp.tq >= 4 {
             return Err(DecodeError::CorruptData);
@@ -1159,9 +1194,9 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
         plane.resize(plen, 0);
         let mut blk = [0_u8; 64];
         let mut by: usize = 0;
-        while by < comp.blocks_y {
+        'jpg_idct_by: while by < comp.blocks_y {
             let mut bx: usize = 0;
-            while bx < comp.blocks_x {
+            'jpg_idct_bx: while bx < comp.blocks_x {
                 let b_idx_opt = by.checked_mul(comp.blocks_x).and_then(|r| r.checked_add(bx));
                 let b_off_opt = b_idx_opt
                     .and_then(|idx| idx.checked_mul(64))
@@ -1170,13 +1205,13 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
                     idct_block(coeffs.as_slice(), b_off, &quants[comp.tq], &mut blk, 0);
                 }
                 let mut py: usize = 0;
-                while py < 8 {
+                'jpg_idct_py: while py < 8 {
                     let dst_row_opt = (by.checked_mul(8).and_then(|r| r.checked_add(py)))
                         .and_then(|y0| y0.checked_mul(pw))
                         .and_then(|r| r.checked_add(bx.saturating_mul(8)));
                     if let Some(dst_row) = dst_row_opt {
                         let mut px: usize = 0;
-                        while px < 8 {
+                        'jpg_idct_px: while px < 8 {
                             if let Some(dst_idx) = dst_row.checked_add(px) {
                                 if dst_idx < plane.len() {
                                     plane[dst_idx] = blk[py * 8 + px];
@@ -1211,9 +1246,9 @@ pub fn decode_jpeg(bytes: &[u8]) -> Result<Image, DecodeError>
     let mut pixels: Vec<u8> = Vec::with_capacity(out_bytes);
 
     let mut y: usize = 0;
-    while y < height {
+    'jpg_y: while y < height {
         let mut x: usize = 0;
-        while x < width {
+        'jpg_x: while x < width {
             let (r, g, b) = if comps.len() == 1 && planes.len() >= 1 && plane_strides.len() >= 1 {
                 let idx_opt = y.checked_mul(plane_strides[0]).and_then(|r0| r0.checked_add(x));
                 let luma = match idx_opt {

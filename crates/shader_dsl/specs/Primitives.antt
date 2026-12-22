@@ -174,6 +174,8 @@ spec_load_input types-InputKind.Roughness ctx = types-Value.Float ctx.roughness
 spec_load_input types-InputKind.Ao ctx = types-Value.Float ctx.ao
 spec_load_input types-InputKind.Emissive ctx = types-Value.Vec3 ctx.emissive_r ctx.emissive_g ctx.emissive_b
 spec_load_input types-InputKind.HasTexture ctx = types-Value.Bool ctx.has_texture
+spec_load_input types-InputKind.MaterialId ctx = types-Value.Float ctx.material_id
+spec_load_input types-InputKind.IslandId ctx = types-Value.Float ctx.island_id
 
 abbrev pub spec_eval_unary : types-UnaryOp → types-Value → types-Value
 spec_eval_unary types-UnaryOp.Neg (types-Value.Float x) = types-Value.Float (spec_f32_neg x)

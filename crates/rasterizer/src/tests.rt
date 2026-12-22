@@ -3,10 +3,15 @@
 use mesh_io::{AlphaMode, Material, Mesh, MeshStats, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode, compute_stats};
 use shader_dsl::{Program, parse_and_compile};
 
-use crate::camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
+use crate::camera::{
+    Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up,
+    auto_frame_ortho_camera_with_up,
+};
 use crate::diff::render_diff;
 use crate::math::{f32_add, f32_gt, f32_le, f32_lt, f32_sub, vec3_len, vec3_sub};
-use crate::tile::{Framebuffer, render, render_with_camera};
+use crate::tile::{
+    Framebuffer, RgbaFramebuffer, render, render_rgba, render_with_camera, render_with_camera_rgba,
+};
 
 const CLAY_RSL: &[u8] = b"\
 let key_dir = normalize(vec3(0.55, 0.78, 0.45));\n\
@@ -43,6 +48,67 @@ if pos.z > -0.5 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }\n";
 
 const ALBEDO_RAW_RSL: &[u8] = b"clamp(albedo, 0.0, 1.0)\n";
 const CONST_GRAY_RSL: &[u8] = b"vec3(0.8, 0.8, 0.8)\n";
+
+const MATERIAL_ID_RSL: &[u8] = b"\
+param light_dir: vec3 = vec3(0.45, 0.72, 0.53);\n\
+param ambient: f32 = 0.25;\n\
+param exposure: f32 = 1.0;\n\
+param shading: f32 = 0.7;\n\
+let id = floor(material_id + 0.5);\n\
+let h_raw = id * 0.618034 + 0.58;\n\
+let h = h_raw - floor(h_raw);\n\
+let hg_raw = h + 0.666667;\n\
+let hb_raw = h + 0.333333;\n\
+let hg = hg_raw - floor(hg_raw);\n\
+let hb = hb_raw - floor(hb_raw);\n\
+let hue = vec3(\n\
+    clamp(abs(h * 6.0 - 3.0) - 1.0, 0.0, 1.0),\n\
+    clamp(abs(hg * 6.0 - 3.0) - 1.0, 0.0, 1.0),\n\
+    clamp(abs(hb * 6.0 - 3.0) - 1.0, 0.0, 1.0)\n\
+);\n\
+let base_color = mix(vec3(1.0), hue, 0.68) * 0.90;\n\
+let l = normalize(light_dir);\n\
+let n = normalize(view_normal);\n\
+let ndl = clamp(dot(n, l), 0.0, 1.0);\n\
+let lambert = ambient + (1.0 - ambient) * ndl;\n\
+let shade = mix(1.0, lambert, clamp(shading, 0.0, 1.0));\n\
+clamp(base_color * shade * exposure, 0.0, 1.0)\n";
+
+const ISLAND_ID_RSL: &[u8] = b"\
+param light_dir: vec3 = vec3(0.45, 0.72, 0.53);\n\
+param ambient: f32 = 0.25;\n\
+param exposure: f32 = 1.0;\n\
+param shading: f32 = 0.7;\n\
+let id = floor(island_id + 0.5);\n\
+let h_raw = id * 0.618034 + 0.08;\n\
+let h = h_raw - floor(h_raw);\n\
+let hg_raw = h + 0.666667;\n\
+let hb_raw = h + 0.333333;\n\
+let hg = hg_raw - floor(hg_raw);\n\
+let hb = hb_raw - floor(hb_raw);\n\
+let hue = vec3(\n\
+    clamp(abs(h * 6.0 - 3.0) - 1.0, 0.0, 1.0),\n\
+    clamp(abs(hg * 6.0 - 3.0) - 1.0, 0.0, 1.0),\n\
+    clamp(abs(hb * 6.0 - 3.0) - 1.0, 0.0, 1.0)\n\
+);\n\
+let base_color = mix(vec3(1.0), hue, 0.68) * 0.90;\n\
+let l = normalize(light_dir);\n\
+let n = normalize(view_normal);\n\
+let ndl = clamp(dot(n, l), 0.0, 1.0);\n\
+let lambert = ambient + (1.0 - ambient) * ndl;\n\
+let shade = mix(1.0, lambert, clamp(shading, 0.0, 1.0));\n\
+clamp(base_color * shade * exposure, 0.0, 1.0)\n";
+
+const UV_LAYOUT_RSL: &[u8] = b"\
+param wire_color: vec3 = vec3(0.15, 0.85, 0.95);\n\
+param wire_width: f32 = 1.2;\n\
+param fill_color: vec3 = vec3(0.16, 0.22, 0.30);\n\
+param oob_color: vec3 = vec3(0.95, 0.22, 0.18);\n\
+let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;\n\
+let edge = wireframe(bary, wire_width);\n\
+let base = if out_of_range { oob_color } else { fill_color };\n\
+let line = if out_of_range { mix(oob_color, vec3(1.0, 0.92, 0.80), 0.55) } else { wire_color };\n\
+clamp(mix(base, line, edge), 0.0, 1.0)\n";
 
 fn compile_shader(src: &[u8]) -> Program {
     match parse_and_compile(src) {
@@ -110,6 +176,8 @@ fn make_unit_cube() -> Mesh {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     }
 }
 
@@ -143,6 +211,8 @@ fn make_two_overlapping_tris(near_first: bool) -> Mesh {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     }
 }
 
@@ -254,6 +324,8 @@ fn depth_buffer_occludes_far_triangle() {
         fov_y_deg: 45.0,
         near: 0.1,
         far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let cfg = RenderConfig::default_single(64, 64);
 
@@ -364,6 +436,8 @@ fn textured_quad_alpha_mask_and_normal_map() {
         fov_y_deg: 45.0,
         near: 0.1,
         far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let cfg = RenderConfig::default_single(64, 64);
 
@@ -423,6 +497,8 @@ fn textured_quad_alpha_mask_and_normal_map() {
         triangles: tris,
         materials: mats,
         textures: texs,
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let albedo_prog = compile_shader(ALBEDO_RAW_RSL);
     let fb_tex = render_with_camera(&quad, &albedo_prog, &cam, &cfg);
@@ -514,6 +590,8 @@ fn textured_quad_alpha_mask_and_normal_map() {
         triangles: m_tris,
         materials: m_mats,
         textures: m_texs,
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let fb_mask = render_with_camera(&mask_mesh, &albedo_prog, &cam, &cfg);
     assert!(fb_mask.pixels.len() == 64 * 64 * 3);
@@ -578,6 +656,8 @@ fn textured_quad_alpha_mask_and_normal_map() {
         triangles: n_tris,
         materials: n_mats,
         textures: n_texs,
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let n_prog = compile_shader(NORMAL_RSL);
     let fb_norm = render_with_camera(&n_mesh, &n_prog, &cam, &cfg);
@@ -644,6 +724,8 @@ fn alpha_blend_over_opaque_blends_linearly() {
         fov_y_deg: 45.0,
         near: 0.1,
         far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let mut cfg = RenderConfig::default_single(64, 64);
     cfg.set_solid_bg(0, 0, 0);
@@ -665,6 +747,8 @@ fn alpha_blend_over_opaque_blends_linearly() {
         triangles,
         materials,
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let prog = compile_shader(ALBEDO_RAW_RSL);
     let fb = render_with_camera(&mesh, &prog, &cam, &cfg);
@@ -685,6 +769,8 @@ fn alpha_blend_depth_sort_is_order_independent() {
         fov_y_deg: 45.0,
         near: 0.1,
         far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let mut cfg = RenderConfig::default_single(64, 64);
     cfg.set_solid_bg(0, 0, 0);
@@ -705,6 +791,8 @@ fn alpha_blend_depth_sort_is_order_independent() {
         triangles: tris_fb,
         materials: mats_fb,
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
 
     let mut pos_bf: Vec<Vec3> = Vec::new();
@@ -723,6 +811,8 @@ fn alpha_blend_depth_sort_is_order_independent() {
         triangles: tris_bf,
         materials: mats_bf,
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
 
     let prog = compile_shader(ALBEDO_RAW_RSL);
@@ -748,6 +838,8 @@ fn alpha_blend_does_not_write_depth() {
         fov_y_deg: 45.0,
         near: 0.1,
         far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let mut cfg = RenderConfig::default_single(64, 64);
     cfg.set_solid_bg(0, 0, 0);
@@ -774,6 +866,8 @@ fn alpha_blend_does_not_write_depth() {
         triangles,
         materials,
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let prog = compile_shader(ALBEDO_RAW_RSL);
     let fb = render_with_camera(&mesh, &prog, &cam, &cfg);
@@ -814,6 +908,8 @@ fn ssao_darkens_concave_corner_and_preserves_background() {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let cam = Camera {
         eye: Vec3 { x: 2.2, y: 1.8, z: 2.2 },
@@ -822,6 +918,8 @@ fn ssao_darkens_concave_corner_and_preserves_background() {
         fov_y_deg: 45.0,
         near: 0.5,
         far: 8.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let prog = compile_shader(CONST_GRAY_RSL);
 
@@ -893,6 +991,8 @@ fn make_shifted_unit_cube(dx: f32, dy: f32, dz: f32) -> Mesh {
         triangles,
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     }
 }
 
@@ -997,6 +1097,8 @@ fn make_empty_mesh() -> Mesh {
         triangles: Vec::new(),
         materials: Vec::new(),
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     }
 }
 
@@ -1151,6 +1253,8 @@ fn alpha_blend_composites_over_gradient_backdrop() {
         fov_y_deg: 60.0,
         near: 0.1,
         far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
     };
     let mut cfg = RenderConfig::default_single(33, 65);
     cfg.set_gradient_bg(0, 0, 255, 0, 255, 0);
@@ -1173,6 +1277,8 @@ fn alpha_blend_composites_over_gradient_backdrop() {
         triangles,
         materials,
         textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
     };
     let prog = compile_shader(ALBEDO_RAW_RSL);
     let fb = render_with_camera(&mesh, &prog, &cam, &cfg);
@@ -1207,4 +1313,435 @@ fn alpha_blend_composites_over_gradient_backdrop() {
     assert!(pixel_rgb(&fb_ssaa, 8, 0) == top);
     assert!(pixel_rgb(&fb_ssaa, 8, 32) == mid);
     assert!(pixel_rgb(&fb_ssaa, 24, 64) == bot);
+}
+
+fn pixel_rgba(fb: &RgbaFramebuffer, x: usize, y: usize) -> (u8, u8, u8, u8) {
+    let i_opt = y.checked_mul(fb.width).and_then(|r| r.checked_add(x)).and_then(|p| p.checked_mul(4));
+    if let Some(i) = i_opt {
+        if let Some(end) = i.checked_add(3) {
+            if end < fb.pixels.len() {
+                return (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2], fb.pixels[i + 3]);
+            }
+        }
+    }
+    panic!("rgba pixel coordinate out of bounds");
+}
+
+fn count_opaque_in_rect(fb: &RgbaFramebuffer, x0: usize, y0: usize, x1: usize, y1: usize) -> usize {
+    let mut count: usize = 0;
+    let mut y = y0;
+    while y < y1 && y < fb.height {
+        let mut x = x0;
+        while x < x1 && x < fb.width {
+            if pixel_rgba(fb, x, y).3 > 0 {
+                count = count.saturating_add(1);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    count
+}
+
+#[test]
+fn rgba_transparent_bg_ssaa2_and_blend_over_transparent() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let prog = compile_shader(CLAY_RSL);
+
+    let mut cfg_opaque = RenderConfig::default_single(64, 64);
+    cfg_opaque.transparent_bg = false;
+    let fb_op = render_rgba(&cube, &stats, &prog, &cfg_opaque);
+    assert!(fb_op.width == 64 && fb_op.height == 64);
+    assert!(fb_op.pixels.len() == 64 * 64 * 4);
+    assert!(pixel_rgba(&fb_op, 0, 0).3 == 255);
+    assert!(pixel_rgba(&fb_op, 32, 32).3 == 255);
+
+    let mut cfg_tr = RenderConfig::default_single(64, 64);
+    cfg_tr.transparent_bg = true;
+    cfg_tr.ssaa = 2;
+    cfg_tr.threads = 2;
+    let fb_tr = render_rgba(&cube, &stats, &prog, &cfg_tr);
+    assert!(fb_tr.pixels.len() == 64 * 64 * 4);
+    assert!(pixel_rgba(&fb_tr, 0, 0) == (0, 0, 0, 0));
+    assert!(pixel_rgba(&fb_tr, 63, 63) == (0, 0, 0, 0));
+    assert!(pixel_rgba(&fb_tr, 32, 32).3 == 255);
+
+    let mut partial_alpha_count: usize = 0;
+    let mut y: usize = 0;
+    while y < 64 {
+        let mut x: usize = 0;
+        while x < 64 {
+            let a = pixel_rgba(&fb_tr, x, y).3;
+            if a > 0 && a < 255 {
+                partial_alpha_count = partial_alpha_count.saturating_add(1);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    assert!(partial_alpha_count > 0);
+
+    // Translucent red quad (alpha 0.5) over transparent background yields straight RGBA (255, 0, 0, ~128).
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
+    };
+    let mut pos: Vec<Vec3> = Vec::new();
+    push_quad_verts(&mut pos, 0.0);
+    let mut tris: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut tris, 0, 0);
+    let mut mats: Vec<Material> = Vec::new();
+    mats.push(make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend));
+    let blend_mesh = Mesh {
+        positions: pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris,
+        materials: mats,
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    };
+    let mut cfg_blend = RenderConfig::default_single(64, 64);
+    cfg_blend.transparent_bg = true;
+    let albedo_prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb_blend = render_with_camera_rgba(&blend_mesh, &albedo_prog, &cam, &cfg_blend);
+    assert!(pixel_rgba(&fb_blend, 0, 0) == (0, 0, 0, 0));
+    let mid = pixel_rgba(&fb_blend, 32, 32);
+    assert!(mid.0 >= 240 && mid.1 < 5 && mid.2 < 5);
+    assert!(mid.3 >= 120 && mid.3 <= 136);
+}
+
+#[test]
+fn ortho_projection_preserves_size_across_depth_and_occludes() {
+    let mut pos: Vec<Vec3> = Vec::new();
+    // Left quad at z = 0.0 (material 0, red)
+    pos.push(Vec3 { x: -1.5, y: -0.5, z: 0.0 });
+    pos.push(Vec3 { x: -0.5, y: -0.5, z: 0.0 });
+    pos.push(Vec3 { x: -0.5, y: 0.5, z: 0.0 });
+    pos.push(Vec3 { x: -1.5, y: 0.5, z: 0.0 });
+    // Right quad at z = -2.0 (material 1, blue) — identical world size, further away
+    pos.push(Vec3 { x: 0.5, y: -0.5, z: -2.0 });
+    pos.push(Vec3 { x: 1.5, y: -0.5, z: -2.0 });
+    pos.push(Vec3 { x: 1.5, y: 0.5, z: -2.0 });
+    pos.push(Vec3 { x: 0.5, y: 0.5, z: -2.0 });
+    let mut tris: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut tris, 0, 0);
+    push_z_quad(&mut tris, 4, 1);
+    let mut mats: Vec<Material> = Vec::new();
+    mats.push(make_solid_mat(1.0, 0.0, 0.0, 1.0, AlphaMode::Opaque));
+    mats.push(make_solid_mat(0.0, 0.0, 1.0, 1.0, AlphaMode::Opaque));
+    let mesh = Mesh {
+        positions: pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris,
+        materials: mats,
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    };
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 10.0,
+        ortho: true,
+        ortho_half_height: 2.0,
+    };
+    let mut cfg = RenderConfig::default_single(64, 64);
+    cfg.transparent_bg = true;
+    let prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb = render_with_camera_rgba(&mesh, &prog, &cam, &cfg);
+    let left_count = count_opaque_in_rect(&fb, 0, 0, 32, 64);
+    let right_count = count_opaque_in_rect(&fb, 32, 0, 64, 64);
+    assert!(left_count > 100);
+    assert!(left_count == right_count);
+
+    // Linear ortho depth test remains order-independent.
+    let depth_prog = compile_shader(DEPTH_COLOR_RSL);
+    let fb_far_first = render_with_camera_rgba(&make_two_overlapping_tris(false), &depth_prog, &cam, &cfg);
+    let fb_near_first = render_with_camera_rgba(&make_two_overlapping_tris(true), &depth_prog, &cam, &cfg);
+    assert!(pixel_rgba(&fb_far_first, 32, 32) == (255, 0, 0, 255));
+    assert!(pixel_rgba(&fb_near_first, 32, 32) == (255, 0, 0, 255));
+
+    // auto_frame_ortho_camera_with_up and config.ortho = true render unit cube cleanly.
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let ortho_cam = auto_frame_ortho_camera_with_up(&stats, 1.0, 0.0, 0.0, UpAxis::PosY);
+    assert!(ortho_cam.ortho);
+    assert!(f32_gt(ortho_cam.ortho_half_height, 0.5));
+    let mut render_cfg = RenderConfig::default_single(64, 64);
+    render_cfg.ortho = true;
+    render_cfg.transparent_bg = true;
+    let clay_prog = compile_shader(CLAY_RSL);
+    let fb_cube = render_rgba(&cube, &stats, &clay_prog, &render_cfg);
+    assert!(pixel_rgba(&fb_cube, 0, 0).3 == 0);
+    assert!(pixel_rgba(&fb_cube, 32, 32).3 == 255);
+}
+
+#[test]
+fn six_view_and_turntable_layouts() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let prog = compile_shader(NORMAL_RSL);
+
+    // 152x101 -> cols = 3 (widths 50,50,50; dividers x=50,101), rows = 2 (heights 50,50; divider y=50).
+    let mut cfg6 = RenderConfig::default_single(152, 101);
+    cfg6.layout = ViewLayout::SixView;
+    cfg6.transparent_bg = true;
+    cfg6.threads = 2;
+    let fb6 = render_rgba(&cube, &stats, &prog, &cfg6);
+    assert!(fb6.width == 152 && fb6.height == 101);
+    assert!(fb6.pixels.len() == 152 * 101 * 4);
+    assert!(count_opaque_in_rect(&fb6, 0, 0, 50, 50) > 100);
+    assert!(count_opaque_in_rect(&fb6, 51, 0, 101, 50) > 100);
+    assert!(count_opaque_in_rect(&fb6, 102, 0, 152, 50) > 100);
+    assert!(count_opaque_in_rect(&fb6, 0, 51, 50, 101) > 100);
+    assert!(count_opaque_in_rect(&fb6, 51, 51, 101, 101) > 100);
+    assert!(count_opaque_in_rect(&fb6, 102, 51, 152, 101) > 100);
+    assert!(pixel_rgba(&fb6, 0, 0).3 == 0);
+    assert!(pixel_rgba(&fb6, 50, 10) == (12, 14, 18, 255));
+    assert!(pixel_rgba(&fb6, 101, 10) == (12, 14, 18, 255));
+    assert!(pixel_rgba(&fb6, 10, 50) == (12, 14, 18, 255));
+
+    // Turntable(6) uses the same 3x2 grid.
+    let mut cfgt = RenderConfig::default_single(152, 101);
+    cfgt.layout = ViewLayout::Turntable(6);
+    cfgt.transparent_bg = false;
+    let fbt = render_rgba(&cube, &stats, &prog, &cfgt);
+    assert!(fbt.pixels.len() == 152 * 101 * 4);
+    assert!(pixel_rgba(&fbt, 0, 0).3 == 255);
+    assert!(pixel_rgba(&fbt, 50, 10) == (12, 14, 18, 255));
+    assert!(pixel_rgba(&fbt, 10, 50) == (12, 14, 18, 255));
+    assert!(count_non_bg_in_rect(&render(&cube, &stats, &prog, &cfgt), 102, 51, 152, 101, cfgt.bg_r, cfgt.bg_g, cfgt.bg_b) > 50);
+
+    // Clamping: Turntable(0) -> 2 views (2x1); Turntable(20) -> 16 views (4x4).
+    let mut cfg_lo = RenderConfig::default_single(101, 50);
+    cfg_lo.layout = ViewLayout::Turntable(0);
+    cfg_lo.transparent_bg = true;
+    let fb_lo = render_rgba(&cube, &stats, &prog, &cfg_lo);
+    assert!(count_opaque_in_rect(&fb_lo, 0, 0, 50, 50) > 50);
+    assert!(count_opaque_in_rect(&fb_lo, 51, 0, 101, 50) > 50);
+    assert!(pixel_rgba(&fb_lo, 50, 25) == (12, 14, 18, 255));
+
+    let mut cfg_hi = RenderConfig::default_single(131, 131);
+    cfg_hi.layout = ViewLayout::Turntable(20);
+    cfg_hi.transparent_bg = true;
+    let fb_hi = render_rgba(&cube, &stats, &prog, &cfg_hi);
+    assert!(fb_hi.pixels.len() == 131 * 131 * 4);
+    assert!(count_opaque_in_rect(&fb_hi, 0, 0, 32, 32) > 20);
+    assert!(count_opaque_in_rect(&fb_hi, 99, 99, 131, 131) > 20);
+}
+
+#[test]
+fn uv_layout_renders_unit_box_oob_and_disables_backface_culling() {
+    let mut pos: Vec<Vec3> = Vec::new();
+    pos.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    pos.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    pos.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    pos.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    let mut tris: Vec<Triangle> = Vec::new();
+    // Intentionally CW winding in UV (u, 1-v) space, single-sided material: must still render!
+    tris.push(Triangle {
+        i0: 0,
+        i1: 1,
+        i2: 2,
+        uv0: Vec2 { u: 0.1, v: 0.1 },
+        uv1: Vec2 { u: 0.7, v: 0.7 },
+        uv2: Vec2 { u: 0.1, v: 0.7 },
+        material_id: 0,
+    });
+    // Out-of-range UV triangle extending past u = 1.0.
+    tris.push(Triangle {
+        i0: 0,
+        i1: 2,
+        i2: 3,
+        uv0: Vec2 { u: 1.05, v: 0.2 },
+        uv1: Vec2 { u: 1.45, v: 0.2 },
+        uv2: Vec2 { u: 1.25, v: 0.8 },
+        material_id: 0,
+    });
+    let mut mats: Vec<Material> = Vec::new();
+    let mut single_sided = make_solid_mat(0.8, 0.8, 0.8, 1.0, AlphaMode::Opaque);
+    single_sided.double_sided = false;
+    mats.push(single_sided);
+
+    let mesh = Mesh {
+        positions: pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris,
+        materials: mats,
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    };
+    let stats = compute_stats(&mesh);
+    let prog = compile_shader(UV_LAYOUT_RSL);
+    let mut cfg = RenderConfig::default_single(96, 96);
+    cfg.layout = ViewLayout::UvLayout;
+    cfg.transparent_bg = true;
+    let fb = render_rgba(&mesh, &stats, &prog, &cfg);
+    assert!(fb.pixels.len() == 96 * 96 * 4);
+    // Padding keeps corner transparent.
+    assert!(pixel_rgba(&fb, 0, 0).3 == 0);
+
+    let mut found_in_bounds = false;
+    let mut found_oob = false;
+    let mut y: usize = 0;
+    while y < 96 {
+        let mut x: usize = 0;
+        while x < 96 {
+            let (r, g, b, a) = pixel_rgba(&fb, x, y);
+            if a == 255 {
+                if b > r && b >= g {
+                    found_in_bounds = true;
+                }
+                if r > 180 && r > g.saturating_add(60) && r > b.saturating_add(60) {
+                    found_oob = true;
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    assert!(found_in_bounds);
+    assert!(found_oob);
+}
+
+#[test]
+fn material_id_and_island_id_shading_distinct_colors() {
+    let mut pos: Vec<Vec3> = Vec::new();
+    // Disconnected left quad (island 0, material 0)
+    pos.push(Vec3 { x: -1.6, y: -0.6, z: 0.0 });
+    pos.push(Vec3 { x: -0.4, y: -0.6, z: 0.0 });
+    pos.push(Vec3 { x: -0.4, y: 0.6, z: 0.0 });
+    pos.push(Vec3 { x: -1.6, y: 0.6, z: 0.0 });
+    // Disconnected right quad (island 1, material 1)
+    pos.push(Vec3 { x: 0.4, y: -0.6, z: 0.0 });
+    pos.push(Vec3 { x: 1.6, y: -0.6, z: 0.0 });
+    pos.push(Vec3 { x: 1.6, y: 0.6, z: 0.0 });
+    pos.push(Vec3 { x: 0.4, y: 0.6, z: 0.0 });
+    let mut tris: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut tris, 0, 0);
+    push_z_quad(&mut tris, 4, 1);
+    let mut mats: Vec<Material> = Vec::new();
+    mats.push(make_solid_mat(0.7, 0.7, 0.7, 1.0, AlphaMode::Opaque));
+    mats.push(make_solid_mat(0.7, 0.7, 0.7, 1.0, AlphaMode::Opaque));
+    let mesh = Mesh {
+        positions: pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris,
+        materials: mats,
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    };
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 4.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+        ortho: true,
+        ortho_half_height: 2.0,
+    };
+    let mut cfg = RenderConfig::default_single(64, 64);
+    cfg.transparent_bg = true;
+
+    let mat_prog = compile_shader(MATERIAL_ID_RSL);
+    let fb_mat = render_with_camera_rgba(&mesh, &mat_prog, &cam, &cfg);
+    let m_left = pixel_rgba(&fb_mat, 16, 32);
+    let m_right = pixel_rgba(&fb_mat, 48, 32);
+    assert!(m_left.3 == 255 && m_right.3 == 255);
+    assert!(m_left.0 != m_right.0 || m_left.1 != m_right.1 || m_left.2 != m_right.2);
+
+    let isl_prog = compile_shader(ISLAND_ID_RSL);
+    let fb_isl = render_with_camera_rgba(&mesh, &isl_prog, &cam, &cfg);
+    let i_left = pixel_rgba(&fb_isl, 16, 32);
+    let i_right = pixel_rgba(&fb_isl, 48, 32);
+    assert!(i_left.3 == 255 && i_right.3 == 255);
+    assert!(i_left.0 != i_right.0 || i_left.1 != i_right.1 || i_left.2 != i_right.2);
+}
+
+fn make_cw_quad_mesh(mat: Material) -> Mesh {
+    let mut pos: Vec<Vec3> = Vec::new();
+    // CW quad when viewed from +Z (normal points along -Z, so front_facing == false).
+    pos.push(Vec3 { x: -1.0, y: -1.0, z: 0.0 });
+    pos.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    pos.push(Vec3 { x: 1.0, y: -1.0, z: 0.0 });
+    pos.push(Vec3 { x: -1.0, y: 1.0, z: 0.0 });
+    let uv = Vec2 { u: 0.0, v: 0.0 };
+    let mut tris: Vec<Triangle> = Vec::new();
+    tris.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: uv, uv1: uv, uv2: uv, material_id: 0 });
+    tris.push(Triangle { i0: 0, i1: 3, i2: 1, uv0: uv, uv1: uv, uv2: uv, material_id: 0 });
+    let mut mats: Vec<Material> = Vec::new();
+    mats.push(mat);
+    Mesh {
+        positions: pos,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris,
+        materials: mats,
+        textures: Vec::new(),
+        object_names: Vec::new(),
+        triangle_objects: Vec::new(),
+    }
+}
+
+#[test]
+fn early_backface_culling_preserves_backface_shader_and_double_sided() {
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+        ortho: false,
+        ortho_half_height: 1.0,
+    };
+    let mut cfg = RenderConfig::default_single(64, 64);
+    cfg.set_solid_bg(10, 20, 30);
+
+    let mut single_opaque = make_solid_mat(1.0, 0.0, 0.0, 1.0, AlphaMode::Opaque);
+    single_opaque.double_sided = false;
+    let mesh_single = make_cw_quad_mesh(single_opaque);
+    let gray_prog = compile_shader(CONST_GRAY_RSL);
+    let fb_culled = render_with_camera(&mesh_single, &gray_prog, &cam, &cfg);
+    assert!(pixel_rgb(&fb_culled, 32, 32) == (10, 20, 30));
+
+    let back_prog = compile_shader(BACKFACE_RSL);
+    let fb_back = render_with_camera(&mesh_single, &back_prog, &cam, &cfg);
+    let bc = pixel_rgb(&fb_back, 32, 32);
+    assert!(bc.0 > bc.2 && bc.0 > 100);
+
+    let mut dbl_opaque = make_solid_mat(1.0, 0.0, 0.0, 1.0, AlphaMode::Opaque);
+    dbl_opaque.double_sided = true;
+    let mesh_dbl = make_cw_quad_mesh(dbl_opaque);
+    let fb_dbl = render_with_camera(&mesh_dbl, &gray_prog, &cam, &cfg);
+    let dc = pixel_rgb(&fb_dbl, 32, 32);
+    assert!(dc.0 > 150 && dc.1 > 150 && dc.2 > 150);
+
+    let mut single_blend = make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend);
+    single_blend.double_sided = false;
+    let mesh_blend = make_cw_quad_mesh(single_blend);
+    let mut cfg_black = cfg;
+    cfg_black.set_solid_bg(0, 0, 0);
+    let albedo_prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb_blend = render_with_camera(&mesh_blend, &albedo_prog, &cam, &cfg_black);
+    let blc = pixel_rgb(&fb_blend, 32, 32);
+    assert!(blc.0 >= 175 && blc.1 < 5 && blc.2 < 5);
 }

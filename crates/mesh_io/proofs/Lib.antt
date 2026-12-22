@@ -5,9 +5,11 @@ from Rattle.core.specs.Lemmas.Auto use auto, with_elements, with_lists
 from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front
 from Rattle.mesh_io.crate.needs use
     blend-push_blend_tri_checked-returns-clause-valid_out-goal,
+    fbx-push_fbx_tri_checked-returns-clause-valid_out-goal,
     glb-push_prim_tri_checked-returns-clause-valid_out-goal,
     obj-parse_obj-loop-k-preserved-goal,
     ply-emit_tri_checked-returns-clause-valid_out-goal,
+    stats-push_filtered_tri_checked-returns-clause-valid_out-goal,
     stl-push_stl_tri_checked-returns-clause-valid_out-goal
 from Rattle.mesh_io.specs use all_valid_tris, valid_triangle
 from Rattle.mesh_io.types use types-Triangle
@@ -66,6 +68,36 @@ ply-emit_tri_checked-returns-clause-valid_out known i t hget =
 
 pub blend-push_blend_tri_checked-returns-clause-valid_out {𝓁} : blend-push_blend_tri_checked-returns-clause-valid_out-goal {𝓁}
 blend-push_blend_tri_checked-returns-clause-valid_out known i t hget =
+  elim known.after-if-i0-vlen.branch [
+    inl way ↦
+      let hget2 : get_elem? (known.args.triangles.old ++ [ record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id } ]) i ≡ Some t =
+        grind (way.push.ensures.value, hget) in
+      valid_tris-push known.args.vlen known.args.triangles.old
+        (record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id })
+        known.requires.valid_in
+        (way.if-i0-vlen.is, way.if-i1-vlen.is, way.if-i2-vlen.is)
+        i t hget2
+    | inr way ↦
+      known.requires.valid_in i t (grind (way.end-triangles, hget))
+  ]
+
+pub fbx-push_fbx_tri_checked-returns-clause-valid_out {𝓁} : fbx-push_fbx_tri_checked-returns-clause-valid_out-goal {𝓁}
+fbx-push_fbx_tri_checked-returns-clause-valid_out known i t hget =
+  elim known.after-if-i0-vlen.branch [
+    inl way ↦
+      let hget2 : get_elem? (known.args.triangles.old ++ [ record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id } ]) i ≡ Some t =
+        grind (way.push.ensures.value, hget) in
+      valid_tris-push known.args.vlen known.args.triangles.old
+        (record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id })
+        known.requires.valid_in
+        (way.if-i0-vlen.is, way.if-i1-vlen.is, way.if-i2-vlen.is)
+        i t hget2
+    | inr way ↦
+      known.requires.valid_in i t (grind (way.end-triangles, hget))
+  ]
+
+pub stats-push_filtered_tri_checked-returns-clause-valid_out {𝓁} : stats-push_filtered_tri_checked-returns-clause-valid_out-goal {𝓁}
+stats-push_filtered_tri_checked-returns-clause-valid_out known i t hget =
   elim known.after-if-i0-vlen.branch [
     inl way ↦
       let hget2 : get_elem? (known.args.triangles.old ++ [ record { i0 = known.args.i0; i1 = known.args.i1; i2 = known.args.i2; uv0 = known.args.uv0; uv1 = known.args.uv1; uv2 = known.args.uv2; material_id = known.args.material_id } ]) i ≡ Some t =

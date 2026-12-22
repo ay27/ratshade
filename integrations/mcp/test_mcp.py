@@ -28,6 +28,7 @@ PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 EXPECTED_TOOLS = {
     "ratshade_render",
     "ratshade_inspect",
+    "ratshade_list_objects",
     "ratshade_diff",
     "ratshade_batch",
     "ratshade_list_params",
@@ -71,6 +72,67 @@ def make_clean_cube_obj() -> str:
         f 1/1/5 8/3/5 4/4/5
         f 2/1/6 3/2/6 7/3/6
         f 2/1/6 7/3/6 6/4/6
+        """
+    )
+
+
+def make_multi_object_obj() -> str:
+    """Two named watertight cubes (cube_a, cube_b), 12 triangles each."""
+    return textwrap.dedent(
+        """\
+        # Multi-object fixture
+        vt 0.1 0.1
+        vt 0.9 0.1
+        vt 0.9 0.9
+        vt 0.1 0.9
+        vn 0.0 0.0 -1.0
+        vn 0.0 0.0 1.0
+        vn 0.0 -1.0 0.0
+        vn 0.0 1.0 0.0
+        vn -1.0 0.0 0.0
+        vn 1.0 0.0 0.0
+        o cube_a
+        v 0.0 0.0 0.0
+        v 1.0 0.0 0.0
+        v 1.0 1.0 0.0
+        v 0.0 1.0 0.0
+        v 0.0 0.0 1.0
+        v 1.0 0.0 1.0
+        v 1.0 1.0 1.0
+        v 0.0 1.0 1.0
+        f 1/1/1 4/4/1 3/3/1
+        f 1/1/1 3/3/1 2/2/1
+        f 5/1/2 6/2/2 7/3/2
+        f 5/1/2 7/3/2 8/4/2
+        f 1/1/3 2/2/3 6/3/3
+        f 1/1/3 6/3/3 5/4/3
+        f 4/1/4 8/4/4 7/3/4
+        f 4/1/4 7/3/4 3/2/4
+        f 1/1/5 5/2/5 8/3/5
+        f 1/1/5 8/3/5 4/4/5
+        f 2/1/6 3/2/6 7/3/6
+        f 2/1/6 7/3/6 6/4/6
+        o cube_b
+        v 3.0 0.0 0.0
+        v 4.0 0.0 0.0
+        v 4.0 1.0 0.0
+        v 3.0 1.0 0.0
+        v 3.0 0.0 1.0
+        v 4.0 0.0 1.0
+        v 4.0 1.0 1.0
+        v 3.0 1.0 1.0
+        f 9/1/1 12/4/1 11/3/1
+        f 9/1/1 11/3/1 10/2/1
+        f 13/1/2 14/2/2 15/3/2
+        f 13/1/2 15/3/2 16/4/2
+        f 9/1/3 10/2/3 14/3/3
+        f 9/1/3 14/3/3 13/4/3
+        f 12/1/4 16/4/4 15/3/4
+        f 12/1/4 15/3/4 11/2/4
+        f 9/1/5 13/2/5 16/3/5
+        f 9/1/5 16/3/5 12/4/5
+        f 10/1/6 11/2/6 15/3/6
+        f 10/1/6 15/3/6 14/4/6
         """
     )
 
@@ -148,42 +210,87 @@ def make_bad_mesh_obj() -> str:
     )
 
 
-def make_tiny_png() -> bytes:
-    """Return a valid 1x1 RGB PNG using Python stdlib only."""
+def make_tiny_png(*, rgba: bool = False) -> bytes:
+    """Return a valid 1x1 RGB (color_type=2) or RGBA (color_type=6) PNG."""
 
     def chunk(ctype: bytes, data: bytes) -> bytes:
         crc = zlib.crc32(ctype + data) & 0xFFFFFFFF
         return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", crc)
 
-    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
-    raw = b"\x00\x80\xA0\xC0"
+    color_type = 6 if rgba else 2
+    ihdr = struct.pack(">IIBBBBB", 1, 1, 8, color_type, 0, 0, 0)
+    raw = b"\x00\x80\xA0\xC0\x00" if rgba else b"\x00\x80\xA0\xC0"
     idat = zlib.compress(raw)
     return PNG_SIGNATURE + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
 
 
-def write_stub_ratshade(path: Path) -> None:
-    """Create a local fake ratshade v1.0 executable for bazel-free tests."""
-    png_b64 = base64.b64encode(make_tiny_png()).decode("ascii")
+def png_color_type(data: bytes) -> int:
+    """Read PNG IHDR color_type byte (2=RGB8, 6=RGBA8)."""
+    if len(data) < 26 or not data.startswith(PNG_SIGNATURE) or data[12:16] != b"IHDR":
+        raise AssertionError("Not a valid PNG with IHDR header.")
+    return data[25]
+
+
+def write_stub_ratshade(path: Path, *, support_serve: bool = True) -> None:
+    """Create a local fake ratshade v1.1 executable for bazel-free tests."""
+    rgb_b64 = base64.b64encode(make_tiny_png(rgba=False)).decode("ascii")
+    rgba_b64 = base64.b64encode(make_tiny_png(rgba=True)).decode("ascii")
+    support_serve_lit = "True" if support_serve else "False"
     script = f'''#!/usr/bin/env python3
 import base64
 import json
 import os
 import sys
 
-TINY_PNG = base64.b64decode("{png_b64}")
+SUPPORT_SERVE = {support_serve_lit}
+TINY_RGB_PNG = base64.b64decode("{rgb_b64}")
+TINY_RGBA_PNG = base64.b64decode("{rgba_b64}")
 
 STUB_SHADER_PARAMS = {{
-    "clay": [("key_dir", "vec3"), ("ambient", "f32"), ("exposure", "f32")],
+    "clay": [("key_dir", "vec3"), ("fill_dir", "vec3"), ("rim_dir", "vec3"), ("base_color", "vec3"), ("ambient", "f32"), ("exposure", "f32")],
     "wireframe": [
         ("key_dir", "vec3"),
-        ("wire_color", "vec3"),
         ("wire_width", "f32"),
-        ("ambient", "f32"),
+        ("wire_color", "vec3"),
+        ("wire_opacity", "f32"),
         ("exposure", "f32"),
     ],
     "pbr": [("key_dir", "vec3"), ("ambient", "f32"), ("exposure", "f32")],
     "normal": [("view_space", "bool")],
+    "backface": [],
+    "uv_checker": [],
+    "depth": [],
+    "albedo": [],
+    "material_id": [("light_dir", "vec3"), ("ambient", "f32"), ("exposure", "f32"), ("shading", "f32")],
+    "island_id": [("light_dir", "vec3"), ("ambient", "f32"), ("exposure", "f32"), ("shading", "f32")],
+    "uv_layout": [("wire_color", "vec3"), ("wire_width", "f32"), ("fill_color", "vec3"), ("oob_color", "vec3")],
 }}
+
+
+def log_event(entry):
+    log_path = os.environ.get("RATSHADE_STUB_LOG")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(entry) + "\\n")
+
+
+def parse_obj_objects(path):
+    counts = {{}}
+    order = []
+    cur = "default"
+    with open(path, "r", encoding="utf-8") as fh:
+        for raw in fh:
+            line = raw.strip()
+            if line.startswith("o ") or line.startswith("g "):
+                name = line[2:].strip()
+                if name:
+                    cur = name
+            elif line.startswith("f "):
+                if cur not in counts:
+                    counts[cur] = 0
+                    order.append(cur)
+                counts[cur] += 1
+    return [{{"name": name, "triangles": counts[name]}} for name in order]
 
 
 def parse_flags(argv):
@@ -193,15 +300,23 @@ def parse_flags(argv):
         "stats_json": None,
         "stats_only": False,
         "list_params": False,
+        "list_objects": False,
+        "only_object": None,
         "diff_json": None,
         "fail_on": [],
         "fail_on_diff": None,
         "batch": None,
+        "jobs": 1,
+        "serve_jsonl": False,
         "bg": None,
         "bg_gradient": None,
         "light_dir": None,
         "ambient": None,
         "exposure": None,
+        "views": None,
+        "turntable": None,
+        "ortho": False,
+        "camera": None,
         "params": [],
         "pos": [],
     }}
@@ -233,6 +348,12 @@ def parse_flags(argv):
         elif k == "--batch":
             opts["batch"] = v if v is not None else argv[i + 1]
             i += 1 if v is not None else 2
+        elif k == "--jobs":
+            opts["jobs"] = int(v if v is not None else argv[i + 1])
+            i += 1 if v is not None else 2
+        elif k == "--only-object":
+            opts["only_object"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
         elif k == "--bg":
             opts["bg"] = v if v is not None else argv[i + 1]
             i += 1 if v is not None else 2
@@ -248,6 +369,15 @@ def parse_flags(argv):
         elif k == "--exposure":
             opts["exposure"] = v if v is not None else argv[i + 1]
             i += 1 if v is not None else 2
+        elif k == "--views":
+            opts["views"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k == "--turntable":
+            opts["turntable"] = int(v if v is not None else argv[i + 1])
+            i += 1 if v is not None else 2
+        elif k == "--camera":
+            opts["camera"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
         elif k == "--param":
             opts["params"].append(v if v is not None else argv[i + 1])
             i += 1 if v is not None else 2
@@ -257,9 +387,18 @@ def parse_flags(argv):
         elif k == "--list-params":
             opts["list_params"] = True
             i += 1
+        elif k == "--list-objects":
+            opts["list_objects"] = True
+            i += 1
+        elif k == "--serve-jsonl":
+            opts["serve_jsonl"] = True
+            i += 1
+        elif k == "--ortho":
+            opts["ortho"] = True
+            i += 1
         elif k in ("--no-ssao", "--use-blend-camera"):
             i += 1
-        elif k in ("--size", "--views", "--up", "--ssaa", "--threads", "--yaw", "--pitch", "--fov", "--ssao"):
+        elif k in ("--size", "--up", "--ssaa", "--threads", "--yaw", "--pitch", "--fov", "--ssao"):
             i += 1 if v is not None else 2
         else:
             opts["pos"].append(a)
@@ -267,51 +406,52 @@ def parse_flags(argv):
     return opts
 
 
-def validate_style_opts(opts):
-    shader = opts["shader"] or "clay"
-    if shader not in STUB_SHADER_PARAMS:
-        sys.stderr.write(f"stub: unknown shader '{{shader}}'\\n")
-        return False
-    allowed = {{name for name, _ in STUB_SHADER_PARAMS[shader]}}
+def validate_style(shader, params, light_dir, ambient, exposure):
+    eff = shader or "clay"
+    if eff not in STUB_SHADER_PARAMS:
+        return f"stub: unknown shader '{{eff}}'"
+    allowed = {{name for name, _ in STUB_SHADER_PARAMS[eff]}}
     explicit = set()
-    for entry in opts["params"]:
-        if "=" not in entry:
-            sys.stderr.write(f"stub: invalid --param '{{entry}}' (expected key=val)\\n")
-            return False
-        k, _ = entry.split("=", 1)
+    for k in params:
         if k not in allowed:
             avail = ", ".join(sorted(allowed))
-            sys.stderr.write(f"stub: unknown param '{{k}}' for shader '{{shader}}' (available: {{avail}})\\n")
-            return False
+            return f"stub: unknown param '{{k}}' for shader '{{eff}}' (available: {{avail}})"
         explicit.add(k)
-    for opt_name, param_name in (("light_dir", "key_dir"), ("ambient", "ambient"), ("exposure", "exposure")):
-        if opts[opt_name] is not None and param_name not in explicit and param_name not in allowed:
+    for opt_val, param_name in ((light_dir, "key_dir"), (ambient, "ambient"), (exposure, "exposure")):
+        if opt_val is not None and param_name not in explicit and param_name not in allowed:
             avail = ", ".join(sorted(allowed))
-            sys.stderr.write(f"stub: shader '{{shader}}' does not declare param '{{param_name}}' (available: {{avail}})\\n")
-            return False
-    log_path = os.environ.get("RATSHADE_STUB_LOG")
-    if log_path:
-        with open(log_path, "a", encoding="utf-8") as fh:
-            fh.write(json.dumps(sys.argv[1:]) + "\\n")
-    return True
+            return f"stub: shader '{{eff}}' does not declare param '{{param_name}}' (available: {{avail}})"
+    return None
 
 
-def make_diag(path, fail_on):
+def make_diag(path, fail_on, only_object=None):
     text = open(path, "r", encoding="utf-8").read()
+    objs = parse_obj_objects(path)
     is_bad = "bad" in os.path.basename(path) or "Fin triangle" in text
+    if only_object is not None:
+        matched = [o for o in objs if o["name"] == only_object]
+        if not matched:
+            return None, f"object '{{only_object}}' not found"
+        tris = matched[0]["triangles"]
+        verts = 8
+        comps = 1
+    else:
+        tris = 26 if is_bad else sum(o["triangles"] for o in objs)
+        verts = 28 if is_bad else (8 * max(1, len(objs)))
+        comps = 2 if is_bad else max(1, len(objs))
     diag = {{
-        "vertex_count": 28 if is_bad else 8,
-        "triangle_count": 26 if is_bad else 12,
+        "vertex_count": verts,
+        "triangle_count": tris,
         "degenerate_triangles": 1 if is_bad else 0,
         "boundary_edges": 3 if is_bad else 0,
         "non_manifold_edges": 1 if is_bad else 0,
         "bbox_min": [0.0, -0.6, -0.6] if is_bad else [0.0, 0.0, 0.0],
         "bbox_max": [5.0, 1.0, 1.0] if is_bad else [1.0, 1.0, 1.0],
-        "connected_components": 2 if is_bad else 1,
+        "connected_components": comps,
         "flipped_winding_edges": 1 if is_bad else 0,
         "inverted_normal_triangles": 0,
         "has_uvs": not is_bad,
-        "missing_uv_triangles": 26 if is_bad else 0,
+        "missing_uv_triangles": tris if is_bad else 0,
         "missing_uv_ratio": 1.0 if is_bad else 0.0,
         "uv_min": [0.0, 0.0] if is_bad else [0.1, 0.1],
         "uv_max": [0.0, 0.0] if is_bad else [0.9, 0.9],
@@ -333,49 +473,241 @@ def make_diag(path, fail_on):
                     violations.append(f"failed rule: {{r}}")
         diag["gate_passed"] = len(violations) == 0
         diag["violations"] = violations
-    return diag
+    return diag, None
+
+
+def diff_metrics(a, b, fail_on_diff):
+    same = open(a, "rb").read() == open(b, "rb").read()
+    ratio = 0.0 if same else 0.25
+    metrics = {{
+        "total_pixels": 480000,
+        "changed_pixels": 0 if same else 120000,
+        "silhouette_diff_pixels": 0 if same else 45000,
+        "mean_rgb_delta": 0.0 if same else 0.12,
+        "max_rgb_delta": 0.0 if same else 1.0,
+        "mean_depth_delta": 0.0 if same else 0.05,
+        "max_depth_delta": 0.0 if same else 0.4,
+        "changed_ratio": ratio,
+        "mesh_a": {{"vertex_count": 8, "triangle_count": 12}},
+        "mesh_b": {{"vertex_count": 8, "triangle_count": 12}},
+    }}
+    passed = True
+    if fail_on_diff is not None:
+        passed = ratio <= fail_on_diff
+        metrics["fail_on_diff"] = fail_on_diff
+        metrics["gate_passed"] = passed
+    return metrics, passed
+
+
+def serve_loop():
+    crash_file = os.environ.get("RATSHADE_STUB_CRASH_ONCE_FILE")
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            sys.stdout.write(json.dumps({{"ok": False, "error": str(exc)}}) + "\\n")
+            sys.stdout.flush()
+            continue
+        if not isinstance(req, dict):
+            sys.stdout.write(json.dumps({{"ok": False, "error": "expected object"}}) + "\\n")
+            sys.stdout.flush()
+            continue
+        req_id = req.get("id")
+        action = req.get("action", "render")
+        log_event({{"pid": os.getpid(), "req": req}})
+
+        def reply(obj):
+            if req_id is not None:
+                obj = {{"id": req_id, **obj}}
+            sys.stdout.write(json.dumps(obj) + "\\n")
+            sys.stdout.flush()
+
+        if action == "ping":
+            reply({{"ok": True, "action": "ping", "version": "1.1.0"}})
+            continue
+        if action == "quit":
+            reply({{"ok": True, "action": "quit", "quit": True}})
+            return 0
+        if action == "list_params":
+            shader = req.get("shader") or "clay"
+            if shader not in STUB_SHADER_PARAMS:
+                reply({{"ok": False, "error": f"stub: unknown shader '{{shader}}'"}})
+            else:
+                reply({{
+                    "ok": True,
+                    "action": "list_params",
+                    "shader": shader,
+                    "params": [{{"name": n, "type": t}} for n, t in STUB_SHADER_PARAMS[shader]],
+                }})
+            continue
+        if action == "list_objects":
+            inp = req.get("input", "")
+            if not inp or not os.path.isfile(inp):
+                reply({{"ok": False, "error": f"stub: failed to read mesh '{{inp}}'"}})
+            else:
+                reply({{"ok": True, "action": "list_objects", "input": inp, "objects": parse_obj_objects(inp)}})
+            continue
+        if action in ("stats", "inspect"):
+            inp = req.get("input", "")
+            if not inp or not os.path.isfile(inp):
+                reply({{"ok": False, "error": f"stub: failed to read mesh '{{inp}}'"}})
+                continue
+            fo = req.get("fail_on")
+            fo_list = [fo] if isinstance(fo, str) else (fo or [])
+            diag, err = make_diag(inp, fo_list, req.get("only_object"))
+            if err:
+                reply({{"ok": False, "error": err}})
+                continue
+            passed = diag.get("gate_passed", True)
+            reply({{
+                "ok": True,
+                "action": "stats",
+                "input": inp,
+                "stats": diag,
+                "passed": passed,
+                "gate": {{"passed": passed, "violations": diag.get("violations", [])}},
+            }})
+            continue
+        if action == "diff":
+            a = req.get("input_a") or req.get("a") or ""
+            b = req.get("input_b") or req.get("b") or ""
+            if req.get("bg") == "transparent":
+                reply({{"ok": False, "error": "bg 'transparent' is not supported for 'diff'"}})
+                continue
+            if req.get("camera") is not None:
+                reply({{"ok": False, "error": "field 'camera' is not supported for 'diff' action"}})
+                continue
+            if req.get("views") not in (None, 1, "1"):
+                reply({{"ok": False, "error": "multi-view layouts are not supported for 'diff' action"}})
+                continue
+            err = validate_style(
+                req.get("shader"),
+                list((req.get("params") or {{}}).keys()),
+                req.get("light_dir"),
+                req.get("ambient"),
+                req.get("exposure"),
+            )
+            if err:
+                reply({{"ok": False, "error": err}})
+                continue
+            if not os.path.isfile(a) or not os.path.isfile(b):
+                reply({{"ok": False, "error": "stub: missing diff input"}})
+                continue
+            metrics, passed = diff_metrics(a, b, req.get("fail_on_diff"))
+            out_p = req.get("out") or "diff.png"
+            with open(out_p, "wb") as fh:
+                fh.write(TINY_RGB_PNG)
+            if req.get("diff_json"):
+                with open(req["diff_json"], "w", encoding="utf-8") as fh:
+                    json.dump(metrics, fh)
+            reply({{
+                "ok": True,
+                "action": "diff",
+                "input_a": a,
+                "input_b": b,
+                "out": out_p,
+                "png_bytes": len(TINY_RGB_PNG),
+                "passed": passed,
+                "gate_passed": passed,
+                "metrics": metrics,
+            }})
+            continue
+        if action == "render":
+            if crash_file and os.path.exists(crash_file):
+                os.unlink(crash_file)
+                return 137
+            inp = req.get("input", "")
+            if not inp or not os.path.isfile(inp):
+                reply({{"ok": False, "error": f"stub: failed to read mesh '{{inp}}'"}})
+                continue
+            if req.get("views") is not None and req.get("turntable") is not None:
+                reply({{"ok": False, "error": "fields 'views' and 'turntable' cannot both be set"}})
+                continue
+            if req.get("bg") == "transparent" and req.get("bg_gradient") is not None:
+                reply({{"ok": False, "error": "fields 'bg' and 'bg_gradient' cannot both be set"}})
+                continue
+            if req.get("camera") is not None and req.get("views") not in (None, 1, "1"):
+                reply({{"ok": False, "error": "field 'camera' can only be used with single view (views=1)"}})
+                continue
+            err = validate_style(
+                req.get("shader"),
+                list((req.get("params") or {{}}).keys()),
+                req.get("light_dir"),
+                req.get("ambient"),
+                req.get("exposure"),
+            )
+            if err:
+                reply({{"ok": False, "error": err}})
+                continue
+            fo = req.get("fail_on")
+            fo_list = [fo] if isinstance(fo, str) else (fo or [])
+            diag, d_err = make_diag(inp, fo_list, req.get("only_object"))
+            if d_err:
+                reply({{"ok": False, "error": d_err}})
+                continue
+            is_rgba = req.get("bg") == "transparent"
+            png_data = TINY_RGBA_PNG if is_rgba else TINY_RGB_PNG
+            out_p = req.get("out") or "out.png"
+            with open(out_p, "wb") as fh:
+                fh.write(png_data)
+            if req.get("stats_json"):
+                with open(req["stats_json"], "w", encoding="utf-8") as fh:
+                    json.dump(diag, fh)
+            passed = diag.get("gate_passed", True)
+            reply({{
+                "ok": True,
+                "action": "render",
+                "input": inp,
+                "out": out_p,
+                "vertices": diag["vertex_count"],
+                "triangles": diag["triangle_count"],
+                "png_bytes": len(png_data),
+                "passed": passed,
+                "gate_passed": passed,
+                "violations": diag.get("violations", []),
+            }})
+            continue
+        reply({{"ok": False, "error": f"unknown action: '{{action}}'"}})
+    return 0
 
 
 def main():
     args = sys.argv[1:]
+    if "--serve-jsonl" in args:
+        if not SUPPORT_SERVE:
+            sys.stderr.write("stub: unknown option '--serve-jsonl'\\n")
+            return 1
+        return serve_loop()
+
+    log_event(args)
+
     if args and args[0] == "diff":
         opts = parse_flags(args[1:])
         if len(opts["pos"]) != 2:
             sys.stderr.write("stub: diff expects 2 meshes\\n")
             return 1
-        if not validate_style_opts(opts):
+        if opts["bg"] == "transparent":
+            sys.stderr.write("stub: --bg transparent is not supported for 'diff'\\n")
+            return 1
+        param_keys = [e.split("=", 1)[0] for e in opts["params"] if "=" in e]
+        err = validate_style(opts["shader"], param_keys, opts["light_dir"], opts["ambient"], opts["exposure"])
+        if err:
+            sys.stderr.write(err + "\\n")
             return 1
         a, b = opts["pos"]
         if not os.path.isfile(a) or not os.path.isfile(b):
             sys.stderr.write("stub: missing diff input\\n")
             return 1
-        same = open(a, "rb").read() == open(b, "rb").read()
-        ratio = 0.0 if same else 0.25
-        metrics = {{
-            "total_pixels": 480000,
-            "changed_pixels": 0 if same else 120000,
-            "silhouette_diff_pixels": 0 if same else 45000,
-            "mean_rgb_delta": 0.0 if same else 0.12,
-            "max_rgb_delta": 0.0 if same else 1.0,
-            "mean_depth_delta": 0.0 if same else 0.05,
-            "max_depth_delta": 0.0 if same else 0.4,
-            "changed_ratio": ratio,
-            "mesh_a": {{"vertex_count": 8, "triangle_count": 12}},
-            "mesh_b": {{"vertex_count": 8, "triangle_count": 12}},
-        }}
-        rc = 0
-        if opts["fail_on_diff"] is not None:
-            passed = ratio <= opts["fail_on_diff"]
-            metrics["fail_on_diff"] = opts["fail_on_diff"]
-            metrics["gate_passed"] = passed
-            if not passed:
-                rc = 2
+        metrics, passed = diff_metrics(a, b, opts["fail_on_diff"])
         with open(opts["out"], "wb") as fh:
-            fh.write(TINY_PNG)
+            fh.write(TINY_RGB_PNG)
         if opts["diff_json"]:
             with open(opts["diff_json"], "w", encoding="utf-8") as fh:
                 json.dump(metrics, fh)
-        return rc
+        return 0 if passed else 2
 
     opts = parse_flags(args)
     if opts["list_params"]:
@@ -385,6 +717,17 @@ def main():
             return 1
         for name, ptype in STUB_SHADER_PARAMS[shader]:
             sys.stdout.write(f"{{name}}\\t{{ptype}}\\n")
+        return 0
+    if opts["list_objects"]:
+        if not opts["pos"] or not os.path.isfile(opts["pos"][0]):
+            sys.stderr.write("stub: missing input\\n")
+            return 1
+        objs = parse_obj_objects(opts["pos"][0])
+        if opts["stats_json"] == "-":
+            sys.stdout.write(json.dumps({{"objects": objs}}) + "\\n")
+        else:
+            for obj in objs:
+                sys.stdout.write(f"{{obj['name']}}\\t{{obj['triangles']}}\\n")
         return 0
     if opts["batch"]:
         with open(opts["batch"], "r", encoding="utf-8") as fh:
@@ -403,30 +746,35 @@ def main():
             else:
                 fo = job.get("fail_on")
                 fo_list = [fo] if isinstance(fo, str) else (fo or [])
-                diag = make_diag(inp, fo_list)
-                if fo_list and not diag.get("gate_passed", True):
-                    gate_failed += 1
-                    status = "gate_failed"
+                diag, d_err = make_diag(inp, fo_list, job.get("only_object"))
+                if d_err:
+                    errors += 1
+                    rec = {{"id": jid, "index": idx, "status": "error", "input": inp, "error": d_err}}
                 else:
-                    ok += 1
-                    status = "ok"
-                png_bytes = 0
-                if not job.get("stats_only"):
-                    out_p = job.get("out", "out.png")
-                    with open(out_p, "wb") as out_fh:
-                        out_fh.write(TINY_PNG)
-                    png_bytes = len(TINY_PNG)
-                rec = {{
-                    "id": jid,
-                    "index": idx,
-                    "status": status,
-                    "input": inp,
-                    "out": None if job.get("stats_only") else job.get("out", "out.png"),
-                    "vertices": diag["vertex_count"],
-                    "triangles": diag["triangle_count"],
-                    "png_bytes": png_bytes,
-                    "violations": diag.get("violations", []),
-                }}
+                    if fo_list and not diag.get("gate_passed", True):
+                        gate_failed += 1
+                        status = "gate_failed"
+                    else:
+                        ok += 1
+                        status = "ok"
+                    png_bytes = 0
+                    if not job.get("stats_only"):
+                        out_p = job.get("out", "out.png")
+                        png_data = TINY_RGBA_PNG if job.get("bg") == "transparent" else TINY_RGB_PNG
+                        with open(out_p, "wb") as out_fh:
+                            out_fh.write(png_data)
+                        png_bytes = len(png_data)
+                    rec = {{
+                        "id": jid,
+                        "index": idx,
+                        "status": status,
+                        "input": inp,
+                        "out": None if job.get("stats_only") else job.get("out", "out.png"),
+                        "vertices": diag["vertex_count"],
+                        "triangles": diag["triangle_count"],
+                        "png_bytes": png_bytes,
+                        "violations": diag.get("violations", []),
+                    }}
             sys.stdout.write(json.dumps(rec) + "\\n")
         sys.stdout.write(json.dumps({{
             "summary": True,
@@ -449,13 +797,20 @@ def main():
     if not os.path.isfile(inp):
         sys.stderr.write(f"stub: failed to read mesh '{{inp}}'\\n")
         return 1
-    if not validate_style_opts(opts):
+    param_keys = [e.split("=", 1)[0] for e in opts["params"] if "=" in e]
+    err = validate_style(opts["shader"], param_keys, opts["light_dir"], opts["ambient"], opts["exposure"])
+    if err:
+        sys.stderr.write(err + "\\n")
         return 1
-    diag = make_diag(inp, opts["fail_on"])
+    diag, d_err = make_diag(inp, opts["fail_on"], opts["only_object"])
+    if d_err:
+        sys.stderr.write(d_err + "\\n")
+        return 1
     rc = 2 if opts["fail_on"] and not diag.get("gate_passed", True) else 0
     if not opts["stats_only"]:
+        png_data = TINY_RGBA_PNG if opts["bg"] == "transparent" else TINY_RGB_PNG
         with open(opts["out"], "wb") as fh:
-            fh.write(TINY_PNG)
+            fh.write(png_data)
     if opts["stats_json"] == "-":
         sys.stdout.write(json.dumps(diag) + "\\n")
     elif opts["stats_json"]:
@@ -551,6 +906,7 @@ class RatshadeMcpTests(unittest.TestCase):
     tmp_dir: Path
     ratshade_bin: str
     clean_cube: Path
+    multi_obj: Path
     shifted_cube: Path
     bad_mesh: Path
     client: McpClient
@@ -564,13 +920,15 @@ class RatshadeMcpTests(unittest.TestCase):
             cls.ratshade_bin = str(Path(LIVE_RATSHADE_BIN).resolve())
         else:
             stub_path = cls.tmp_dir / "fake_ratshade.py"
-            write_stub_ratshade(stub_path)
+            write_stub_ratshade(stub_path, support_serve=True)
             cls.ratshade_bin = str(stub_path)
 
         cls.clean_cube = cls.tmp_dir / "clean_cube.obj"
+        cls.multi_obj = cls.tmp_dir / "multi_object.obj"
         cls.shifted_cube = cls.tmp_dir / "shifted_cube.obj"
         cls.bad_mesh = cls.tmp_dir / "bad_mesh.obj"
         cls.clean_cube.write_text(make_clean_cube_obj(), encoding="utf-8")
+        cls.multi_obj.write_text(make_multi_object_obj(), encoding="utf-8")
         cls.shifted_cube.write_text(make_shifted_cube_obj(), encoding="utf-8")
         cls.bad_mesh.write_text(make_bad_mesh_obj(), encoding="utf-8")
 
@@ -587,11 +945,16 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertEqual(content[0]["type"], "text")
         return json.loads(content[0]["text"])
 
-    def _assert_valid_png_block(self, block: Dict[str, Any]) -> None:
+    def _assert_valid_png_block(
+        self, block: Dict[str, Any], *, expected_color_type: Optional[int] = None
+    ) -> bytes:
         self.assertEqual(block["type"], "image")
         self.assertEqual(block["mimeType"], "image/png")
         raw = base64.b64decode(block["data"])
         self.assertTrue(raw.startswith(PNG_SIGNATURE))
+        if expected_color_type is not None:
+            self.assertEqual(png_color_type(raw), expected_color_type)
+        return raw
 
     def test_01_initialize_notification_ping_and_tools_list(self) -> None:
         init_resp = self.client.request(
@@ -602,7 +965,7 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertEqual(res["protocolVersion"], "2025-03-26")
         self.assertIn("tools", res["capabilities"])
         self.assertEqual(res["serverInfo"]["name"], "ratshade-mcp")
-        self.assertEqual(res["serverInfo"]["version"], "1.0.0")
+        self.assertEqual(res["serverInfo"]["version"], "1.1.0")
 
         # Notification must not emit any stdout response; ping reply must arrive next.
         self.client.notify("notifications/initialized")
@@ -611,7 +974,7 @@ class RatshadeMcpTests(unittest.TestCase):
 
         list_resp = self.client.request("tools/list")
         tools = list_resp["result"]["tools"]
-        self.assertEqual(len(tools), 5)
+        self.assertEqual(len(tools), 6)
         self.assertEqual({t["name"] for t in tools}, EXPECTED_TOOLS)
         tools_by_name = {t["name"]: t for t in tools}
         for tool in tools:
@@ -619,8 +982,18 @@ class RatshadeMcpTests(unittest.TestCase):
             self.assertIn("properties", tool["inputSchema"])
         for render_tool in ("ratshade_render", "ratshade_diff"):
             props = tools_by_name[render_tool]["inputSchema"]["properties"]
-            for key in ("bg", "bg_gradient", "light_dir", "ambient", "exposure", "params"):
+            for key in ("bg", "bg_gradient", "light_dir", "ambient", "exposure", "params", "ortho"):
                 self.assertIn(key, props)
+        render_props = tools_by_name["ratshade_render"]["inputSchema"]["properties"]
+        for key in ("views", "turntable", "camera", "only_object"):
+            self.assertIn(key, render_props)
+        inspect_props = tools_by_name["ratshade_inspect"]["inputSchema"]["properties"]
+        for key in ("only_object", "up"):
+            self.assertIn(key, inspect_props)
+        batch_props = tools_by_name["ratshade_batch"]["inputSchema"]["properties"]
+        self.assertIn("jobs", batch_props)
+        self.assertIn("parallel_jobs", batch_props)
+        self.assertIn("input", tools_by_name["ratshade_list_objects"]["inputSchema"]["properties"])
         self.assertIn("shader", tools_by_name["ratshade_list_params"]["inputSchema"]["properties"])
 
     def test_02_initialize_default_protocol_version(self) -> None:
@@ -650,8 +1023,9 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertGreater(payload["png_bytes"], 0)
         self.assertIsInstance(payload["diagnostics"], dict)
         self.assertEqual(payload["diagnostics"]["triangle_count"], 12)
+        self.assertIsInstance(payload["worker_pid"], int)
         self.assertEqual(len(result["content"]), 2)
-        self._assert_valid_png_block(result["content"][1])
+        self._assert_valid_png_block(result["content"][1], expected_color_type=2)
 
         out_file = self.tmp_dir / "explicit_render.png"
         result2 = self.client.call_tool(
@@ -666,6 +1040,7 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertFalse(result2["isError"])
         payload2 = self._parse_text_json(result2)
         self.assertEqual(payload2["out_path"], str(out_file))
+        self.assertEqual(payload2["worker_pid"], payload["worker_pid"])
         self.assertTrue(out_file.is_file())
         self.assertEqual(len(result2["content"]), 1)
 
@@ -762,6 +1137,7 @@ class RatshadeMcpTests(unittest.TestCase):
             "ratshade_batch",
             {
                 "defaults": {"size": "160x120"},
+                "parallel_jobs": 2,
                 "jobs": [
                     {
                         "id": "clean_render",
@@ -789,6 +1165,7 @@ class RatshadeMcpTests(unittest.TestCase):
         payload = self._parse_text_json(batch_res)
         self.assertEqual(payload["exit_code"], 2)
         self.assertEqual(len(payload["records"]), 3)
+        self.assertEqual([r["id"] for r in payload["records"]], ["clean_render", "clean_stats", "bad_gate"])
         self.assertEqual(payload["summary"]["total"], 3)
         self.assertEqual(payload["summary"]["ok"], 2)
         self.assertEqual(payload["summary"]["gate_failed"], 1)
@@ -811,6 +1188,12 @@ class RatshadeMcpTests(unittest.TestCase):
         err_payload = self._parse_text_json(err_res)
         self.assertEqual(err_payload["exit_code"], 1)
         self.assertEqual(err_payload["summary"]["error"], 1)
+
+        bad_jobs_res = self.client.call_tool(
+            "ratshade_batch",
+            {"jobs": [], "parallel_jobs": 65},
+        )
+        self.assertTrue(bad_jobs_res["isError"])
 
     def test_08_unknown_tool_bad_binary_and_errors(self) -> None:
         unknown_resp = self.client.request(
@@ -865,7 +1248,7 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertEqual(wire_types.get("wire_width"), "f32")
 
         bad_shader_res = self.client.call_tool(
-            "ratshade_list_params", {"shader": "no_such_shader_v10"}
+            "ratshade_list_params", {"shader": "no_such_shader_v11"}
         )
         self.assertTrue(bad_shader_res["isError"])
         bad_shader_payload = self._parse_text_json(bad_shader_res)
@@ -875,7 +1258,7 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertFalse(pbr_res["isError"])
         pbr_types = {p["name"]: p["type"] for p in self._parse_text_json(pbr_res)["params"]}
 
-        log_path = self.tmp_dir / "stub_argv.jsonl"
+        log_path = self.tmp_dir / "stub_serve.jsonl"
         style_client = self.client
         if LIVE_RATSHADE_BIN is None:
             style_client = McpClient(
@@ -950,21 +1333,23 @@ class RatshadeMcpTests(unittest.TestCase):
             self._assert_valid_png_block(diff_res["content"][1])
 
             if LIVE_RATSHADE_BIN is None:
-                calls = [
+                events = [
                     json.loads(line)
                     for line in log_path.read_text(encoding="utf-8").splitlines()
                     if line.strip()
                 ]
-                self.assertIn("--bg=studio", calls[0])
-                self.assertIn("--exposure=1.25", calls[0])
-                self.assertIn("--param=wire_color=#c82828", calls[0])
-                self.assertIn("--param=wire_width=1.8", calls[0])
-                self.assertIn("--light-dir=-0.65,0.75,0.55", calls[1])
-                self.assertIn("--ambient=0.25", calls[1])
-                self.assertIn("--exposure=1.25", calls[1])
-                self.assertIn("--bg-gradient=#2b313d:#12151b", calls[-1])
-                self.assertIn("--param=wire_color=#c82828", calls[-1])
-                self.assertIn("--param=view_space=true", calls[2])
+                reqs = [e["req"] for e in events if e["req"].get("action") != "ping"]
+                pids = {e["pid"] for e in events}
+                self.assertEqual(len(pids), 1)
+                self.assertEqual(reqs[0]["bg"], "studio")
+                self.assertEqual(reqs[0]["exposure"], 1.25)
+                self.assertEqual(reqs[0]["params"], {"wire_color": "#c82828", "wire_width": 1.8})
+                self.assertEqual(reqs[1]["light_dir"], "-0.65,0.75,0.55")
+                self.assertEqual(reqs[1]["ambient"], 0.25)
+                self.assertEqual(reqs[1]["exposure"], 1.25)
+                self.assertEqual(reqs[2]["params"], {"view_space": True})
+                self.assertEqual(reqs[3]["bg_gradient"], "#2b313d:#12151b")
+                self.assertEqual(reqs[3]["params"], {"wire_color": "#c82828", "wire_width": 1.8})
 
             unknown_param_res = style_client.call_tool(
                 "ratshade_render",
@@ -1009,6 +1394,273 @@ class RatshadeMcpTests(unittest.TestCase):
         finally:
             if style_client is not self.client:
                 style_client.close()
+
+    def test_10_persistent_worker_reuse_and_list_objects(self) -> None:
+        p1_res = self.client.call_tool("ratshade_list_params", {"shader": "clay"})
+        self.assertFalse(p1_res["isError"])
+        p1 = self._parse_text_json(p1_res)
+        worker_pid = p1["worker_pid"]
+        self.assertIsInstance(worker_pid, int)
+        self.assertGreater(worker_pid, 0)
+
+        objs_res = self.client.call_tool(
+            "ratshade_list_objects", {"input": str(self.multi_obj)}
+        )
+        self.assertFalse(objs_res["isError"])
+        objs_payload = self._parse_text_json(objs_res)
+        self.assertEqual(objs_payload["exit_code"], 0)
+        self.assertEqual(objs_payload["worker_pid"], worker_pid)
+        self.assertEqual(
+            objs_payload["objects"],
+            [
+                {"name": "cube_a", "triangles": 12},
+                {"name": "cube_b", "triangles": 12},
+            ],
+        )
+
+        inspect_res = self.client.call_tool(
+            "ratshade_inspect",
+            {"input": str(self.multi_obj), "only_object": "cube_a"},
+        )
+        self.assertFalse(inspect_res["isError"])
+        inspect_payload = self._parse_text_json(inspect_res)
+        self.assertEqual(inspect_payload["worker_pid"], worker_pid)
+        self.assertEqual(inspect_payload["diagnostics"]["triangle_count"], 12)
+        self.assertEqual(inspect_payload["diagnostics"]["connected_components"], 1)
+
+        render_res = self.client.call_tool(
+            "ratshade_render",
+            {
+                "input": str(self.multi_obj),
+                "only_object": "cube_b",
+                "size": "160x120",
+                "return_image": True,
+            },
+        )
+        self.assertFalse(render_res["isError"])
+        render_payload = self._parse_text_json(render_res)
+        self.assertEqual(render_payload["worker_pid"], worker_pid)
+        self.assertEqual(render_payload["diagnostics"]["triangle_count"], 12)
+        self._assert_valid_png_block(render_res["content"][1], expected_color_type=2)
+
+        diff_res = self.client.call_tool(
+            "ratshade_diff",
+            {
+                "mesh_a": str(self.clean_cube),
+                "mesh_b": str(self.clean_cube),
+                "size": "240x80",
+                "return_image": False,
+            },
+        )
+        self.assertFalse(diff_res["isError"])
+        diff_payload = self._parse_text_json(diff_res)
+        self.assertEqual(diff_payload["worker_pid"], worker_pid)
+
+        missing_obj_res = self.client.call_tool(
+            "ratshade_render",
+            {"input": str(self.multi_obj), "only_object": "no_such_object"},
+        )
+        self.assertTrue(missing_obj_res["isError"])
+
+    def test_11_v11_transparent_ortho_views_camera_and_presets(self) -> None:
+        trans_res = self.client.call_tool(
+            "ratshade_render",
+            {
+                "input": str(self.clean_cube),
+                "shader": "clay",
+                "size": "160x120",
+                "bg": "transparent",
+                "return_image": True,
+            },
+        )
+        self.assertFalse(trans_res["isError"])
+        trans_payload = self._parse_text_json(trans_res)
+        self.assertEqual(trans_payload["exit_code"], 0)
+        self.assertIsInstance(trans_payload["worker_pid"], int)
+        self._assert_valid_png_block(trans_res["content"][1], expected_color_type=6)
+
+        ortho_res = self.client.call_tool(
+            "ratshade_render",
+            {
+                "input": str(self.clean_cube),
+                "shader": "clay",
+                "size": "160x120",
+                "ortho": True,
+                "return_image": True,
+            },
+        )
+        self.assertFalse(ortho_res["isError"])
+        self._assert_valid_png_block(ortho_res["content"][1], expected_color_type=2)
+
+        ortho_diff_res = self.client.call_tool(
+            "ratshade_diff",
+            {
+                "mesh_a": str(self.clean_cube),
+                "mesh_b": str(self.shifted_cube),
+                "size": "360x120",
+                "ortho": True,
+                "return_image": True,
+            },
+        )
+        self.assertFalse(ortho_diff_res["isError"])
+        self.assertGreater(self._parse_text_json(ortho_diff_res)["metrics"]["changed_pixels"], 0)
+        self._assert_valid_png_block(ortho_diff_res["content"][1], expected_color_type=2)
+
+        for label, extra in (
+            ("views_6", {"views": 6, "size": "360x240"}),
+            ("turntable_4", {"turntable": 4, "size": "320x320"}),
+            ("views_uv", {"views": "uv", "shader": "uv_layout", "size": "256x256"}),
+            (
+                "camera",
+                {
+                    "camera": "2.5,2.0,2.5:0.5,0.5,0.5:0,1,0",
+                    "size": "240x180",
+                },
+            ),
+            ("material_id", {"shader": "material_id", "size": "160x120"}),
+            ("island_id", {"shader": "island_id", "size": "160x120"}),
+            ("uv_layout", {"shader": "uv_layout", "size": "200x200"}),
+        ):
+            with self.subTest(mode=label):
+                r = self.client.call_tool(
+                    "ratshade_render",
+                    {"input": str(self.multi_obj), "return_image": True, **extra},
+                )
+                self.assertFalse(r["isError"], msg=f"{label}: {r['content'][0]['text']}")
+                self._assert_valid_png_block(r["content"][1], expected_color_type=2)
+
+        for preset, expected_param in (
+            ("material_id", "shading"),
+            ("island_id", "shading"),
+            ("uv_layout", "oob_color"),
+        ):
+            lp = self.client.call_tool("ratshade_list_params", {"shader": preset})
+            self.assertFalse(lp["isError"])
+            names = {p["name"] for p in self._parse_text_json(lp)["params"]}
+            self.assertIn(expected_param, names)
+
+        # Validation rejections
+        for bad_tool, bad_args in (
+            (
+                "ratshade_render",
+                {"input": str(self.clean_cube), "bg": "transparent", "bg_gradient": "#000:#fff"},
+            ),
+            (
+                "ratshade_render",
+                {"input": str(self.clean_cube), "views": 4, "turntable": 4},
+            ),
+            (
+                "ratshade_render",
+                {"input": str(self.clean_cube), "camera": "2,2,2:0,0,0", "views": 4},
+            ),
+            (
+                "ratshade_diff",
+                {"mesh_a": str(self.clean_cube), "mesh_b": str(self.clean_cube), "bg": "transparent"},
+            ),
+            (
+                "ratshade_diff",
+                {"mesh_a": str(self.clean_cube), "mesh_b": str(self.clean_cube), "camera": "2,2,2:0,0,0"},
+            ),
+            (
+                "ratshade_diff",
+                {"mesh_a": str(self.clean_cube), "mesh_b": str(self.clean_cube), "views": 4},
+            ),
+        ):
+            bad_res = self.client.call_tool(bad_tool, bad_args)
+            self.assertTrue(bad_res["isError"], msg=f"expected error for {bad_tool} {bad_args}")
+
+    def test_12_worker_auto_restart_and_cli_fallback(self) -> None:
+        if LIVE_RATSHADE_BIN is not None:
+            self.skipTest("crash-injection and legacy-binary fallback tests use stub binaries")
+
+        # 1) Auto-restart once on worker crash mid-session
+        crash_sentinel = self.tmp_dir / "crash_once"
+        crash_sentinel.write_text("1", encoding="utf-8")
+        restart_client = McpClient(
+            self.ratshade_bin,
+            extra_env={"RATSHADE_STUB_CRASH_ONCE_FILE": str(crash_sentinel)},
+        )
+        try:
+            r1 = restart_client.call_tool("ratshade_list_params", {"shader": "clay"})
+            self.assertFalse(r1["isError"])
+            pid1 = self._parse_text_json(r1)["worker_pid"]
+            self.assertIsInstance(pid1, int)
+
+            # First render triggers exit 137; MCP server restarts once and succeeds.
+            r2 = restart_client.call_tool(
+                "ratshade_render", {"input": str(self.clean_cube), "return_image": True}
+            )
+            self.assertFalse(r2["isError"])
+            pid2 = self._parse_text_json(r2)["worker_pid"]
+            self.assertIsInstance(pid2, int)
+            self.assertNotEqual(pid1, pid2)
+            self._assert_valid_png_block(r2["content"][1], expected_color_type=2)
+
+            r3 = restart_client.call_tool(
+                "ratshade_list_objects", {"input": str(self.multi_obj)}
+            )
+            self.assertFalse(r3["isError"])
+            self.assertEqual(self._parse_text_json(r3)["worker_pid"], pid2)
+        finally:
+            restart_client.close()
+
+        # 2) Clean fallback to subprocess CLI when binary rejects --serve-jsonl
+        cli_only_stub = self.tmp_dir / "legacy_cli_stub.py"
+        cli_log = self.tmp_dir / "cli_fallback_argv.jsonl"
+        write_stub_ratshade(cli_only_stub, support_serve=False)
+        fallback_client = McpClient(
+            str(cli_only_stub),
+            extra_env={"RATSHADE_STUB_LOG": str(cli_log)},
+        )
+        try:
+            r_obj = fallback_client.call_tool(
+                "ratshade_list_objects", {"input": str(self.multi_obj)}
+            )
+            self.assertFalse(r_obj["isError"])
+            p_obj = self._parse_text_json(r_obj)
+            self.assertIsNone(p_obj["worker_pid"])
+            self.assertEqual(len(p_obj["objects"]), 2)
+
+            r_ren = fallback_client.call_tool(
+                "ratshade_render",
+                {
+                    "input": str(self.multi_obj),
+                    "only_object": "cube_a",
+                    "bg": "transparent",
+                    "ortho": True,
+                    "views": 6,
+                    "return_image": True,
+                },
+            )
+            self.assertFalse(r_ren["isError"])
+            self.assertIsNone(self._parse_text_json(r_ren)["worker_pid"])
+            self._assert_valid_png_block(r_ren["content"][1], expected_color_type=6)
+
+            r_bat = fallback_client.call_tool(
+                "ratshade_batch",
+                {
+                    "parallel_jobs": 2,
+                    "jobs": [{"id": "j1", "input": str(self.clean_cube), "stats_only": True}],
+                },
+            )
+            self.assertFalse(r_bat["isError"])
+
+            calls = [
+                json.loads(line)
+                for line in cli_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertIn("--list-objects", calls[0])
+            self.assertIn("--bg=transparent", calls[1])
+            self.assertIn("--ortho", calls[1])
+            self.assertIn("--views", calls[1])
+            self.assertIn("6", calls[1])
+            self.assertIn("--only-object", calls[1])
+            self.assertIn("cube_a", calls[1])
+            self.assertIn("--jobs", calls[2])
+            self.assertIn("2", calls[2])
+        finally:
+            fallback_client.close()
 
 
 def main() -> int:

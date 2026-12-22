@@ -8,6 +8,7 @@ from Rattle.zstd_dec.crate.given use
     decode-decode_compressed_block-given,
     decode-decode_one_frame-given,
     decode-decode_seek_range-given,
+    decode-decompress_zstd-given,
     decode-decompress_zstd_with_threads-given,
     decode-parse_seek_table-given,
     fse-build_fse_table-given,
@@ -24,82 +25,116 @@ from RattleGenerated.Prelude use
 
 abbrev pub types-highest_bit_u32 {𝓁} : types-highest_bit_u32-given {𝓁, _}
 types-highest_bit_u32 = record {
-  loop-x = λ _. ⊤;
+  hb_loop = λ now. now.r ≤ 31;
+  hb_loop-measure = λ now. 31 - now.r;
 }
 
 abbrev pub bitstream-impl-ForwardBits-a-fill {𝓁} : bitstream-impl-ForwardBits-a-fill-given {𝓁, _}
 bitstream-impl-ForwardBits-a-fill = record {
-  loop-self = λ _. ⊤;
+  fill_loop = λ _. ⊤;
+  fill_loop-measure = λ now. 64 - now.self.bits;
 }
 
 abbrev pub bitstream-impl-ReverseBits-a-new {𝓁} : bitstream-impl-ReverseBits-a-new-given {𝓁, _}
 bitstream-impl-ReverseBits-a-new = record {
-  loop-sentinel_bit = λ now. now.sentinel_bit ≤ 7;
+  sentinel_loop = λ now. now.sentinel_bit ≤ 7;
+  sentinel_loop-measure = λ now. now.sentinel_bit;
 }
 
 abbrev pub bitstream-impl-ReverseBits-a-refill {𝓁} : bitstream-impl-ReverseBits-a-refill-given {𝓁, _}
 bitstream-impl-ReverseBits-a-refill = record {
-  loop-self = λ _. ⊤;
+  refill_loop = λ _. ⊤;
+  refill_loop-measure = λ now. now.self.pos;
 }
 
 abbrev pub fse-build_fse_table {𝓁} : fse-build_fse_table-given {𝓁, _}
 fse-build_fse_table = record {
-  loop-s = λ _. ⊤;
-  loop-s-2 = λ _. ⊤;
-  loop-k = λ _. ⊤;
-  loop-pos = λ _. ⊤;
-  loop-i = λ _. ⊤;
+  norm_sum = λ now. now.s ≤ length now.norm.now;
+  norm_sum-measure = λ now. length now.norm - now.s;
+  spread_sym = λ now. now.s ≤ length now.norm.now;
+  spread_sym-measure = λ now. length now.norm - now.s;
+  spread_k = λ now. now.k ≤ now.p_u;
+  spread_k-measure = λ now. now.p_u - now.k;
+  spread_guard = λ now. now.guard ≤ now.table_size;
+  spread_guard-measure = λ now. now.table_size - now.guard;
+  build_entries = λ now. now.i ≤ now.table_size;
+  build_entries-measure = λ now. now.table_size - now.i;
 }
 
 abbrev pub fse-read_fse_table {𝓁} : fse-read_fse_table-given {𝓁, _}
 fse-read_fse_table = record {
-  loop-remaining = λ now. (1 ≤ now.nb_bits) × (now.nb_bits ≤ 16);
-  loop-run_guard = λ _. ⊤;
-  loop-remaining-then-sym-max_symbols = λ now. (1 ≤ now.nb_bits) × (now.nb_bits ≤ 16);
+  read_probs = λ now. (now.sym ≤ now.max_symbols) × (1 ≤ now.nb_bits) × (now.nb_bits ≤ 16);
+  read_probs-measure = λ now. now.max_symbols - now.sym;
+  zero_run = λ now. (now.run_guard ≤ 256) × (now.sym ≤ now.n0);
+  zero_run-measure = λ now. 256 - now.run_guard;
+  shrink_bits = λ now. (1 ≤ now.nb_bits) × (now.nb_bits ≤ 16);
+  shrink_bits-measure = λ now. now.nb_bits;
 }
 
 abbrev pub huffman-build_huff_from_weights {𝓁} : huffman-build_huff_from_weights-given {𝓁, _}
 huffman-build_huff_from_weights = record {
-  loop-i = λ _. ⊤;
-  loop-max_bits = λ now. (1 ≤ now.max_bits) × (now.max_bits ≤ 12);
-  loop-rv = λ _. ⊤;
-  loop-i-2 = λ _. ⊤;
-  loop-nb_i = λ now. (now.nb_i ≤ now.max_bits) × (now.max_bits ≤ 11);
-  loop-sym = λ _. ⊤;
-  loop-k = λ _. ⊤;
+  sum_weights = λ now. now.i ≤ length now.weights.now;
+  sum_weights-measure = λ now. length now.weights - now.i;
+  find_max_bits = λ now. (1 ≤ now.max_bits) × (now.max_bits ≤ 12);
+  find_max_bits-measure = λ now. 12 - now.max_bits;
+  find_last_w = λ now. now.last_w ≤ 65;
+  find_last_w-measure = λ now. 65 - now.last_w;
+  fill_sym_bits = λ now. now.i ≤ length now.weights.now;
+  fill_sym_bits-measure = λ now. length now.weights - now.i;
+  rank_offsets = λ now. (now.nb_i ≤ now.max_bits) × (now.max_bits ≤ 11);
+  rank_offsets-measure = λ now. now.nb_i;
+  fill_syms = λ now. now.sym ≤ now.num_syms;
+  fill_syms-measure = λ now. now.num_syms - now.sym;
+  fill_span = λ now. now.k ≤ now.end;
+  fill_span-measure = λ now. now.end - now.k;
 }
 
 abbrev pub huffman-read_huffman_table {𝓁} : huffman-read_huffman_table-given {𝓁, _}
 huffman-read_huffman_table = record {
-  loop-i = λ _. ⊤;
-  loop-weights = λ _. ⊤;
+  direct_weights = λ now. now.i ≤ now.num_weights;
+  direct_weights-measure = λ now. now.num_weights - now.i;
+  fse_weights = λ now. length now.weights ≤ 255;
+  fse_weights-measure = λ now. 255 - length now.weights;
 }
 
 abbrev pub huffman-decode_huff_stream_into {𝓁} : huffman-decode_huff_stream_into-given {𝓁, _}
 huffman-decode_huff_stream_into = record {
-  loop-i = λ _. ⊤;
+  huff_stream = λ now. now.i ≤ now.count;
+  huff_stream-measure = λ now. now.count - now.i;
 }
 
 abbrev pub decode-decode_compressed_block {𝓁} : decode-decode_compressed_block-given {𝓁, _}
 decode-decode_compressed_block = record {
-  loop-si = λ now. (now.si ≤ now.num_seq) × (now.lit_pos ≤ length now.literals);
-  loop-mk = λ _. ⊤;
+  seq_loop = λ now. (now.si ≤ now.num_seq) × (now.lit_pos ≤ length now.literals);
+  seq_loop-measure = λ now. now.num_seq - now.si;
+  match_loop = λ now. now.mk ≤ now.match_len;
+  match_loop-measure = λ now. now.match_len - now.mk;
 }
 
 abbrev pub decode-decode_one_frame {𝓁} : decode-decode_one_frame-given {𝓁, _}
 decode-decode_one_frame = record {
-  loop-pos = λ _. ⊤;
-  loop-k = λ _. ⊤;
+  blocks = λ now. (now.start < now.pos) × (now.pos ≤ length now.input.now);
+  blocks-measure = λ now. length now.input - now.pos;
+  rle_fill = λ now. now.k ≤ now.block_size;
+  rle_fill-measure = λ now. now.block_size - now.k;
 }
 
 abbrev pub decode-parse_seek_table {𝓁} : decode-parse_seek_table-given {𝓁, _}
 decode-parse_seek_table = record {
-  loop-i = λ _. ⊤;
+  seek_entries = λ now. now.i ≤ now.num_frames;
+  seek_entries-measure = λ now. now.num_frames - now.i;
 }
 
 abbrev pub decode-decode_seek_range {𝓁} : decode-decode_seek_range-given {𝓁, _}
 decode-decode_seek_range = record {
-  loop-i = λ _. ⊤;
+  seek_range = λ now. now.i ≤ now.end;
+  seek_range-measure = λ now. now.end - now.i;
+}
+
+abbrev pub decode-decompress_zstd {𝓁} : decode-decompress_zstd-given {𝓁, _}
+decode-decompress_zstd = record {
+  frames = λ now. now.pos ≤ length now.input.now;
+  frames-measure = λ now. length now.input - now.pos;
 }
 
 abbrev pub decode-decompress_zstd_with_threads {𝓁} : decode-decompress_zstd_with_threads-given {𝓁, _}

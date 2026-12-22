@@ -107,7 +107,7 @@ Rules:
   - `--ambient <f32>` -> `ambient`
   - `--exposure <f32>` -> `exposure`
 
-### 3.3 Built-In Preset Parameters (v0.2)
+### 3.3 Built-In Preset Parameters (v0.2 — 11 Presets)
 
 | Preset | Parameters (with defaults) |
 |---|---|
@@ -119,6 +119,9 @@ Rules:
 | `uv_checker` | `tiles: f32 = 16.0`, `key_dir: vec3 = (0.45, 0.70, 0.55)`, `highlight_oob: bool = true` |
 | `depth` | `wire_width: f32 = 0.75`, `wire_opacity: f32 = 0.20`, `invert: bool = false` |
 | `albedo` | `exposure: f32 = 1.0`, `gamma: f32 = 0.454545` |
+| `material_id` | `light_dir: vec3 = (0.45, 0.72, 0.53)`, `ambient: f32 = 0.25`, `exposure: f32 = 1.0`, `shading: f32 = 0.7` |
+| `island_id` | `light_dir: vec3 = (0.45, 0.72, 0.53)`, `ambient: f32 = 0.25`, `exposure: f32 = 1.0`, `shading: f32 = 0.7` |
+| `uv_layout` | `wire_color: vec3 = (0.15, 0.85, 0.95)`, `wire_width: f32 = 1.2`, `fill_color: vec3 = (0.16, 0.22, 0.30)`, `oob_color: vec3 = (0.95, 0.22, 0.18)` |
 
 ### 3.4 Expression Typing Rules
 
@@ -160,6 +163,8 @@ Rules:
 | `ao` | `f32` | Pre-sampled ambient occlusion factor in `[0.0, 1.0]` |
 | `emissive` | `vec3` | Pre-sampled linear emissive radiance |
 | `has_texture` | `bool` | `true` when the fragment belongs to a material with bound base color texture |
+| `material_id` | `f32` | Material index (converted to `f32`) |
+| `island_id` | `f32` | Connected-component mesh island index (converted to `f32`) |
 
 ---
 

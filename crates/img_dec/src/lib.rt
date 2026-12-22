@@ -1,9 +1,10 @@
-//! Pure Rattle zero-dependency PNG, JPEG (SOF0 baseline + SOF2 progressive), BMP, and TGA decoder.
+//! Pure Rattle zero-dependency PNG, JPEG (SOF0 baseline + SOF2 progressive), BMP, TGA, and Radiance HDR decoder.
 
 #![targets("x86_64-linux")]
 #![total(derives)]
 
 mod bmp;
+mod hdr;
 mod inflate;
 mod jpeg;
 mod png;
@@ -14,13 +15,16 @@ mod types;
 mod tests;
 
 pub use bmp::decode_bmp;
+pub use hdr::decode_hdr;
 pub use inflate::decompress_gzip;
+pub use inflate::zlib_decompress as decompress_zlib;
 pub use jpeg::decode_jpeg;
 pub use png::decode_png;
 pub use tga::decode_tga;
 pub use types::{DecodeError, Image, MAX_IMAGE_DIM};
 
-/// Decodes a PNG, JPEG, BMP, or TGA byte slice into tightly packed RGBA8 pixels (row 0 = top).
+/// Decodes a PNG, JPEG, BMP, HDR, or TGA byte slice into tightly packed RGBA8 pixels (row 0 = top).
+#[total]
 pub fn decode_image(bytes: &[u8]) -> Result<Image, DecodeError>
     ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
 {
@@ -39,6 +43,8 @@ pub fn decode_image(bytes: &[u8]) -> Result<Image, DecodeError>
         decode_jpeg(bytes)
     } else if bytes.len() >= 2 && bytes[0] == b'B' && bytes[1] == b'M' {
         decode_bmp(bytes)
+    } else if hdr::looks_like_hdr(bytes) {
+        decode_hdr(bytes)
     } else if tga::looks_like_tga(bytes) {
         decode_tga(bytes)
     } else {

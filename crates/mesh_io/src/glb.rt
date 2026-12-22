@@ -14,8 +14,8 @@ use std::thread;
 use crate::json::{JsonDoc, JsonVal};
 use crate::types::{
     AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode,
-    compute_smooth_normals, default_material, eq_bytes, f64_to_finite_f32, vec2_zero,
-    vec3_default_up, vec3f64_normalize_or, vec3_to_f64, vec4_zero,
+    compute_smooth_normals, default_material, eq_bytes, f64_to_finite_f32, intern_object_name,
+    vec2_zero, vec3_default_up, vec3f64_normalize_or, vec3_to_f64, vec4_zero,
 };
 
 const GLB_MAGIC: u32 = 0x4654_6c67; // "glTF"
@@ -1575,17 +1575,41 @@ fn split_glb_chunks<'a>(bytes: &'a [u8]) -> Result<(&'a [u8], &'a [u8]), ParseEr
     Ok((raw_json, bin_slice))
 }
 
+fn resolve_gltf_object_name(doc: &JsonDoc<'_>, node_id: usize, mesh_id: usize) -> String {
+    if let Some(name_id) = doc.obj_get(node_id, b"name") {
+        if let Some(raw) = doc.as_str_unescaped(name_id) {
+            if let Ok(s) = core::str::from_utf8(raw.as_slice()) {
+                if !s.is_empty() {
+                    return String::from(s);
+                }
+            }
+        }
+    }
+    if let Some(name_id) = doc.obj_get(mesh_id, b"name") {
+        if let Some(raw) = doc.as_str_unescaped(name_id) {
+            if let Ok(s) = core::str::from_utf8(raw.as_slice()) {
+                if !s.is_empty() {
+                    return String::from(s);
+                }
+            }
+        }
+    }
+    String::from("default")
+}
+
 fn extract_gltf_geometry(
     doc: &JsonDoc<'_>,
     bvs: &[BufferView],
     accessors: &[Accessor],
     buffers: &[BufferSlice<'_>],
-) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec4>, Vec<Triangle>, Vec<Material>), ParseError> {
+) -> Result<(Vec<Vec3>, Vec<Vec3>, Vec<Vec4>, Vec<Triangle>, Vec<Material>, Vec<String>, Vec<usize>), ParseError> {
     let mut materials = parse_materials(doc);
     let mut positions: Vec<Vec3> = Vec::new();
     let mut normals: Vec<Vec3> = Vec::new();
     let mut tangents: Vec<Vec4> = Vec::new();
     let mut triangles: Vec<Triangle> = Vec::new();
+    let mut object_names: Vec<String> = Vec::new();
+    let mut triangle_objects: Vec<usize> = Vec::new();
 
     let nodes_arr = match doc.obj_get(doc.root, b"nodes") {
         Some(id) => id,
@@ -1654,9 +1678,11 @@ fn extract_gltf_geometry(
         if let Some(mi) = doc.obj_get(node_id, b"mesh").and_then(|v| doc.as_usize(v)) {
             if mi < mesh_count {
                 if let Some(mesh_id) = doc.arr_get(meshes_arr, mi) {
+                    let obj_name = resolve_gltf_object_name(doc, node_id, mesh_id);
                     if let Some(prims_arr) = doc.obj_get(mesh_id, b"primitives") {
                         let pn = doc.arr_len(prims_arr);
                         let mut pi: usize = 0;
+                        let node_tri_start = triangles.len();
                         while pi < pn {
                             if let Some(pid) = doc.arr_get(prims_arr, pi) {
                                 append_primitive(
@@ -1674,6 +1700,14 @@ fn extract_gltf_geometry(
                                 )?;
                             }
                             pi += 1;
+                        }
+                        if triangles.len() > node_tri_start {
+                            let obj_id = intern_object_name(&mut object_names, obj_name.as_str());
+                            let mut toi = node_tri_start;
+                            while toi < triangles.len() {
+                                triangle_objects.push(obj_id);
+                                toi += 1;
+                            }
                         }
                     }
                 }
@@ -1701,7 +1735,7 @@ fn extract_gltf_geometry(
     if positions.len() == 0 {
         return Err(ParseError::EmptyInput);
     }
-    Ok((positions, normals, tangents, triangles, materials))
+    Ok((positions, normals, tangents, triangles, materials, object_names, triangle_objects))
 }
 
 fn finish_gltf_mesh(
@@ -1711,6 +1745,8 @@ fn finish_gltf_mesh(
     triangles: Vec<Triangle>,
     materials: Vec<Material>,
     textures: Vec<Texture>,
+    object_names: Vec<String>,
+    triangle_objects: Vec<usize>,
 ) -> Result<Mesh, ParseError>
     ensures valid { (m : _) → result ≡ Ok m → specs.valid_mesh m }
 {
@@ -1744,6 +1780,8 @@ fn finish_gltf_mesh(
         triangles: checked_tris,
         materials,
         textures,
+        object_names,
+        triangle_objects,
     })
 }
 
@@ -1765,9 +1803,9 @@ pub fn parse_glb_with_threads(bytes: &[u8], threads: usize) -> Result<Mesh, Pars
     let bvs = parse_buffer_views(&doc, buffers.as_slice())?;
     let accessors = parse_accessors(&doc)?;
     let textures = parse_textures(&doc, bvs.as_slice(), bin_slice, threads)?;
-    let (positions, normals, tangents, triangles, materials) =
+    let (positions, normals, tangents, triangles, materials, object_names, triangle_objects) =
         extract_gltf_geometry(&doc, bvs.as_slice(), accessors.as_slice(), buffers.as_slice())?;
-    finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures)
+    finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures, object_names, triangle_objects)
 }
 
 /// Parses an unpacked glTF 2.0 JSON (`.gltf`) file, resolving `data:...;base64,...` URIs and
@@ -1797,9 +1835,9 @@ pub fn parse_gltf_with_options(
     let accessors = parse_accessors(&doc)?;
     let (img_jobs, img_labels) = load_gltf_images(&doc, bvs.as_slice(), buffers.as_slice(), base_dir)?;
     let textures = decode_and_build_textures(&doc, img_jobs, img_labels.as_slice(), threads)?;
-    let (positions, normals, tangents, triangles, materials) =
+    let (positions, normals, tangents, triangles, materials, object_names, triangle_objects) =
         extract_gltf_geometry(&doc, bvs.as_slice(), accessors.as_slice(), buffers.as_slice())?;
-    finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures)
+    finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures, object_names, triangle_objects)
 }
 
 /// Parses a glTF 2.0 binary (`.glb`) file with embedded textures and PBR materials.

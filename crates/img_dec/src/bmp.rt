@@ -23,6 +23,7 @@ struct BmpMasks {
     a_max: u32,
 }
 
+#[total]
 fn read_u16_le(data: &[u8], off: usize) -> Result<u16, DecodeError> {
     if off > data.len() || data.len() - off < 2 {
         return Err(DecodeError::CorruptData);
@@ -30,6 +31,7 @@ fn read_u16_le(data: &[u8], off: usize) -> Result<u16, DecodeError> {
     Ok((data[off] as u16) | ((data[off + 1] as u16) << 8))
 }
 
+#[total]
 fn read_u32_le(data: &[u8], off: usize) -> Result<u32, DecodeError> {
     if off > data.len() || data.len() - off < 4 {
         return Err(DecodeError::CorruptData);
@@ -40,19 +42,21 @@ fn read_u32_le(data: &[u8], off: usize) -> Result<u32, DecodeError> {
         | ((data[off + 3] as u32) << 24))
 }
 
+#[total]
 fn mask_shift_and_max(mask: u32) -> (u32, u32) {
     if mask == 0 {
         return (0, 0);
     }
     let mut m = mask;
     let mut shift: u32 = 0;
-    while shift < 32 && (m & 1) == 0 {
+    'shift_loop: while shift < 32 && (m & 1) == 0 {
         m >>= 1;
         shift += 1;
     }
     (shift, m)
 }
 
+#[total]
 fn build_masks(r_mask: u32, g_mask: u32, b_mask: u32, a_mask: u32) -> BmpMasks {
     let (r_shift, r_max) = mask_shift_and_max(r_mask);
     let (g_shift, g_max) = mask_shift_and_max(g_mask);
@@ -74,6 +78,7 @@ fn build_masks(r_mask: u32, g_mask: u32, b_mask: u32, a_mask: u32) -> BmpMasks {
     }
 }
 
+#[total]
 fn extract_masked_channel(px: u32, mask: u32, shift: u32, max_val: u32) -> u8 {
     if mask == 0 || max_val == 0 || shift >= 32 {
         return 0;
@@ -89,6 +94,7 @@ fn extract_masked_channel(px: u32, mask: u32, shift: u32, max_val: u32) -> u8 {
     if scaled > 255 { 255 } else { scaled as u8 }
 }
 
+#[total]
 fn all_bmp_alphas_zero(
     bytes: &[u8],
     pixel_offset: usize,
@@ -97,13 +103,13 @@ fn all_bmp_alphas_zero(
     height: usize,
 ) -> bool {
     let mut y: usize = 0;
-    while y < height {
+    'alpha_y: while y < height {
         let row_off = match y.checked_mul(stride).and_then(|o| pixel_offset.checked_add(o)) {
             Some(v) => v,
             None => return false,
         };
         let mut x: usize = 0;
-        while x < width {
+        'alpha_x: while x < width {
             let a_off = match x.checked_mul(4).and_then(|o| o.checked_add(3)).and_then(|o| row_off.checked_add(o)) {
                 Some(v) => v,
                 None => return false,
@@ -118,6 +124,7 @@ fn all_bmp_alphas_zero(
     true
 }
 
+#[total]
 fn decode_bmp_pixel(
     bytes: &[u8],
     row_off: usize,
@@ -203,6 +210,7 @@ fn decode_bmp_pixel(
 }
 
 /// Decodes a BMP byte slice into tightly packed RGBA8 pixels (row 0 = top).
+#[total]
 pub fn decode_bmp(bytes: &[u8]) -> Result<Image, DecodeError>
     ensures valid { (img : _) → result ≡ Ok img → specs.valid_image img }
 {
