@@ -15,7 +15,7 @@ use std::io::Write;
 
 use args::{CliAction, CliOptions, DiffOptions};
 use batch::BatchOutcome;
-use mesh_io::{Mesh, ParseError};
+use mesh_io::{Mesh, MeshStats, ParseError, Vec3};
 use png_out::EncodeError;
 use rasterizer::RenderConfig;
 use shader_dsl::{CompileError, Program};
@@ -335,6 +335,47 @@ fn collect_args() -> Result<Vec<String>, String> {
     Ok(out)
 }
 
+fn compute_bbox_stats(mesh: &Mesh) -> MeshStats {
+    let positions = &mesh.positions;
+    let vlen = positions.len();
+    let tlen = mesh.triangles.len();
+    let mut bbox_min = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let mut bbox_max = Vec3 { x: 0.0, y: 0.0, z: 0.0 };
+    let mut has_finite = false;
+    let mut vi: usize = 0;
+    while vi < vlen {
+        let p = positions[vi];
+        if p.x.is_finite() && p.y.is_finite() && p.z.is_finite() {
+            if !has_finite {
+                bbox_min = p;
+                bbox_max = p;
+                has_finite = true;
+            } else {
+                bbox_min = Vec3 {
+                    x: bbox_min.x.min(p.x),
+                    y: bbox_min.y.min(p.y),
+                    z: bbox_min.z.min(p.z),
+                };
+                bbox_max = Vec3 {
+                    x: bbox_max.x.max(p.x),
+                    y: bbox_max.y.max(p.y),
+                    z: bbox_max.z.max(p.z),
+                };
+            }
+        }
+        vi += 1;
+    }
+    MeshStats {
+        vertex_count: vlen,
+        triangle_count: tlen,
+        degenerate_triangles: 0,
+        boundary_edges: 0,
+        non_manifold_edges: 0,
+        bbox_min,
+        bbox_max,
+    }
+}
+
 /// Shared execution path for single-file `Run` and `--batch` jobs.
 /// Returns `(report, gate_passed)`. When `emit_stats_stdout` is `false` (batch mode),
 /// `--stats-only` without `--stats-json` suppresses multi-line stdout JSON so JSONL stays intact.
@@ -343,10 +384,6 @@ pub(crate) fn execute_render_job(
     resolved_threads: usize,
     emit_stats_stdout: bool,
 ) -> Result<(JobReport, bool), String> {
-    let mesh_bytes = match std::fs::read(opts.input.as_str()) {
-        Ok(b) => b,
-        Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
-    };
     let aspect = if opts.height > 0 {
         ((opts.width as f64) / (opts.height as f64)) as f32
     } else {
@@ -354,15 +391,34 @@ pub(crate) fn execute_render_job(
     };
     let want_blend_camera =
         !opts.stats_only && opts.use_blend_camera && opts.views == args::ViewMode::Single;
-    let (mesh, fmt, blend_camera) = parse_mesh(
-        opts.input.as_str(),
-        mesh_bytes.as_slice(),
-        resolved_threads,
-        want_blend_camera,
-        aspect,
-    )?;
-    let diag = mesh_io::compute_diagnostics(&mesh);
-    let violations = gate::evaluate_gates(&diag, opts.fail_on.as_slice());
+    let (mesh, fmt, blend_camera) = {
+        let mesh_bytes = match std::fs::read(opts.input.as_str()) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
+        };
+        parse_mesh(
+            opts.input.as_str(),
+            mesh_bytes.as_slice(),
+            resolved_threads,
+            want_blend_camera,
+            aspect,
+        )?
+    };
+    let need_diagnostics =
+        opts.stats_only || opts.stats_json_path.is_some() || !opts.fail_on.is_empty();
+    let diag_opt = if need_diagnostics {
+        Some(mesh_io::compute_diagnostics(&mesh))
+    } else {
+        None
+    };
+    let bbox_stats = match diag_opt {
+        Some(ref d) => d.stats,
+        None => compute_bbox_stats(&mesh),
+    };
+    let violations = match diag_opt {
+        Some(ref d) => gate::evaluate_gates(d, opts.fail_on.as_slice()),
+        None => Vec::new(),
+    };
     let gate_passed = violations.is_empty();
     let report_violations = if opts.fail_on.is_empty() {
         None
@@ -430,27 +486,29 @@ pub(crate) fn execute_render_job(
                             opts.input
                         );
                     }
-                    rasterizer::render(&mesh, &diag.stats, &program, &config)
+                    rasterizer::render(&mesh, &bbox_stats, &program, &config)
                 }
             }
         } else {
-            rasterizer::render(&mesh, &diag.stats, &program, &config)
+            rasterizer::render(&mesh, &bbox_stats, &program, &config)
         };
         encode_and_write_png(&fb, opts.out_path.as_str(), "PNG")?
     };
 
-    if let Some(ref stats_path) = opts.stats_json_path {
-        let json = stats_json::format_diagnostics_json(&diag, report_violations);
-        write_output(stats_path.as_str(), json.as_bytes(), "stats JSON")?;
-    } else if opts.stats_only && emit_stats_stdout {
-        let json = stats_json::format_diagnostics_json(&diag, report_violations);
-        write_output("-", json.as_bytes(), "stats JSON")?;
+    if let Some(ref diag) = diag_opt {
+        if let Some(ref stats_path) = opts.stats_json_path {
+            let json = stats_json::format_diagnostics_json(diag, report_violations);
+            write_output(stats_path.as_str(), json.as_bytes(), "stats JSON")?;
+        } else if opts.stats_only && emit_stats_stdout {
+            let json = stats_json::format_diagnostics_json(diag, report_violations);
+            write_output("-", json.as_bytes(), "stats JSON")?;
+        }
     }
 
     Ok((
         JobReport {
-            vertices: diag.stats.vertex_count,
-            triangles: diag.stats.triangle_count,
+            vertices: bbox_stats.vertex_count,
+            triangles: bbox_stats.triangle_count,
             png_bytes,
             violations,
         },
@@ -478,42 +536,60 @@ fn run_single(opts: &CliOptions) -> ExitOutcome {
 }
 
 fn run_diff(opts: &DiffOptions) -> ExitOutcome {
-    let bytes_a = match std::fs::read(opts.mesh_a.as_str()) {
-        Ok(b) => b,
-        Err(e) => {
-            return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_a));
-        }
-    };
-    let bytes_b = match std::fs::read(opts.mesh_b.as_str()) {
-        Ok(b) => b,
-        Err(e) => {
-            return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_b));
-        }
-    };
     let resolved_threads = args::resolve_threads(opts.threads);
-    let (mesh_a, fmt_a, _) = match parse_mesh(
-        opts.mesh_a.as_str(),
-        bytes_a.as_slice(),
-        resolved_threads,
-        false,
-        1.0,
-    ) {
-        Ok(v) => v,
-        Err(msg) => return ExitOutcome::Err(msg),
+    let (mesh_a, fmt_a, _) = {
+        let bytes_a = match std::fs::read(opts.mesh_a.as_str()) {
+            Ok(b) => b,
+            Err(e) => {
+                return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_a));
+            }
+        };
+        match parse_mesh(
+            opts.mesh_a.as_str(),
+            bytes_a.as_slice(),
+            resolved_threads,
+            false,
+            1.0,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return ExitOutcome::Err(msg),
+        }
     };
-    let (mesh_b, fmt_b, _) = match parse_mesh(
-        opts.mesh_b.as_str(),
-        bytes_b.as_slice(),
-        resolved_threads,
-        false,
-        1.0,
-    ) {
-        Ok(v) => v,
-        Err(msg) => return ExitOutcome::Err(msg),
+    let (mesh_b, fmt_b, _) = {
+        let bytes_b = match std::fs::read(opts.mesh_b.as_str()) {
+            Ok(b) => b,
+            Err(e) => {
+                return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_b));
+            }
+        };
+        match parse_mesh(
+            opts.mesh_b.as_str(),
+            bytes_b.as_slice(),
+            resolved_threads,
+            false,
+            1.0,
+        ) {
+            Ok(v) => v,
+            Err(msg) => return ExitOutcome::Err(msg),
+        }
     };
 
-    let diag_a = mesh_io::compute_diagnostics(&mesh_a);
-    let diag_b = mesh_io::compute_diagnostics(&mesh_b);
+    let (diag_a_opt, diag_b_opt) = if opts.diff_json_path.is_some() {
+        (
+            Some(mesh_io::compute_diagnostics(&mesh_a)),
+            Some(mesh_io::compute_diagnostics(&mesh_b)),
+        )
+    } else {
+        (None, None)
+    };
+    let stats_a = match diag_a_opt {
+        Some(ref d) => d.stats,
+        None => compute_bbox_stats(&mesh_a),
+    };
+    let stats_b = match diag_b_opt {
+        Some(ref d) => d.stats,
+        None => compute_bbox_stats(&mesh_b),
+    };
 
     let shader_name = match opts.shader {
         Some(ref s) => s.as_str(),
@@ -555,7 +631,7 @@ fn run_diff(opts: &DiffOptions) -> ExitOutcome {
     }
 
     let diff_out =
-        rasterizer::render_diff(&mesh_a, &diag_a.stats, &mesh_b, &diag_b.stats, &program, &config);
+        rasterizer::render_diff(&mesh_a, &stats_a, &mesh_b, &stats_b, &program, &config);
     if let Err(msg) = encode_and_write_png(&diff_out.fb, opts.out_path.as_str(), "diff PNG") {
         return ExitOutcome::Err(msg);
     }
@@ -569,10 +645,12 @@ fn run_diff(opts: &DiffOptions) -> ExitOutcome {
         None => (true, None),
     };
 
-    if let Some(ref json_path) = opts.diff_json_path {
+    if let (Some(ref json_path), Some(ref diag_a), Some(ref diag_b)) =
+        (&opts.diff_json_path, &diag_a_opt, &diag_b_opt)
+    {
         let json = stats_json::format_diff_json(
-            &diag_a,
-            &diag_b,
+            diag_a,
+            diag_b,
             &diff_out.metrics,
             opts.fail_on_diff,
             json_gate_passed,
