@@ -77,7 +77,11 @@
 - **Installer & MCP v1.0 (`install.sh`, `integrations/`)**:
   - Added POSIX `install.sh` (`--version`, `--dir`, `--repo`, `--help`, SHA-256 verification, clear unsupported-platform message).
   - Upgraded MCP server (`SERVER_VERSION = "1.0.0"`), tests, README, and Agent Skill with `bg`/`bg_gradient`/`light_dir`/`ambient`/`exposure`/`params` and `ratshade_list_params`.
-- **Verification**: All 7 crates + `crate_bench` `proved = True` (0 axioms, 0 `unproved`, 0 `proved = False`), 88/88 unit tests + 9/9 live MCP tests passing, `ratshade_o3` = `1,387,520` B (1.32 MiB) static-PIE ELF with zero `DT_NEEDED`, 3 showcase renders visually verified.
+- **High-res decoding, warnings & CLI memory/speed polish (`crates/img_dec`, `crates/mesh_io`, `crates/cli`)**:
+  - Raised `MAX_IMAGE_DIM` from `8192` to `16384` and JPEG `MAX_TOTAL_COEFFS` from `64M` to `512M` (AnTT `valid_image` updated to `≤ 16384`).
+  - Added explicit `stderr` warnings with image labels and `DecodeError` reasons when `.blend`/`.gltf` texture loading or decoding fails.
+  - Scoped early release of raw `mesh_bytes` and added a lightweight `compute_bbox_stats` path skipping full topology diagnostics when `--stats-only`, `--stats-json`, and `--fail-on` are unused.
+- **Verification**: All 7 crates + `crate_bench` `proved = True` (0 axioms, 0 `unproved`, 0 `proved = False`), 89/89 unit tests + 9/9 live MCP tests passing, `ratshade_o3` = `1,404,928` B (1.34 MiB) static-PIE ELF with zero `DT_NEEDED`, 3 showcase renders visually verified.
 
 ---
 
