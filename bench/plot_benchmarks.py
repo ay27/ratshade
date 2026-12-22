@@ -104,15 +104,15 @@ def build_blender_compare_svg() -> str:
     el: list[str] = []
 
     # Header
-    el.append(tx(32, 42, "Cold-Start Render Time: ratshade vs Headless Blender 3.6.23 Cycles CPU", size=20, fill=TEXT_TITLE, weight="700"))
-    el.append(tx(32, 65, "Lower is faster  ·  800×600 RGB PNG  ·  AMD EPYC 7K62 (32 vCPU / 16c)  ·  1 warmup + 3 timed median", size=12, fill=TEXT_MUTED))
+    el.append(tx(32, 42, "Cold-Start Render Time: ratshade v1.1.0 vs Headless Blender 3.6.23 Cycles CPU", size=19, fill=TEXT_TITLE, weight="700"))
+    el.append(tx(32, 65, "Lower is faster  ·  800×600 RGB PNG  ·  Single v1.1.0 ELF (1.69 MiB)  ·  AMD EPYC 7K62  ·  1w + 5r median", size=12, fill=TEXT_MUTED))
 
     # Legend (top-right)
-    leg_x = 815
+    leg_x = 835
     el.append(f'<rect x="{leg_x}" y="29" width="12" height="12" rx="3" fill="{CYAN}"/>')
-    el.append(tx(leg_x + 18, 39, "ratshade (auto-threads)", size=12, fill=TEXT_BODY))
-    el.append(f'<rect x="{leg_x + 178}" y="29" width="12" height="12" rx="3" fill="{ORANGE}"/>')
-    el.append(tx(leg_x + 196, 39, "Blender Cycles 1spp", size=12, fill=TEXT_BODY))
+    el.append(tx(leg_x + 18, 39, "ratshade v1.1.0 (auto)", size=12, fill=TEXT_BODY))
+    el.append(f'<rect x="{leg_x + 168}" y="29" width="12" height="12" rx="3" fill="{ORANGE}"/>')
+    el.append(tx(leg_x + 186, 39, "Blender Cycles 1spp", size=12, fill=TEXT_BODY))
 
     # Panel helper for grouped horizontal bars
     def draw_hbar_panel(
@@ -174,16 +174,16 @@ def build_blender_compare_svg() -> str:
 
     # Left Panel: OBJ / PLY Clay
     clay_rows = [
-        ("stanford-bunny", "OBJ · 69k tris", 81.9, 722.7, "8.8×"),
-        ("nefertiti", "OBJ · 100k tris", 111.9, 754.0, "6.7×"),
-        ("armadillo", "OBJ · 100k tris", 114.7, 756.9, "6.6×"),
-        ("xyzrgb_dragon", "OBJ · 250k tris", 246.9, 944.9, "3.8×"),
-        ("torus_500k", "PLY · 501k tris", 325.6, 1180.0, "3.6×"),
+        ("stanford-bunny", "OBJ · 69k tris", 119.8, 722.7, "6.0×"),
+        ("nefertiti", "OBJ · 100k tris", 146.9, 755.7, "5.1×"),
+        ("armadillo", "OBJ · 100k tris", 147.5, 758.8, "5.1×"),
+        ("xyzrgb_dragon", "OBJ · 250k tris", 273.7, 947.2, "3.5×"),
+        ("torus_500k", "PLY · 501k tris", 362.6, 1182.7, "3.3×"),
     ]
     draw_hbar_panel(
         32, 86, 558, 392,
         "OBJ / PLY Clay Models",
-        "v0.1 baseline · 457 KiB ELF",
+        "v1.1.0 · 1.69 MiB ELF",
         clay_rows,
         x_max=1300.0,
         ticks=[0, 250, 500, 750, 1000, 1250],
@@ -193,18 +193,18 @@ def build_blender_compare_svg() -> str:
 
     # Right Panel: glTF .glb & Blender .blend PBR
     pbr_rows = [
-        ("BoxTextured", ".glb · 1×256 PNG", 93.6, 751.5, "8.0×"),
-        ("BoxTextured 3.6", ".blend · ext tex", 102.4, 617.1, "6.03×"),
-        ("Avocado", ".glb · 3×2K PNG", 252.1, 828.6, "3.3×"),
-        ("BoomBox", ".glb · 4×2K PNG", 302.6, 875.8, "2.9×"),
-        ("DamagedHelmet", ".glb · 5×2K JPG", 653.4, 915.7, "1.4×"),
-        ("Helmet 3.6 raw", ".blend · 5.5 MiB", 658.6, 766.5, "1.16×"),
-        ("Helmet 3.6 zst", ".blend · 3.6 MiB", 665.6, 773.3, "1.16×"),
+        ("BoxTextured", ".glb · 1×256 PNG", 136.0, 751.1, "5.5×"),
+        ("BoxTextured 3.6", ".blend · ext tex", 134.6, 611.3, "4.54×"),
+        ("Avocado", ".glb · 3×2K PNG", 278.8, 831.5, "3.0×"),
+        ("BoomBox", ".glb · 4×2K PNG", 320.1, 873.8, "2.7×"),
+        ("DamagedHelmet", ".glb · 5×2K JPG", 673.7, 921.2, "1.4×"),
+        ("Helmet 3.6 raw", ".blend · 5.5 MiB", 688.1, 749.4, "1.09×"),
+        ("Helmet 3.6 zst", ".blend · 3.6 MiB", 699.3, 749.7, "1.07×"),
     ]
     draw_hbar_panel(
         610, 86, 558, 392,
         "glTF .glb & Blender .blend PBR",
-        "v0.2 / v0.3 · parallel img_dec",
+        "v1.1.0 · 1.69 MiB ELF",
         pbr_rows,
         x_max=1050.0,
         ticks=[0, 200, 400, 600, 800, 1000],
@@ -216,7 +216,7 @@ def build_blender_compare_svg() -> str:
     bx, by, bw, bh = 32, 496, 1136, 100
     el.append(f'<rect x="{bx}" y="{by}" width="{bw}" height="{bh}" rx="10" fill="{BG_PANEL}" stroke="{BORDER}" stroke-width="1"/>')
     el.append(tx(bx + 20, by + 26, "Static Binary Footprint (log₁₀ scale, MiB)", size=13, fill=TEXT_TITLE, weight="600"))
-    el.append(tx(bx + bw - 20, by + 26, "Seekable Zstd overhead on .blend: +5–7 ms  ·  0 DT_NEEDED (no Blender, Mesa, glibc, or GPU)", size=11, fill=TEXT_MUTED, anchor="end"))
+    el.append(tx(bx + bw - 20, by + 26, "Seekable Zstd overhead on .blend: +9.8–11.2 ms  ·  0 DT_NEEDED (no Blender, Mesa, glibc, or GPU)", size=11, fill=TEXT_MUTED, anchor="end"))
 
     fx0 = bx + 200
     fw = 700.0
@@ -253,18 +253,18 @@ def build_blender_compare_svg() -> str:
 
 
 def build_scaling_crates_svg() -> str:
-    W, H = 1200, 640
+    W, H = 1200, 682
     el: list[str] = []
 
     # Header
     el.append(tx(32, 42, "Mesh Scaling Curve, v1.1.0 Throughput Gains & Proved Crate Benchmarks", size=20, fill=TEXT_TITLE, weight="700"))
-    el.append(tx(32, 65, "AMD EPYC 7K62  ·  All 7 crates AnTT proved = True  ·  308 #[total] functions  ·  0 axioms", size=12, fill=TEXT_MUTED))
+    el.append(tx(32, 65, "Unified v1.1.0 run  ·  AMD EPYC 7K62  ·  7/7 crates AnTT proved = True  ·  308 #[total]  ·  0 axioms", size=12, fill=TEXT_MUTED))
 
     # ── Left Panel: Triangle Scaling Curve (69k -> 500k tris) ──
-    lx, ly, lw, lh = 32, 86, 560, 526
+    lx, ly, lw, lh = 32, 86, 560, 568
     el.append(f'<rect x="{lx}" y="{ly}" width="{lw}" height="{lh}" rx="10" fill="{BG_PANEL}" stroke="{BORDER}" stroke-width="1"/>')
     el.append(tx(lx + 22, ly + 30, "Triangle Scaling Curve (OBJ / PLY Clay)", size=15, fill=TEXT_TITLE, weight="600"))
-    el.append(tx(lx + 22, ly + 49, "800×600 cold-start render time · 69,451 → 500,556 triangles", size=11, fill=TEXT_MUTED))
+    el.append(tx(lx + 22, ly + 49, "800×600 cold-start render-only · v1.1.0 · 1w + 5r median", size=11, fill=TEXT_MUTED))
 
     # Legend inside left panel
     lg_y = ly + 72
@@ -282,7 +282,7 @@ def build_scaling_crates_svg() -> str:
 
     # Plot box
     cx0, cy0 = lx + 62, ly + 100
-    cw, ch = lw - 92, 344
+    cw, ch = lw - 92, 386
     x_max = 530_000.0
     y_max = 1300.0
 
@@ -311,9 +311,9 @@ def build_scaling_crates_svg() -> str:
     el.append(f'<line x1="{cx0}" y1="{cy0}" x2="{cx0}" y2="{cy0 + ch}" stroke="{AXIS}" stroke-width="1.2"/>')
     el.append(f'<line x1="{cx0}" y1="{cy0 + ch}" x2="{cx0 + cw}" y2="{cy0 + ch}" stroke="{AXIS}" stroke-width="1.2"/>')
 
-    pts_bl = [(69451, 722.7), (99938, 754.0), (99976, 756.9), (249882, 944.9), (500556, 1180.0)]
-    pts_1t = [(69451, 144.4), (99938, 186.5), (99976, 190.4), (249882, 343.1), (500556, 496.8)]
-    pts_au = [(69451, 81.9), (99938, 111.9), (99976, 114.7), (249882, 246.9), (500556, 325.6)]
+    pts_bl = [(69451, 722.7), (99938, 755.7), (99976, 758.8), (249882, 947.2), (500556, 1182.7)]
+    pts_1t = [(69451, 214.3), (99938, 254.3), (99976, 247.9), (249882, 386.3), (500556, 582.6)]
+    pts_au = [(69451, 119.8), (99938, 146.9), (99976, 147.5), (249882, 273.7), (500556, 362.6)]
 
     def poly_str(pts: list[tuple[int, float]]) -> str:
         return " ".join(f"{sx(x):.1f},{sy(y):.1f}" for x, y in pts)
@@ -328,8 +328,8 @@ def build_scaling_crates_svg() -> str:
 
     # Vertical speedup gap guide at bunny (69k) & torus_500k (501k)
     for tx_val, y_lo, y_hi, badge_lbl in [
-        (69451, 81.9, 722.7, "8.8×"),
-        (500556, 325.6, 1180.0, "3.6×"),
+        (69451, 119.8, 722.7, "6.0×"),
+        (500556, 362.6, 1182.7, "3.3×"),
     ]:
         gx = sx(tx_val)
         el.append(f'<line x1="{gx:.1f}" y1="{sy(y_hi) + 7:.1f}" x2="{gx:.1f}" y2="{sy(y_lo) - 7:.1f}" stroke="{EMERALD}" stroke-width="1.2" stroke-dasharray="3,3" stroke-opacity="0.75"/>')
@@ -350,25 +350,24 @@ def build_scaling_crates_svg() -> str:
         el.append(f'<circle cx="{sx(x):.1f}" cy="{sy(y):.1f}" r="4.5" fill="{CYAN}" stroke="{BG_PANEL}" stroke-width="1.4"/>')
 
     # Non-overlapping point value labels
-    # Blender curve labels
     el.append(tx(sx(69451) - 4, sy(722.7) - 12, "723", size=10, fill=ORANGE, weight="600", anchor="end", family=FONT_MONO))
-    el.append(tx(sx(99976) + 8, sy(756.9) + 19, "754–757", size=10, fill=ORANGE, anchor="start", family=FONT_MONO))
-    el.append(tx(sx(249882), sy(944.9) - 12, "945", size=10, fill=ORANGE, weight="600", anchor="middle", family=FONT_MONO))
-    el.append(tx(sx(500556) - 2, sy(1180.0) - 12, "1,180", size=10, fill=ORANGE, weight="600", anchor="end", family=FONT_MONO))
+    el.append(tx(sx(99976) + 8, sy(758.8) + 19, "756–759", size=10, fill=ORANGE, anchor="start", family=FONT_MONO))
+    el.append(tx(sx(249882), sy(947.2) - 12, "947", size=10, fill=ORANGE, weight="600", anchor="middle", family=FONT_MONO))
+    el.append(tx(sx(500556) - 2, sy(1182.7) - 12, "1,183", size=10, fill=ORANGE, weight="600", anchor="end", family=FONT_MONO))
 
     # ratshade 1t labels
-    el.append(tx(sx(69451) - 6, sy(144.4) - 8, "144", size=9, fill=INDIGO, anchor="end", family=FONT_MONO))
-    el.append(tx(sx(249882), sy(343.1) - 10, "343", size=9, fill=INDIGO, anchor="middle", family=FONT_MONO))
-    el.append(tx(sx(500556) - 6, sy(496.8) - 10, "497", size=10, fill=INDIGO, weight="600", anchor="end", family=FONT_MONO))
+    el.append(tx(sx(69451) - 6, sy(214.3) - 8, "214", size=9, fill=INDIGO, anchor="end", family=FONT_MONO))
+    el.append(tx(sx(249882), sy(386.3) - 10, "386", size=9, fill=INDIGO, anchor="middle", family=FONT_MONO))
+    el.append(tx(sx(500556) - 6, sy(582.6) - 10, "583", size=10, fill=INDIGO, weight="600", anchor="end", family=FONT_MONO))
 
     # ratshade auto labels
-    el.append(tx(sx(69451) - 4, sy(81.9) + 17, "82", size=10, fill=CYAN, weight="600", anchor="end", family=FONT_MONO))
-    el.append(tx(sx(99976) + 8, sy(114.7) + 16, "112–115", size=10, fill=CYAN, anchor="start", family=FONT_MONO))
-    el.append(tx(sx(249882), sy(246.9) + 18, "247", size=10, fill=CYAN, weight="600", anchor="middle", family=FONT_MONO))
-    el.append(tx(sx(500556) - 6, sy(325.6) + 18, "326", size=10, fill=CYAN, weight="600", anchor="end", family=FONT_MONO))
+    el.append(tx(sx(69451) - 4, sy(119.8) + 17, "120", size=10, fill=CYAN, weight="600", anchor="end", family=FONT_MONO))
+    el.append(tx(sx(99976) + 8, sy(147.5) + 16, "147–148", size=10, fill=CYAN, anchor="start", family=FONT_MONO))
+    el.append(tx(sx(249882), sy(273.7) + 18, "274", size=10, fill=CYAN, weight="600", anchor="middle", family=FONT_MONO))
+    el.append(tx(sx(500556) - 6, sy(362.6) + 18, "363", size=10, fill=CYAN, weight="600", anchor="end", family=FONT_MONO))
 
     # Model callouts along bottom of plot card (zero overlap with nefertiti/armadillo!)
-    callout_y = ly + 498
+    callout_y = ly + 540
     el.append(f'<line x1="{lx + 22}" y1="{callout_y - 16}" x2="{lx + lw - 22}" y2="{callout_y - 16}" stroke="{GRID}" stroke-width="1"/>')
     model_notes = [
         (69451, "bunny", "69k"),
@@ -381,43 +380,45 @@ def build_scaling_crates_svg() -> str:
         el.append(tx(px_m, callout_y + 1, mname, size=10, fill=TEXT_BODY, weight="600", anchor="middle"))
         el.append(tx(px_m, callout_y + 14, msub, size=9, fill=TEXT_MUTED, anchor="middle", family=FONT_MONO))
 
-    # ── Right-Top Panel: v1.1.0 Speedups (Normalized Baseline = 100%) ──
-    rx, ry, rw, rh = 612, 86, 556, 224
+    # ── Right-Top Panel: v1.1.0 Speedups (Normalized Baseline = 100%, ALL 7 rows) ──
+    rx, ry, rw, rh = 612, 86, 556, 266
     el.append(f'<rect x="{rx}" y="{ry}" width="{rw}" height="{rh}" rx="10" fill="{BG_PANEL}" stroke="{BORDER}" stroke-width="1"/>')
-    el.append(tx(rx + 20, ry + 26, "v1.1.0 Runtime & Parallel Gains", size=14, fill=TEXT_TITLE, weight="600"))
-    el.append(tx(rx + rw - 20, ry + 25, "Normalized to baseline = 100%", size=10, fill=TEXT_MUTED, anchor="end"))
+    el.append(tx(rx + 20, ry + 25, "v1.1.0 Runtime & Parallel Gains", size=14, fill=TEXT_TITLE, weight="600"))
+    el.append(tx(rx + rw - 20, ry + 24, "Normalized to baseline = 100%", size=10, fill=TEXT_MUTED, anchor="end"))
 
     v11_rows = [
-        ("--batch --jobs 4 vs -j 1", "1,072 → 779 ms", 778.74 / 1072.23, "-27.4% · 1.38×"),
-        ("DamagedHelmet .glb (1t)", "3,180 → 2,810 ms", 2809.52 / 3179.92, "-11.6% · 1.13×"),
-        ("--serve-jsonl (20× bunny)", "2,386 → 2,138 ms", 2137.81 / 2385.60, "-10.4% · 1.12×"),
-        ("stanford-bunny clay (1t)", "423 → 384 ms", 384.49 / 423.04, "-9.1% · 1.10×"),
-        ("DamagedHelmet .glb (auto)", "799 → 758 ms", 757.73 / 798.70, "-5.1% · 1.05×"),
+        ("--batch --jobs 4 vs -j 1", "662 → 310 ms", 309.66 / 661.90, "-53.2% · 2.14×"),
+        ("DamagedHelmet .glb (1t)", "3,187 → 2,810 ms", 2810.17 / 3187.20, "-11.8% · 1.13×"),
+        ("stanford-bunny clay (1t)", "422 → 383 ms", 382.64 / 422.04, "-9.3% · 1.10×"),
+        ("--serve-jsonl (20× bunny)", "2,380 → 2,163 ms", 2162.65 / 2379.88, "-9.1% · 1.10×"),
+        ("DamagedHelmet .glb (auto)", "794 → 760 ms", 760.21 / 793.59, "-4.2% · 1.04×"),
+        ("Helmet 5.2 Zstd (auto)", "816 → 786 ms", 785.57 / 816.22, "-3.8% · 1.04×"),
+        ("torus_500k clay 1200×900", "420 → 408 ms", 408.08 / 419.68, "-2.8% · 1.03×"),
     ]
     v_label_w = 178.0
     v_badge_w = 100.0
     v_bar_x = rx + 20 + v_label_w
     v_bar_w = rw - 40 - v_label_w - v_badge_w - 14
-    v_start_y = ry + 48
-    v_step = 34.0
+    v_start_y = ry + 45
+    v_step = 30.5
 
     # Baseline 100% dashed reference line
-    el.append(f'<line x1="{v_bar_x + v_bar_w:.1f}" y1="{v_start_y - 6}" x2="{v_bar_x + v_bar_w:.1f}" y2="{v_start_y + len(v11_rows) * v_step - 8}" stroke="{SLATE_BAR}" stroke-width="1" stroke-dasharray="3,2"/>')
+    el.append(f'<line x1="{v_bar_x + v_bar_w:.1f}" y1="{v_start_y - 5}" x2="{v_bar_x + v_bar_w:.1f}" y2="{v_start_y + len(v11_rows) * v_step - 6}" stroke="{SLATE_BAR}" stroke-width="1" stroke-dasharray="3,2"/>')
     for i, (label, ms_txt, ratio, badge) in enumerate(v11_rows):
         iy = v_start_y + i * v_step
-        el.append(tx(rx + 20, iy + 9, label, size=11, fill=TEXT_BODY, weight="600"))
-        el.append(tx(rx + 20, iy + 22, ms_txt, size=9, fill=TEXT_MUTED, family=FONT_MONO))
+        el.append(tx(rx + 20, iy + 8, label, size=11, fill=TEXT_BODY, weight="600"))
+        el.append(tx(rx + 20, iy + 20, ms_txt, size=9, fill=TEXT_MUTED, family=FONT_MONO))
         # Baseline track (100%)
-        el.append(f'<rect x="{v_bar_x:.1f}" y="{iy + 5:.1f}" width="{v_bar_w:.1f}" height="12" rx="3" fill="{SLATE_BAR}" fill-opacity="0.38"/>')
+        el.append(f'<rect x="{v_bar_x:.1f}" y="{iy + 4:.1f}" width="{v_bar_w:.1f}" height="12" rx="3" fill="{SLATE_BAR}" fill-opacity="0.38"/>')
         # v1.1.0 filled bar
-        el.append(f'<rect x="{v_bar_x:.1f}" y="{iy + 5:.1f}" width="{v_bar_w * ratio:.1f}" height="12" rx="3" fill="{CYAN}"/>')
-        el.append(pill(rx + rw - 20 - v_badge_w, iy + 1, v_badge_w, 20, badge, size=9))
+        el.append(f'<rect x="{v_bar_x:.1f}" y="{iy + 4:.1f}" width="{v_bar_w * ratio:.1f}" height="12" rx="3" fill="{CYAN}"/>')
+        el.append(pill(rx + rw - 20 - v_badge_w, iy, v_badge_w, 20, badge, size=9))
 
     # ── Right-Bottom Panel: Standalone Proved Crates Throughput (log10) ──
-    cx, cy_p, cw_p, ch_p = 612, 326, 556, 286
+    cx, cy_p, cw_p, ch_p = 612, 368, 556, 286
     el.append(f'<rect x="{cx}" y="{cy_p}" width="{cw_p}" height="{ch_p}" rx="10" fill="{BG_PANEL}" stroke="{BORDER}" stroke-width="1"/>')
     el.append(tx(cx + 20, cy_p + 26, "Standalone Proved Crates (MiB/s)", size=14, fill=TEXT_TITLE, weight="600"))
-    el.append(tx(cx + cw_p - 20, cy_p + 25, "log₁₀ scale · higher is faster", size=10, fill=TEXT_MUTED, anchor="end"))
+    el.append(tx(cx + cw_p - 20, cy_p + 25, "v1.1.0 · log₁₀ scale · higher is faster", size=10, fill=TEXT_MUTED, anchor="end"))
 
     # Small crate color legend
     cleg_y = cy_p + 43
@@ -426,15 +427,15 @@ def build_scaling_crates_svg() -> str:
         el.append(tx(cx + 33 + ox, cleg_y, cname, size=10, fill=TEXT_MUTED, family=FONT_MONO))
 
     crate_rows = [
-        ("zstd_dec · BoomBox (4t)", 1446.3, EMERALD),
-        ("img_dec · BMP 1024²", 954.8, CYAN),
-        ("img_dec · TGA raw 1024²", 398.0, CYAN),
-        ("img_dec · PNG 800×600", 264.1, CYAN),
-        ("img_dec · JPEG SOF0 2048²", 55.5, CYAN),
+        ("zstd_dec · BoomBox (4t)", 1495.8, EMERALD),
+        ("img_dec · BMP 1024²", 854.9, CYAN),
+        ("img_dec · TGA raw 1024²", 382.1, CYAN),
+        ("img_dec · PNG 800×600", 263.7, CYAN),
+        ("img_dec · JPEG SOF0 2048²", 55.8, CYAN),
         ("img_dec · HDR 1024×512", 46.8, CYAN),
-        ("png_out · RGBA8 2048²", 42.0, VIOLET),
-        ("png_out · RGB8 2048²", 37.0, VIOLET),
-        ("img_dec · JPEG SOF2 2048²", 29.4, CYAN),
+        ("png_out · RGBA8 2048²", 42.1, VIOLET),
+        ("png_out · RGB8 2048²", 36.9, VIOLET),
+        ("img_dec · JPEG SOF2 2048²", 30.1, CYAN),
     ]
     c_lbl_w = 186.0
     c_bar_x = cx + 20 + c_lbl_w

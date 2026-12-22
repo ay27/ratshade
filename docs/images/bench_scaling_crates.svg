@@ -1,8 +1,8 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 640" width="1200" height="640" role="img" aria-label="Mesh Scaling Curve, v1.1.0 Throughput Gains &amp; Proved Crate Benchmarks">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 682" width="1200" height="682" role="img" aria-label="Mesh Scaling Curve, v1.1.0 Throughput Gains &amp; Proved Crate Benchmarks">
 <title>Mesh Scaling Curve, v1.1.0 Throughput Gains &amp; Proved Crate Benchmarks</title>
 <defs>
   <clipPath id="card-clip">
-    <rect x="0.5" y="0.5" width="1199" height="639" rx="12"/>
+    <rect x="0.5" y="0.5" width="1199" height="681" rx="12"/>
   </clipPath>
   <linearGradient id="accent-grad" x1="0" y1="0" x2="1" y2="0">
     <stop offset="0%" stop-color="#38bdf8"/>
@@ -15,13 +15,13 @@
   </linearGradient>
 </defs>
 <g clip-path="url(#card-clip)">
-  <rect x="0" y="0" width="1200" height="640" fill="#0d1117"/>
+  <rect x="0" y="0" width="1200" height="682" fill="#0d1117"/>
   <rect x="0" y="0" width="1200" height="4" fill="url(#accent-grad)"/>
 <text x="32.0" y="42.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="20" font-weight="700" fill="#f0f6fc" text-anchor="start">Mesh Scaling Curve, v1.1.0 Throughput Gains &amp; Proved Crate Benchmarks</text>
-<text x="32.0" y="65.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8b949e" text-anchor="start">AMD EPYC 7K62  ·  All 7 crates AnTT proved = True  ·  308 #[total] functions  ·  0 axioms</text>
-<rect x="32" y="86" width="560" height="526" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="32.0" y="65.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" font-weight="400" fill="#8b949e" text-anchor="start">Unified v1.1.0 run  ·  AMD EPYC 7K62  ·  7/7 crates AnTT proved = True  ·  308 #[total]  ·  0 axioms</text>
+<rect x="32" y="86" width="560" height="568" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
 <text x="54.0" y="116.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="15" font-weight="600" fill="#f0f6fc" text-anchor="start">Triangle Scaling Curve (OBJ / PLY Clay)</text>
-<text x="54.0" y="135.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">800×600 cold-start render time · 69,451 → 500,556 triangles</text>
+<text x="54.0" y="135.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="start">800×600 cold-start render-only · v1.1.0 · 1w + 5r median</text>
 <line x1="54" y1="158" x2="78" y2="158" stroke="#f97316" stroke-width="2.5"/>
 <circle cx="66" cy="158" r="3.5" fill="#f97316"/>
 <text x="85.0" y="162.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#c9d1d9" text-anchor="start">Blender Cycles 1spp</text>
@@ -31,160 +31,172 @@
 <line x1="388" y1="158" x2="412" y2="158" stroke="#38bdf8" stroke-width="3"/>
 <circle cx="400" cy="158" r="3.5" fill="#38bdf8"/>
 <text x="419.0" y="162.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#c9d1d9" text-anchor="start">ratshade auto</text>
-<line x1="94" y1="530.0" x2="562" y2="530.0" stroke="#21262d" stroke-width="1"/>
-<text x="84.0" y="534.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">0</text>
-<line x1="94" y1="463.8" x2="562" y2="463.8" stroke="#21262d" stroke-width="1"/>
-<text x="84.0" y="467.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">250</text>
-<line x1="94" y1="397.7" x2="562" y2="397.7" stroke="#21262d" stroke-width="1"/>
-<text x="84.0" y="401.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">500</text>
-<line x1="94" y1="331.5" x2="562" y2="331.5" stroke="#21262d" stroke-width="1"/>
-<text x="84.0" y="335.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">750</text>
-<line x1="94" y1="265.4" x2="562" y2="265.4" stroke="#21262d" stroke-width="1"/>
-<text x="84.0" y="269.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">1000</text>
-<line x1="94" y1="199.2" x2="562" y2="199.2" stroke="#21262d" stroke-width="1"/>
-<text x="84.0" y="203.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">1250</text>
+<line x1="94" y1="572.0" x2="562" y2="572.0" stroke="#21262d" stroke-width="1"/>
+<text x="84.0" y="576.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">0</text>
+<line x1="94" y1="497.8" x2="562" y2="497.8" stroke="#21262d" stroke-width="1"/>
+<text x="84.0" y="501.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">250</text>
+<line x1="94" y1="423.5" x2="562" y2="423.5" stroke="#21262d" stroke-width="1"/>
+<text x="84.0" y="427.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">500</text>
+<line x1="94" y1="349.3" x2="562" y2="349.3" stroke="#21262d" stroke-width="1"/>
+<text x="84.0" y="353.3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">750</text>
+<line x1="94" y1="275.1" x2="562" y2="275.1" stroke="#21262d" stroke-width="1"/>
+<text x="84.0" y="279.1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">1000</text>
+<line x1="94" y1="200.8" x2="562" y2="200.8" stroke="#21262d" stroke-width="1"/>
+<text x="84.0" y="204.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">1250</text>
 <text x="84.0" y="176.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">ms</text>
-<line x1="94.0" y1="186" x2="94.0" y2="530" stroke="#21262d" stroke-width="1"/>
-<text x="94.0" y="548.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">0</text>
-<line x1="182.3" y1="186" x2="182.3" y2="530" stroke="#21262d" stroke-width="1"/>
-<text x="182.3" y="548.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">100k</text>
-<line x1="270.6" y1="186" x2="270.6" y2="530" stroke="#21262d" stroke-width="1"/>
-<text x="270.6" y="548.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">200k</text>
-<line x1="358.9" y1="186" x2="358.9" y2="530" stroke="#21262d" stroke-width="1"/>
-<text x="358.9" y="548.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">300k</text>
-<line x1="447.2" y1="186" x2="447.2" y2="530" stroke="#21262d" stroke-width="1"/>
-<text x="447.2" y="548.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">400k</text>
-<line x1="535.5" y1="186" x2="535.5" y2="530" stroke="#21262d" stroke-width="1"/>
-<text x="535.5" y="548.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">500k</text>
-<text x="328.0" y="568.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="middle">Triangle Count</text>
-<line x1="94" y1="186" x2="94" y2="530" stroke="#3d444d" stroke-width="1.2"/>
-<line x1="94" y1="530" x2="562" y2="530" stroke="#3d444d" stroke-width="1.2"/>
-<path d="M 155.3,530.0 L 155.3,508.3 L 182.2,500.4 L 182.3,499.6 L 314.7,464.7 L 536.0,443.8 L 536.0,530.0 Z" fill="url(#area-cyan)"/>
-<line x1="155.3" y1="345.8" x2="155.3" y2="501.3" stroke="#10b981" stroke-width="1.2" stroke-dasharray="3,3" stroke-opacity="0.75"/>
-<rect x="131.3" y="413.5" width="48.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="155.3" y="427.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#34d399" text-anchor="middle">8.8×</text>
-<line x1="536.0" y1="224.8" x2="536.0" y2="436.8" stroke="#10b981" stroke-width="1.2" stroke-dasharray="3,3" stroke-opacity="0.75"/>
-<rect x="512.0" y="320.8" width="48.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="536.0" y="334.3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#34d399" text-anchor="middle">3.6×</text>
-<polyline points="155.3,338.8 182.2,330.5 182.3,329.7 314.7,280.0 536.0,217.8" fill="none" stroke="#f97316" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
-<polyline points="155.3,491.8 182.2,480.6 182.3,479.6 314.7,439.2 536.0,398.5" fill="none" stroke="#818cf8" stroke-width="2.2" stroke-dasharray="6,3.5" stroke-linejoin="round" stroke-linecap="round"/>
-<polyline points="155.3,508.3 182.2,500.4 182.3,499.6 314.7,464.7 536.0,443.8" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="155.3" cy="338.8" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="182.2" cy="330.5" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="182.3" cy="329.7" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="314.7" cy="280.0" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="536.0" cy="217.8" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="155.3" cy="491.8" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="182.2" cy="480.6" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="182.3" cy="479.6" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="314.7" cy="439.2" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="536.0" cy="398.5" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
-<circle cx="155.3" cy="508.3" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
-<circle cx="182.2" cy="500.4" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
-<circle cx="182.3" cy="499.6" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
-<circle cx="314.7" cy="464.7" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
-<circle cx="536.0" cy="443.8" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
-<text x="151.3" y="326.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#f97316" text-anchor="end">723</text>
-<text x="190.3" y="348.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#f97316" text-anchor="start">754–757</text>
-<text x="314.7" y="268.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#f97316" text-anchor="middle">945</text>
-<text x="534.0" y="205.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#f97316" text-anchor="end">1,180</text>
-<text x="149.3" y="483.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#818cf8" text-anchor="end">144</text>
-<text x="314.7" y="429.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#818cf8" text-anchor="middle">343</text>
-<text x="530.0" y="388.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#818cf8" text-anchor="end">497</text>
-<text x="151.3" y="525.3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8" text-anchor="end">82</text>
-<text x="190.3" y="515.6" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#38bdf8" text-anchor="start">112–115</text>
-<text x="314.7" y="482.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8" text-anchor="middle">247</text>
-<text x="530.0" y="461.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8" text-anchor="end">326</text>
-<line x1="54" y1="568" x2="570" y2="568" stroke="#21262d" stroke-width="1"/>
-<text x="155.3" y="585.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">bunny</text>
-<text x="155.3" y="598.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">69k</text>
-<text x="239.7" y="585.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">nefertiti / armadillo</text>
-<text x="239.7" y="598.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">100k each</text>
-<text x="314.7" y="585.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">dragon</text>
-<text x="314.7" y="598.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">250k</text>
-<text x="504.6" y="585.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">torus_500k</text>
-<text x="504.6" y="598.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">501k</text>
-<rect x="612" y="86" width="556" height="224" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="632.0" y="112.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">v1.1.0 Runtime &amp; Parallel Gains</text>
-<text x="1148.0" y="111.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">Normalized to baseline = 100%</text>
-<line x1="1034.0" y1="128" x2="1034.0" y2="296.0" stroke="#475569" stroke-width="1" stroke-dasharray="3,2"/>
-<text x="632.0" y="143.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">--batch --jobs 4 vs -j 1</text>
-<text x="632.0" y="156.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">1,072 → 779 ms</text>
-<rect x="810.0" y="139.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
-<rect x="810.0" y="139.0" width="162.7" height="12" rx="3" fill="#38bdf8"/>
-<rect x="1048.0" y="135.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="1098.0" y="148.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-27.4% · 1.38×</text>
-<text x="632.0" y="177.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">DamagedHelmet .glb (1t)</text>
-<text x="632.0" y="190.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">3,180 → 2,810 ms</text>
-<rect x="810.0" y="173.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
-<rect x="810.0" y="173.0" width="197.9" height="12" rx="3" fill="#38bdf8"/>
-<rect x="1048.0" y="169.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="1098.0" y="182.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-11.6% · 1.13×</text>
-<text x="632.0" y="211.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">--serve-jsonl (20× bunny)</text>
-<text x="632.0" y="224.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">2,386 → 2,138 ms</text>
-<rect x="810.0" y="207.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
-<rect x="810.0" y="207.0" width="200.7" height="12" rx="3" fill="#38bdf8"/>
-<rect x="1048.0" y="203.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="1098.0" y="216.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-10.4% · 1.12×</text>
-<text x="632.0" y="245.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">stanford-bunny clay (1t)</text>
-<text x="632.0" y="258.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">423 → 384 ms</text>
-<rect x="810.0" y="241.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
-<rect x="810.0" y="241.0" width="203.6" height="12" rx="3" fill="#38bdf8"/>
-<rect x="1048.0" y="237.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="1098.0" y="250.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-9.1% · 1.10×</text>
-<text x="632.0" y="279.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">DamagedHelmet .glb (auto)</text>
-<text x="632.0" y="292.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">799 → 758 ms</text>
-<rect x="810.0" y="275.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
-<rect x="810.0" y="275.0" width="212.5" height="12" rx="3" fill="#38bdf8"/>
-<rect x="1048.0" y="271.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
-<text x="1098.0" y="284.1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-5.1% · 1.05×</text>
-<rect x="612" y="326" width="556" height="286" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
-<text x="632.0" y="352.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">Standalone Proved Crates (MiB/s)</text>
-<text x="1148.0" y="351.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">log₁₀ scale · higher is faster</text>
-<rect x="632" y="361" width="9" height="9" rx="2" fill="#10b981"/>
-<text x="645.0" y="369.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="start">zstd_dec</text>
-<rect x="716" y="361" width="9" height="9" rx="2" fill="#38bdf8"/>
-<text x="729.0" y="369.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="start">img_dec</text>
-<rect x="796" y="361" width="9" height="9" rx="2" fill="#a78bfa"/>
-<text x="809.0" y="369.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="start">png_out</text>
-<line x1="818.0" y1="380" x2="818.0" y2="578.0" stroke="#21262d" stroke-width="1"/>
-<text x="818.0" y="594.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">10</text>
-<line x1="896.4" y1="380" x2="896.4" y2="578.0" stroke="#21262d" stroke-width="1"/>
-<text x="896.4" y="594.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">50</text>
-<line x1="930.1" y1="380" x2="930.1" y2="578.0" stroke="#21262d" stroke-width="1"/>
-<text x="930.1" y="594.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">100</text>
-<line x1="1008.5" y1="380" x2="1008.5" y2="578.0" stroke="#21262d" stroke-width="1"/>
-<text x="1008.5" y="594.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">500</text>
-<line x1="1062.0" y1="380" x2="1062.0" y2="578.0" stroke="#21262d" stroke-width="1"/>
-<text x="1062.0" y="594.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">1500</text>
-<line x1="818.0" y1="380" x2="818.0" y2="578.0" stroke="#3d444d" stroke-width="1"/>
-<text x="632.0" y="395.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">zstd_dec · BoomBox (4t)</text>
-<rect x="818.0" y="385.0" width="242.2" height="13" rx="3" fill="#10b981" fill-opacity="0.92"/>
-<text x="1066.2" y="395.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#10b981" text-anchor="start">1,446.3 MiB/s</text>
-<text x="632.0" y="417.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · BMP 1024²</text>
-<rect x="818.0" y="407.0" width="222.0" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
-<text x="1046.0" y="417.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">954.8 MiB/s</text>
-<text x="632.0" y="439.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · TGA raw 1024²</text>
-<rect x="818.0" y="429.0" width="179.4" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
-<text x="1003.4" y="439.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">398.0 MiB/s</text>
-<text x="632.0" y="461.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · PNG 800×600</text>
-<rect x="818.0" y="451.0" width="159.4" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
-<text x="983.4" y="461.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">264.1 MiB/s</text>
-<text x="632.0" y="483.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · JPEG SOF0 2048²</text>
-<rect x="818.0" y="473.0" width="83.5" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
-<text x="907.5" y="483.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">55.5 MiB/s</text>
-<text x="632.0" y="505.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · HDR 1024×512</text>
-<rect x="818.0" y="495.0" width="75.2" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
-<text x="899.2" y="505.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">46.8 MiB/s</text>
-<text x="632.0" y="527.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">png_out · RGBA8 2048²</text>
-<rect x="818.0" y="517.0" width="69.9" height="13" rx="3" fill="#a78bfa" fill-opacity="0.92"/>
-<text x="893.9" y="527.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#a78bfa" text-anchor="start">42.0 MiB/s</text>
-<text x="632.0" y="549.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">png_out · RGB8 2048²</text>
-<rect x="818.0" y="539.0" width="63.7" height="13" rx="3" fill="#a78bfa" fill-opacity="0.92"/>
-<text x="887.7" y="549.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#a78bfa" text-anchor="start">37.0 MiB/s</text>
-<text x="632.0" y="571.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · JPEG SOF2 2048²</text>
-<rect x="818.0" y="561.0" width="52.5" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
-<text x="876.5" y="571.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">29.4 MiB/s</text>
+<line x1="94.0" y1="186" x2="94.0" y2="572" stroke="#21262d" stroke-width="1"/>
+<text x="94.0" y="590.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">0</text>
+<line x1="182.3" y1="186" x2="182.3" y2="572" stroke="#21262d" stroke-width="1"/>
+<text x="182.3" y="590.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">100k</text>
+<line x1="270.6" y1="186" x2="270.6" y2="572" stroke="#21262d" stroke-width="1"/>
+<text x="270.6" y="590.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">200k</text>
+<line x1="358.9" y1="186" x2="358.9" y2="572" stroke="#21262d" stroke-width="1"/>
+<text x="358.9" y="590.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">300k</text>
+<line x1="447.2" y1="186" x2="447.2" y2="572" stroke="#21262d" stroke-width="1"/>
+<text x="447.2" y="590.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">400k</text>
+<line x1="535.5" y1="186" x2="535.5" y2="572" stroke="#21262d" stroke-width="1"/>
+<text x="535.5" y="590.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="middle">500k</text>
+<text x="328.0" y="610.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="400" fill="#8b949e" text-anchor="middle">Triangle Count</text>
+<line x1="94" y1="186" x2="94" y2="572" stroke="#3d444d" stroke-width="1.2"/>
+<line x1="94" y1="572" x2="562" y2="572" stroke="#3d444d" stroke-width="1.2"/>
+<path d="M 155.3,572.0 L 155.3,536.4 L 182.2,528.4 L 182.3,528.2 L 314.7,490.7 L 536.0,464.3 L 536.0,572.0 Z" fill="url(#area-cyan)"/>
+<line x1="155.3" y1="364.4" x2="155.3" y2="529.4" stroke="#10b981" stroke-width="1.2" stroke-dasharray="3,3" stroke-opacity="0.75"/>
+<rect x="131.3" y="436.9" width="48.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="155.3" y="450.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#34d399" text-anchor="middle">6.0×</text>
+<line x1="536.0" y1="227.8" x2="536.0" y2="457.3" stroke="#10b981" stroke-width="1.2" stroke-dasharray="3,3" stroke-opacity="0.75"/>
+<rect x="512.0" y="332.6" width="48.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="536.0" y="346.1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#34d399" text-anchor="middle">3.3×</text>
+<polyline points="155.3,357.4 182.2,347.6 182.3,346.7 314.7,290.8 536.0,220.8" fill="none" stroke="#f97316" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="155.3,508.4 182.2,496.5 182.3,498.4 314.7,457.3 536.0,399.0" fill="none" stroke="#818cf8" stroke-width="2.2" stroke-dasharray="6,3.5" stroke-linejoin="round" stroke-linecap="round"/>
+<polyline points="155.3,536.4 182.2,528.4 182.3,528.2 314.7,490.7 536.0,464.3" fill="none" stroke="#38bdf8" stroke-width="3" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="155.3" cy="357.4" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="182.2" cy="347.6" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="182.3" cy="346.7" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="314.7" cy="290.8" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="536.0" cy="220.8" r="4.2" fill="#f97316" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="155.3" cy="508.4" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="182.2" cy="496.5" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="182.3" cy="498.4" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="314.7" cy="457.3" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="536.0" cy="399.0" r="3.8" fill="#818cf8" stroke="#161b22" stroke-width="1.2"/>
+<circle cx="155.3" cy="536.4" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
+<circle cx="182.2" cy="528.4" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
+<circle cx="182.3" cy="528.2" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
+<circle cx="314.7" cy="490.7" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
+<circle cx="536.0" cy="464.3" r="4.5" fill="#38bdf8" stroke="#161b22" stroke-width="1.4"/>
+<text x="151.3" y="345.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#f97316" text-anchor="end">723</text>
+<text x="190.3" y="365.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#f97316" text-anchor="start">756–759</text>
+<text x="314.7" y="278.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#f97316" text-anchor="middle">947</text>
+<text x="534.0" y="208.8" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#f97316" text-anchor="end">1,183</text>
+<text x="149.3" y="500.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#818cf8" text-anchor="end">214</text>
+<text x="314.7" y="447.3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#818cf8" text-anchor="middle">386</text>
+<text x="530.0" y="389.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#818cf8" text-anchor="end">583</text>
+<text x="151.3" y="553.4" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8" text-anchor="end">120</text>
+<text x="190.3" y="544.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#38bdf8" text-anchor="start">147–148</text>
+<text x="314.7" y="508.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8" text-anchor="middle">274</text>
+<text x="530.0" y="482.3" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600" fill="#38bdf8" text-anchor="end">363</text>
+<line x1="54" y1="610" x2="570" y2="610" stroke="#21262d" stroke-width="1"/>
+<text x="155.3" y="627.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">bunny</text>
+<text x="155.3" y="640.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">69k</text>
+<text x="239.7" y="627.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">nefertiti / armadillo</text>
+<text x="239.7" y="640.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">100k each</text>
+<text x="314.7" y="627.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">dragon</text>
+<text x="314.7" y="640.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">250k</text>
+<text x="504.6" y="627.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="600" fill="#c9d1d9" text-anchor="middle">torus_500k</text>
+<text x="504.6" y="640.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">501k</text>
+<rect x="612" y="86" width="556" height="266" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="632.0" y="111.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">v1.1.0 Runtime &amp; Parallel Gains</text>
+<text x="1148.0" y="110.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">Normalized to baseline = 100%</text>
+<line x1="1034.0" y1="126" x2="1034.0" y2="338.5" stroke="#475569" stroke-width="1" stroke-dasharray="3,2"/>
+<text x="632.0" y="139.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">--batch --jobs 4 vs -j 1</text>
+<text x="632.0" y="151.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">662 → 310 ms</text>
+<rect x="810.0" y="135.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="135.0" width="104.8" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="131.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="144.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-53.2% · 2.14×</text>
+<text x="632.0" y="169.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">DamagedHelmet .glb (1t)</text>
+<text x="632.0" y="181.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">3,187 → 2,810 ms</text>
+<rect x="810.0" y="165.5" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="165.5" width="197.5" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="161.5" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="174.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-11.8% · 1.13×</text>
+<text x="632.0" y="200.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">stanford-bunny clay (1t)</text>
+<text x="632.0" y="212.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">422 → 383 ms</text>
+<rect x="810.0" y="196.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="196.0" width="203.1" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="192.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="205.2" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-9.3% · 1.10×</text>
+<text x="632.0" y="230.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">--serve-jsonl (20× bunny)</text>
+<text x="632.0" y="242.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">2,380 → 2,163 ms</text>
+<rect x="810.0" y="226.5" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="226.5" width="203.6" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="222.5" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="235.7" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-9.1% · 1.10×</text>
+<text x="632.0" y="261.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">DamagedHelmet .glb (auto)</text>
+<text x="632.0" y="273.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">794 → 760 ms</text>
+<rect x="810.0" y="257.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="257.0" width="214.6" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="253.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="266.1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-4.2% · 1.04×</text>
+<text x="632.0" y="291.5" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">Helmet 5.2 Zstd (auto)</text>
+<text x="632.0" y="303.5" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">816 → 786 ms</text>
+<rect x="810.0" y="287.5" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="287.5" width="215.6" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="283.5" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="296.6" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-3.8% · 1.04×</text>
+<text x="632.0" y="322.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="11" font-weight="600" fill="#c9d1d9" text-anchor="start">torus_500k clay 1200×900</text>
+<text x="632.0" y="334.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="start">420 → 408 ms</text>
+<rect x="810.0" y="318.0" width="224.0" height="12" rx="3" fill="#475569" fill-opacity="0.38"/>
+<rect x="810.0" y="318.0" width="217.8" height="12" rx="3" fill="#38bdf8"/>
+<rect x="1048.0" y="314.0" width="100.0" height="20.0" rx="10.0" fill="#064e3b" stroke="#059669" stroke-width="1"/>
+<text x="1098.0" y="327.1" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#34d399" text-anchor="middle">-2.8% · 1.03×</text>
+<rect x="612" y="368" width="556" height="286" rx="10" fill="#161b22" stroke="#30363d" stroke-width="1"/>
+<text x="632.0" y="394.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="14" font-weight="600" fill="#f0f6fc" text-anchor="start">Standalone Proved Crates (MiB/s)</text>
+<text x="1148.0" y="393.0" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="10" font-weight="400" fill="#8b949e" text-anchor="end">v1.1.0 · log₁₀ scale · higher is faster</text>
+<rect x="632" y="403" width="9" height="9" rx="2" fill="#10b981"/>
+<text x="645.0" y="411.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="start">zstd_dec</text>
+<rect x="716" y="403" width="9" height="9" rx="2" fill="#38bdf8"/>
+<text x="729.0" y="411.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="start">img_dec</text>
+<rect x="796" y="403" width="9" height="9" rx="2" fill="#a78bfa"/>
+<text x="809.0" y="411.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#8b949e" text-anchor="start">png_out</text>
+<line x1="818.0" y1="422" x2="818.0" y2="620.0" stroke="#21262d" stroke-width="1"/>
+<text x="818.0" y="636.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">10</text>
+<line x1="896.4" y1="422" x2="896.4" y2="620.0" stroke="#21262d" stroke-width="1"/>
+<text x="896.4" y="636.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">50</text>
+<line x1="930.1" y1="422" x2="930.1" y2="620.0" stroke="#21262d" stroke-width="1"/>
+<text x="930.1" y="636.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">100</text>
+<line x1="1008.5" y1="422" x2="1008.5" y2="620.0" stroke="#21262d" stroke-width="1"/>
+<text x="1008.5" y="636.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">500</text>
+<line x1="1062.0" y1="422" x2="1062.0" y2="620.0" stroke="#21262d" stroke-width="1"/>
+<text x="1062.0" y="636.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="400" fill="#8b949e" text-anchor="middle">1500</text>
+<line x1="818.0" y1="422" x2="818.0" y2="620.0" stroke="#3d444d" stroke-width="1"/>
+<text x="632.0" y="437.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">zstd_dec · BoomBox (4t)</text>
+<rect x="818.0" y="427.0" width="243.9" height="13" rx="3" fill="#10b981" fill-opacity="0.92"/>
+<text x="1067.9" y="437.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#10b981" text-anchor="start">1,495.8 MiB/s</text>
+<text x="632.0" y="459.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · BMP 1024²</text>
+<rect x="818.0" y="449.0" width="216.6" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
+<text x="1040.6" y="459.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">854.9 MiB/s</text>
+<text x="632.0" y="481.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · TGA raw 1024²</text>
+<rect x="818.0" y="471.0" width="177.4" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
+<text x="1001.4" y="481.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">382.1 MiB/s</text>
+<text x="632.0" y="503.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · PNG 800×600</text>
+<rect x="818.0" y="493.0" width="159.3" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
+<text x="983.3" y="503.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">263.7 MiB/s</text>
+<text x="632.0" y="525.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · JPEG SOF0 2048²</text>
+<rect x="818.0" y="515.0" width="83.7" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
+<text x="907.7" y="525.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">55.8 MiB/s</text>
+<text x="632.0" y="547.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · HDR 1024×512</text>
+<rect x="818.0" y="537.0" width="75.2" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
+<text x="899.2" y="547.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">46.8 MiB/s</text>
+<text x="632.0" y="569.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">png_out · RGBA8 2048²</text>
+<rect x="818.0" y="559.0" width="70.0" height="13" rx="3" fill="#a78bfa" fill-opacity="0.92"/>
+<text x="894.0" y="569.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#a78bfa" text-anchor="start">42.1 MiB/s</text>
+<text x="632.0" y="591.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">png_out · RGB8 2048²</text>
+<rect x="818.0" y="581.0" width="63.6" height="13" rx="3" fill="#a78bfa" fill-opacity="0.92"/>
+<text x="887.6" y="591.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#a78bfa" text-anchor="start">36.9 MiB/s</text>
+<text x="632.0" y="613.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="400" fill="#c9d1d9" text-anchor="start">img_dec · JPEG SOF2 2048²</text>
+<rect x="818.0" y="603.0" width="53.7" height="13" rx="3" fill="#38bdf8" fill-opacity="0.92"/>
+<text x="877.7" y="613.0" font-family="ui-monospace, SFMono-Regular, 'SF Mono', Menlo, Consolas, monospace" font-size="9" font-weight="600" fill="#38bdf8" text-anchor="start">30.1 MiB/s</text>
 </g>
-<rect x="0.5" y="0.5" width="1199" height="639" rx="12" fill="none" stroke="#30363d" stroke-width="1"/>
+<rect x="0.5" y="0.5" width="1199" height="681" rx="12" fill="none" stroke="#30363d" stroke-width="1"/>
 </svg>

@@ -12,7 +12,7 @@
 
 | Binary Footprint | Runtime Deps | Cold-Start (`stanford-bunny`) | Formal Proof |
 | :---: | :---: | :---: | :---: |
-| **`1.69 MiB`** (`1,772,496` B)<br>**815× smaller** than Blender `1.3 GiB` | **`0 DT_NEEDED`**<br>No Blender, Mesa, glibc, or GPU | **`81.9 ms`** vs `722.7 ms`<br>**8.8× faster** than Cycles CPU 1spp (`v0.1`) | **7/7 crates AnTT `proved = True`**<br>`308 #[total]` · `0 axioms` · `AST ≡ VM` |
+| **`1.69 MiB`** (`1,772,496` B)<br>**815× smaller** than Blender `1.3 GiB` | **`0 DT_NEEDED`**<br>No Blender, Mesa, glibc, or GPU | **`119.8 ms`** vs `722.7 ms`<br>**6.0× faster** than Cycles CPU 1spp (`v1.1.0`) | **7/7 crates AnTT `proved = True`**<br>`308 #[total]` · `0 axioms` · `AST ≡ VM` |
 
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, `.blend` (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd), and **Binary FBX 7.1–7.7 (`.fbx`)** meshes — with packed or external PNG/JPEG/BMP/TGA/**Radiance `.hdr` (RGBE)** textures, PBR materials, `ALPHA_BLEND` transparency, RGBA8 transparent PNG output, orthographic & explicit camera framing, 4-view/6-view/turntable/UV-atlas layouts, per-object inspection/filtering, depth-buffer SSAO, and 11 built-in Shader DSL v0.2 presets — without installing Blender, Mesa, or GPU drivers.
 
@@ -79,54 +79,53 @@ All 7 crates, all 7 test suites (**113 unit tests**), and `//bench:crate_bench` 
 
 ## Benchmarks vs Headless Blender 3.6.23
 
-> Note: The Blender comparison tables below are the previously verified `v0.1`–`v0.3` baseline measurements on Linux `x86_64` (**AMD EPYC 7K62**, 32 vCPUs / 16 physical cores). Verified `v1.1.0` vs `v1.0.0` deltas are summarized right below and in [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
-
-Cold-start wall-clock time (process launch to PNG written on disk), **1 warmup + 3 timed runs (median reported)**:
+> All Blender comparison tables and charts below were measured with the **single proved `v1.1.0` static ELF (`1.69 MiB` / `1,772,496` B, `0 DT_NEEDED`)** on Linux `x86_64` (**AMD EPYC 7K62**, 32 vCPUs / 16 physical cores), **`1 warmup + 5 timed runs (median)`**. Full per-crate tables live in [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
 
 ![Cold-start render time comparison: ratshade vs Headless Blender 3.6.23 Cycles CPU](docs/images/bench_blender_compare.svg)
 
 ![Triangle scaling curve, v1.1.0 throughput gains, and standalone proved crate benchmarks](docs/images/bench_scaling_crates.svg)
 
-- **Binary footprint** (verified static PIE ELFs vs Blender `/usr/blender` = `1.3 GiB` / `1,444,908,738` B): `v1.1.0` = **`1.69 MiB` (`1,772,496` B, 815× smaller)**; `v1.0.0` = `1.34 MiB` (`1,404,928` B, 1,028×); `v0.3.0` = `926.4 KiB` (`948,592` B, 1,523×); `v0.2` = `677,832` B (2,132×); `v0.1` = `457,488` B (3,158×).
-- **`v1.1.0` vs `v1.0.0` measured runtime & throughput (`1w+7i` median, AMD EPYC 7K62 32c)**: `DamagedHelmet.glb` PBR `1200×900` (`-t 1`): `3,179.92 → 2,809.52 ms` (**-11.6%, 1.13×**), (`-t 0`): `798.70 → 757.73 ms` (**-5.1%, 1.05×**); `stanford-bunny` clay `1200×900` (`-t 1`): `423.04 → 384.49 ms` (**-9.1%, 1.10×**); `DamagedHelmet_52_zst.blend` PBR (`-t 0`): `825.00 → 787.96 ms` (**-4.5%, 1.05×**); `--serve-jsonl` (20× `bunny` clay `800×600`): `106.20 ms` median vs `119.23 ms` cold subprocess (**-10.4%, 1.12×**); `--batch --jobs 4` vs `--jobs 1` (4 real meshes `800×600`): `778.74 ms` vs `1,072.23 ms` (**-27.4%, 1.38×**). Max pixel delta vs `v1.0.0` across all 8 renders is `1/255` (1-ULP edge-stepping rounding).
-- **Blender mode note**: `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, so headless Blender comparisons use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, 800x600 RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR GLB).
-- **OBJ/PLY clay models** (measured on v0.1 `ratshade_o3`): `stanford-bunny.obj`, `nefertiti.obj`, `armadillo.obj`, and `xyzrgb_dragon.obj` from `alecjacobson/common-3d-test-models`, plus synthetic `torus_500k.ply` generated via `bench/gen_mesh.py`.
+- **Binary footprint** (verified static PIE ELFs vs Blender `/usr/blender` = `1.3 GiB` / `1,445,122,303` B): `v1.1.0` = **`1.69 MiB` (`1,772,496` B, 815× smaller)**; `v1.0.0` = `1.34 MiB` (`1,404,928` B, 1,028×); `v0.3.0` = `926.4 KiB` (`948,592` B, 1,523×); `v0.2` = `677,832` B (2,132×); `v0.1` = `457,488` B (3,158×).
+- **`v1.1.0` vs `v1.0.0` & new throughput modes** (same host, `1w+7r` median for `v1.0.0` vs `v1.1.0`, `1w+5r` for daemon/batch): `--batch --jobs 4` vs `--jobs 1` (4 OBJ meshes `800×600`): `661.90 → 309.66 ms` (**-53.2%, 2.14×**); `DamagedHelmet.glb` PBR `1200×900` (`-t 1`): `3,187.20 → 2,810.17 ms` (**-11.8%, 1.13×**), (`-t 0`): `793.59 → 760.21 ms` (**-4.2%, 1.04×**); `stanford-bunny` clay `1200×900` (`-t 1`): `422.04 → 382.64 ms` (**-9.3%, 1.10×**); `--serve-jsonl` (20× `bunny` clay `800×600`): **`2,379.88 → 2,162.65 ms`** total / **`118.46 → 107.83 ms`** per-call median (**-9.1%, 1.10×**); `DamagedHelmet_52_zst.blend` PBR `1200×900` (`-t 0`): `816.22 → 785.57 ms` (**-3.8%, 1.04×**); `torus_500k` clay `1200×900` (`-t 0`): `419.68 → 408.08 ms` (**-2.8%, 1.03×**).
+- **Standalone proved crate throughput (`//bench:crate_bench` `v1.1.0`, `442,928` B, `1w+5i`)**: `zstd_dec` BoomBox (4t) **`1,495.8 MiB/s`** (7.35 ms); `img_dec` BMP 1024² **`854.9 MiB/s`** (4.68 ms), TGA raw 1024² **`382.1 MiB/s`** (10.47 ms), PNG 800×600 **`263.7 MiB/s`** (6.94 ms), JPEG SOF0 2048² **`55.8 MiB/s`** (286.83 ms), HDR `StinsonBeach` 1024×512 **`46.8 MiB/s`** (42.72 ms), JPEG SOF2 2048² **`30.1 MiB/s`** (531.62 ms); `png_out` RGBA8 2048² **`42.1 MiB/s`** (380.39 ms), RGB8 2048² **`36.9 MiB/s`** (325.13 ms).
+- **Blender mode note**: `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, so headless Blender comparisons use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, 800×600 RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR `.glb`/`.blend`).
+- **OBJ/PLY clay models** (measured on `v1.1.0` `ratshade_o3`, render-only without `--stats-json` to match `1t`/Blender; with `--stats-json` full edge-sort topology diagnostics: `bunny` 164.6 ms, `nefertiti` 212.7 ms, `armadillo` 224.3 ms, `dragon` 477.9 ms, `torus_500k` 682.5 ms): `stanford-bunny.obj`, `nefertiti.obj`, `armadillo.obj`, and `xyzrgb_dragon.obj` from `alecjacobson/common-3d-test-models`, plus synthetic `torus_500k.ply` generated via `bench/gen_mesh.py`.
 
-| Model | File | Tris | `ratshade` clay 1t | `ratshade` clay auto | `ratshade` wire auto | `ratshade` 4-view (800x800) | Blender Cycles 1spp | Blender Cycles 4spp | Speedup vs 1spp |
+| Model | File | Tris | `ratshade` clay 1t | `ratshade` clay auto | `ratshade` wire auto | `ratshade` 4-view (800×800) | Blender Cycles 1spp | Blender Cycles 4spp | Speedup vs 1spp |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `stanford-bunny` | 2.3 MiB | 69,451 | 144.4 ms | **81.9 ms** | 80.1 ms | 214.0 ms | 722.7 ms | 741.0 ms | **8.8x** |
-| `nefertiti` | 3.5 MiB | 99,938 | 186.5 ms | **111.9 ms** | 110.5 ms | 276.8 ms | 754.0 ms | 775.6 ms | **6.7x** |
-| `armadillo` | 4.4 MiB | 99,976 | 190.4 ms | **114.7 ms** | 112.2 ms | 300.0 ms | 756.9 ms | 781.2 ms | **6.6x** |
-| `xyzrgb_dragon` | 11.3 MiB | 249,882 | 343.1 ms | **246.9 ms** | 245.0 ms | 618.3 ms | 944.9 ms | 964.4 ms | **3.8x** |
-| `torus_500k` | 11.0 MiB | 500,556 | 496.8 ms | **325.6 ms** | 320.5 ms | 914.7 ms | 1.18 s | 1.20 s | **3.6x** |
+| `stanford-bunny` | 2.3 MiB | 69,451 | 214.3 ms | **119.8 ms** | 92.2 ms | 294.4 ms | 722.7 ms | 743.3 ms | **6.0×** |
+| `nefertiti` | 3.5 MiB | 99,938 | 254.3 ms | **146.9 ms** | 121.8 ms | 354.5 ms | 755.7 ms | 778.6 ms | **5.1×** |
+| `armadillo` | 4.4 MiB | 99,976 | 247.9 ms | **147.5 ms** | 121.8 ms | 379.3 ms | 758.8 ms | 781.2 ms | **5.1×** |
+| `xyzrgb_dragon` | 11.3 MiB | 249,882 | 386.3 ms | **273.7 ms** | 246.8 ms | 690.0 ms | 947.2 ms | 965.6 ms | **3.5×** |
+| `torus_500k` | 11.0 MiB | 500,556 | 582.6 ms | **362.6 ms** | 338.8 ms | 1.19 s | 1.18 s | 1.20 s | **3.3×** |
 
-- **Khronos glTF 2.0 `.glb` PBR models** (measured on proved v0.2 `ratshade_o3`, `677,832` B, with parallel texture decoding): `BoxTextured`, `DamagedHelmet`, `Avocado`, and `BoomBox` from `KhronosGroup/glTF-Sample-Assets`.
+- **Khronos glTF 2.0 `.glb` PBR models** (measured on `v1.1.0` `ratshade_o3` with parallel texture decoding): `BoxTextured`, `DamagedHelmet`, `Avocado`, and `BoomBox` from `KhronosGroup/glTF-Sample-Assets`.
 
-| Model | File | Tris | Embedded Textures | `ratshade` pbr 1t | `ratshade` pbr auto | `ratshade` 4-view (800x800) | Blender Cycles 1spp | Blender Cycles 4spp | Speedup vs 1spp |
+| Model | File | Tris | Embedded Textures | `ratshade` pbr 1t | `ratshade` pbr auto | `ratshade` 4-view (800×800) | Blender Cycles 1spp | Blender Cycles 4spp | Speedup vs 1spp |
 | --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BoxTextured` | 5.8 KiB | 12 | 1× 256×256 PNG (indexed `ct=3`) | 751.1 ms | **93.6 ms** | 255.9 ms | 751.5 ms | 784.0 ms | **8.0x** |
-| `DamagedHelmet` | 3.6 MiB | 15,452 | 5× 2048×2048 JPEG (`SOF0` + `SOF2`) | 2.21 s | **653.4 ms** | 843.2 ms | 915.7 ms | 957.7 ms | **1.4x** |
-| `Avocado` | 7.8 MiB | 682 | 3× 2048×2048 PNG (RGB `ct=2`) | 999.6 ms | **252.1 ms** | 384.2 ms | 828.6 ms | 854.4 ms | **3.3x** |
-| `BoomBox` | 10.1 MiB | 6,036 | 4× 2048×2048 PNG (RGB `ct=2`) | 1.08 s | **302.6 ms** | 437.2 ms | 875.8 ms | 910.9 ms | **2.9x** |
+| `BoxTextured` | 5.8 KiB | 12 | 1× 256×256 PNG (indexed `ct=3`) | 873.9 ms | **136.0 ms** | 289.6 ms | 751.1 ms | 785.3 ms | **5.5×** |
+| `DamagedHelmet` | 3.6 MiB | 15,452 | 5× 2048×2048 JPEG (`SOF0` + `SOF2`) | 2.17 s | **673.7 ms** | 856.6 ms | 921.2 ms | 958.3 ms | **1.4×** |
+| `Avocado` | 7.7 MiB | 682 | 3× 2048×2048 PNG (RGB `ct=2`) | 869.1 ms | **278.8 ms** | 404.7 ms | 831.5 ms | 855.2 ms | **3.0×** |
+| `BoomBox` | 10.1 MiB | 6,036 | 4× 2048×2048 PNG (RGB `ct=2`) | 1.04 s | **320.1 ms** | 476.5 ms | 873.8 ms | 910.2 ms | **2.7×** |
 
-> Parallelizing `img_dec` across `--threads` via `std::thread::join` cut `DamagedHelmet` cold-start from **1.71 s → 653.4 ms** (**2.6x faster**), `Avocado` from **513.9 → 252.1 ms**, and `BoomBox` from **650.5 → 302.6 ms** — beating Blender Cycles 1spp on all 4 models. At high resolution with `--ssaa 2` (`1600×1200`, 3200×2400 internal samples): `BoxTextured` **963.9 ms**, `Avocado` **1.05 s**, `BoomBox` **1.08 s**, `DamagedHelmet` **1.34 s** (`wireframe` **835.0 ms**), and `DamagedHelmet` `2048×2048 --views 4 --ssaa 2` **4.12 s**.
+> Parallelizing `img_dec` across `--threads` via `std::thread::join` speeds up `DamagedHelmet` `pbr` from **2.17 s → 673.7 ms** (**3.2×**), `Avocado` from **869.1 → 278.8 ms**, and `BoomBox` from **1.04 s → 320.1 ms** — beating Blender Cycles 1spp on all 4 models. At high resolution with `--ssaa 2` (`1600×1200`, `1w+3r` median): `BoxTextured` **1.05 s**, `Avocado` **903.6 ms**, `BoomBox` **1.06 s**, `DamagedHelmet` **1.41 s** (`wireframe` **812.3 ms**), and `DamagedHelmet` `2048×2048 --views 4 --ssaa 2` **3.55 s**.
 
-- **Blender `.blend` files (3.6.23 / 4.5.5 LTS / 5.2.6 LTS)** (measured on proved v0.3 `ratshade_o3`, `932,232` B prior to `ShaderNodeGroup` / RG-normal extension, auto `--up z` and `--shader pbr`, `800×600` cold-start):
+- **Blender `.blend` files (3.6.23 / 4.5.5 LTS / 5.2.6 LTS)** (measured on `v1.1.0` `ratshade_o3`, auto `--up z` and `--shader pbr`, `800×600` cold-start):
 
 | Model | File | Format | `ratshade` 1t | `ratshade` auto | Blender 3.6 Cycles 1spp | Speedup vs 1spp |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `DamagedHelmet_36_raw` | 5.50 MiB | 3.6 uncompressed | 2.22 s | **658.6 ms** | 766.5 ms | **1.16x** |
-| `DamagedHelmet_36_zst` | 3.56 MiB | 3.6 seekable Zstd | 2.24 s | **665.6 ms** | 773.3 ms | **1.16x** |
-| `DamagedHelmet_36_gz` | 3.56 MiB | 3.6 Gzip | 2.33 s | **766.9 ms** | — | — |
-| `DamagedHelmet_45_zst` | 3.52 MiB | 4.5 seekable Zstd | 2.23 s | **671.0 ms** | — | — |
-| `DamagedHelmet_52_raw` | 5.07 MiB | 5.2 `LargeBHead8` raw | 2.22 s | **663.9 ms** | — | — |
-| `DamagedHelmet_52_zst` | 3.52 MiB | 5.2 `LargeBHead8` Zstd | 2.23 s | **669.1 ms** | — | — |
-| `BoomBox_52_zst` | 10.18 MiB | 5.2 `LargeBHead8` Zstd | 1.11 s | **324.5 ms** | — | — |
-| `BoxTextured_36_ext` | 0.08 MiB | 3.6 Zstd + `//textures/` | 763.3 ms | **102.4 ms** | 617.1 ms | **6.03x** |
-| `BoxTextured_52_ext` | 0.09 MiB | 5.2 Zstd + `//textures/` | 768.7 ms | **108.5 ms** | — | — |
-| `complex_52` | 0.57 MiB | 5.2 dual parented | 284.5 ms | **68.5 ms** | — | — |
+| `DamagedHelmet_36_raw` | 5.50 MiB | 3.6 uncompressed | 2.18 s | **688.1 ms** | 749.4 ms | **1.09×** |
+| `DamagedHelmet_36_zst` | 3.56 MiB | 3.6 seekable Zstd | 2.19 s | **699.3 ms** | 749.7 ms | **1.07×** |
+| `DamagedHelmet_36_gz` | 3.56 MiB | 3.6 Gzip | 2.28 s | **795.5 ms** | — | — |
+| `DamagedHelmet_45_zst` | 3.52 MiB | 4.5 seekable Zstd | 2.19 s | **701.6 ms** | — | — |
+| `DamagedHelmet_52_raw` | 5.07 MiB | 5.2 `LargeBHead8` raw | 2.17 s | **691.4 ms** | — | — |
+| `DamagedHelmet_52_zst` | 3.52 MiB | 5.2 `LargeBHead8` Zstd | 2.19 s | **701.2 ms** | — | — |
+| `BoomBox_52_zst` | 10.18 MiB | 5.2 `LargeBHead8` Zstd | 1.06 s | **342.8 ms** | — | — |
+| `BoxTextured_36_ext` | 0.08 MiB | 3.6 Zstd + `//textures/` | 870.7 ms | **134.6 ms** | 611.3 ms | **4.54×** |
+| `BoxTextured_52_ext` | 0.09 MiB | 5.2 Zstd + `//textures/` | 869.9 ms | **137.9 ms** | — | — |
+| `complex_52` | 0.57 MiB | 5.2 dual parented | 229.0 ms | **80.2 ms** | — | — |
 
-> Seekable parallel Zstd adds only **5–7 ms** over uncompressed `.blend` reads. Rendered `DamagedHelmet_36_{raw,zst,gz}` PNGs are SHA-256 identical, and `DamagedHelmet_{45_zst,52_raw,52_zst}` PNGs are SHA-256 identical. At HD `1600×1200 --ssaa 2`: `DamagedHelmet_52_zst` **1.38 s**, `BoomBox_52_zst` **1.14 s**, `BoxTextured_52_ext` **972 ms**, `complex_52` **607 ms**, and `DamagedHelmet_52_zst` `2048×2048 --views 4 --ssaa 2` **4.22 s**.
+> Seekable parallel Zstd adds only **9.8–11.2 ms** over uncompressed `.blend` reads. Rendered `DamagedHelmet_36_{raw,zst,gz}` PNGs are SHA-256 identical, and `DamagedHelmet_{45_zst,52_raw,52_zst}` PNGs are SHA-256 identical. At HD `1600×1200 --ssaa 2` (`1w+3r` median): `DamagedHelmet_52_zst` **1.47 s**, `BoomBox_52_zst` **1.09 s**, `BoxTextured_52_ext` **1.12 s**, `complex_52` **444.8 ms**, and `DamagedHelmet_52_zst` `2048×2048 --views 4 --ssaa 2` **3.60 s**.
 
 Reproduce the benchmark:
 
