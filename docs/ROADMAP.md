@@ -23,11 +23,7 @@
 - Principled BSDF, `Emission`, `MixShader`, `ShaderNodeGroup` (`NT\0\0`), `VectorMath`, `CombineColor`, `SeparateColor`/`SeparateRGB`, `NormalMap`, `Mix`/`MixRGB`, and glTF `Occlusion` node graphs (including RG-Normal + B-Roughness packed maps), packed + unpacked external (`//...`) textures, and automatic `--up z --shader pbr`.
 - Published GitHub Release `v0.3.0`: **926.4 KiB (948,592 B)** static-PIE `x86_64-linux` ELF with zero `DT_NEEDED` (**1,523× smaller** than headless Blender 3.6.23).
 
----
-
-## Planned Milestones
-
-### v0.4 (Completed locally, verified) — Output Compression, Rendering Quality & Format Polish
+### v0.4.0 — Output Compression, Rendering Quality & Format Polish
 - **PNG output compression (`crates/png_out`)**:
   - Adaptive PNG scanline filtering (`None` / `Sub` / `Up` / `Paeth`, `bpp = 3`) choosing minimum sum-of-absolute-differences per row.
   - LZ77 (32 KiB hash table, bounded chain) + Fixed-Huffman DEFLATE (`BFINAL=1`, `BTYPE=01`) with automatic fallback to stored DEFLATE when smaller.
@@ -44,6 +40,10 @@
   - Unpacked `.gltf` loader with multiple `buffers[]`, external relative `.bin` files, `data:...;base64,` URIs, and external relative texture files (parallel decode).
   - `.blend` `--use-blend-camera` (`Scene.camera` active camera transform, sensor fit, FOV, clipping planes), Collection Instance (`dup_group` + `dupli_ofs`), and common shader nodes (`ShaderNodeMapping`, `ShaderNodeHueSaturation`, `ShaderNodeBrightContrast`, `ShaderNodeValToRGB`).
 - **Verification**: All 7 crates `proved = True`, 62/62 tests passing, `ratshade_o3` = `1,120,304` B (1.07 MiB) static-PIE ELF with zero `DT_NEEDED`.
+
+---
+
+## Planned Milestones
 
 ### v0.5 — CI Quality Gate, Visual Diff & AI Agent Integration
 - **Enhanced `--stats-json` & CI gate**: connected components/islands, flipped-normal checks, UV bounds/missing ratio, texture inventory/missing refs, and `--fail-on <rule>` exit codes.
