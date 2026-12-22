@@ -1,0 +1,745 @@
+//! Batch JSON manifest parser and JSONL runner for `ratshade --batch`.
+
+use std::io::Write;
+
+use crate::args::{
+    self, BatchOptions, CliOptions, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_WIDTH, ViewMode,
+};
+use crate::execute_render_job;
+use crate::gate::{GateRule, parse_gate_rules};
+use crate::stats_json::{format_string_array, json_escape_str};
+use mesh_io::{JsonDoc, JsonVal, ParseError, parse_json};
+use rasterizer::UpAxis;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BatchOutcome {
+    AllOk,
+    GateFailed,
+    HasErrors,
+}
+
+pub(crate) struct ParsedBatchJob {
+    pub id: Option<String>,
+    pub opts: CliOptions,
+}
+
+pub(crate) struct BatchJobError {
+    pub id: Option<String>,
+    pub input: Option<String>,
+    pub out: Option<String>,
+    pub message: String,
+}
+
+struct BatchDefaults {
+    out: Option<String>,
+    shader: Option<String>,
+    width: Option<usize>,
+    height: Option<usize>,
+    views: Option<ViewMode>,
+    up_axis: Option<UpAxis>,
+    ssaa: Option<usize>,
+    yaw_deg: Option<f32>,
+    pitch_deg: Option<f32>,
+    fov_y_deg: Option<f32>,
+    use_blend_camera: Option<bool>,
+    ssao: Option<f32>,
+    no_ssao: Option<bool>,
+    stats_json_path: Option<String>,
+    stats_only: Option<bool>,
+    fail_on: Option<Vec<GateRule>>,
+}
+
+impl BatchDefaults {
+    fn empty() -> BatchDefaults {
+        BatchDefaults {
+            out: None,
+            shader: None,
+            width: None,
+            height: None,
+            views: None,
+            up_axis: None,
+            ssaa: None,
+            yaw_deg: None,
+            pitch_deg: None,
+            fov_y_deg: None,
+            use_blend_camera: None,
+            ssao: None,
+            no_ssao: None,
+            stats_json_path: None,
+            stats_only: None,
+            fail_on: None,
+        }
+    }
+}
+
+fn clone_rules(src: &[GateRule]) -> Vec<GateRule> {
+    let mut out: Vec<GateRule> = Vec::with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(src[i]);
+        i += 1;
+    }
+    out
+}
+
+fn clone_opt_string(opt: &Option<String>) -> Option<String> {
+    match opt {
+        Some(s) => Some(String::from(s.as_str())),
+        None => None,
+    }
+}
+
+fn read_json_string(doc: &JsonDoc, id: usize, field: &str) -> Result<String, String> {
+    let raw = match doc.as_str_unescaped(id) {
+        Some(b) => b,
+        None => return Err(format!("field '{field}' must be a valid JSON string")),
+    };
+    match std::str::from_utf8(raw.as_slice()) {
+        Ok(s) => Ok(String::from(s)),
+        Err(_) => Err(format!("field '{field}' is not valid UTF-8")),
+    }
+}
+
+fn read_json_views(doc: &JsonDoc, id: usize) -> Result<ViewMode, String> {
+    match doc.val(id) {
+        Some(JsonVal::Num(_)) => match doc.as_usize(id) {
+            Some(1) => Ok(ViewMode::Single),
+            Some(4) => Ok(ViewMode::FourView),
+            _ => Err(String::from("field 'views' must be 1 or 4")),
+        },
+        Some(JsonVal::Str(_, _)) => {
+            let s = read_json_string(doc, id, "views")?;
+            match s.as_str() {
+                "1" => Ok(ViewMode::Single),
+                "4" => Ok(ViewMode::FourView),
+                _ => Err(format!("invalid 'views' value '{s}': expected '1' or '4'")),
+            }
+        }
+        _ => Err(String::from("field 'views' must be 1, 4, '1', or '4'")),
+    }
+}
+
+fn read_json_ssaa(doc: &JsonDoc, id: usize) -> Result<usize, String> {
+    match doc.as_usize(id) {
+        Some(1) => Ok(1),
+        Some(2) => Ok(2),
+        _ => Err(String::from("field 'ssaa' must be integer 1 or 2")),
+    }
+}
+
+fn read_json_bool(doc: &JsonDoc, id: usize, field: &str) -> Result<bool, String> {
+    match doc.as_bool(id) {
+        Some(b) => Ok(b),
+        None => Err(format!("field '{field}' must be a boolean")),
+    }
+}
+
+fn read_json_f32(doc: &JsonDoc, id: usize, field: &str) -> Result<f32, String> {
+    match doc.as_f32(id) {
+        Some(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("field '{field}' must be a finite number")),
+    }
+}
+
+fn read_json_fail_on(doc: &JsonDoc, id: usize) -> Result<Vec<GateRule>, String> {
+    match doc.val(id) {
+        Some(JsonVal::Str(_, _)) => {
+            let spec = read_json_string(doc, id, "fail_on")?;
+            parse_gate_rules(spec.as_str())
+        }
+        Some(JsonVal::Arr(_, _)) => {
+            let len = doc.arr_len(id);
+            let mut rules: Vec<GateRule> = Vec::new();
+            let mut i: usize = 0;
+            while i < len {
+                let elem = match doc.arr_get(id, i) {
+                    Some(e) => e,
+                    None => return Err(String::from("invalid 'fail_on' array entry")),
+                };
+                let spec = read_json_string(doc, elem, "fail_on[]")?;
+                let parsed = parse_gate_rules(spec.as_str())?;
+                let mut r: usize = 0;
+                while r < parsed.len() {
+                    rules.push(parsed[r]);
+                    r += 1;
+                }
+                i += 1;
+            }
+            Ok(rules)
+        }
+        _ => Err(String::from(
+            "field 'fail_on' must be a rule string or array of rule strings",
+        )),
+    }
+}
+
+fn parse_defaults_object(doc: &JsonDoc, obj_id: usize) -> Result<BatchDefaults, String> {
+    match doc.val(obj_id) {
+        Some(JsonVal::Obj(_, _)) => {}
+        _ => return Err(String::from("manifest 'defaults' must be a JSON object")),
+    }
+    let mut d = BatchDefaults::empty();
+    if let Some(v) = doc.obj_get(obj_id, b"out") {
+        let s = read_json_string(doc, v, "defaults.out")?;
+        if s.is_empty() {
+            return Err(String::from("field 'defaults.out' must not be empty"));
+        }
+        d.out = Some(s);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"shader") {
+        let s = read_json_string(doc, v, "defaults.shader")?;
+        if s.is_empty() {
+            return Err(String::from("field 'defaults.shader' must not be empty"));
+        }
+        d.shader = Some(s);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"size") {
+        let s = read_json_string(doc, v, "defaults.size")?;
+        let dims = args::parse_size(s.as_str())?;
+        d.width = Some(dims.0);
+        d.height = Some(dims.1);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"views") {
+        d.views = Some(read_json_views(doc, v)?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"up") {
+        let s = read_json_string(doc, v, "defaults.up")?;
+        d.up_axis = Some(args::parse_up_axis(s.as_str())?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"ssaa") {
+        d.ssaa = Some(read_json_ssaa(doc, v)?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"yaw") {
+        d.yaw_deg = Some(read_json_f32(doc, v, "defaults.yaw")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"pitch") {
+        d.pitch_deg = Some(read_json_f32(doc, v, "defaults.pitch")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"fov") {
+        let fov = read_json_f32(doc, v, "defaults.fov")?;
+        if !(fov > 1.0 && fov < 179.0) {
+            return Err(format!(
+                "invalid 'defaults.fov' value {fov}: expected degrees strictly between 1 and 179"
+            ));
+        }
+        d.fov_y_deg = Some(fov);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"use_blend_camera") {
+        d.use_blend_camera = Some(read_json_bool(doc, v, "defaults.use_blend_camera")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"ssao") {
+        let s = read_json_f32(doc, v, "defaults.ssao")?;
+        if !(s >= 0.0 && s <= 1.0) {
+            return Err(format!(
+                "invalid 'defaults.ssao' value {s}: expected finite value in 0..=1"
+            ));
+        }
+        d.ssao = Some(s);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"no_ssao") {
+        d.no_ssao = Some(read_json_bool(doc, v, "defaults.no_ssao")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"stats_json") {
+        let s = read_json_string(doc, v, "defaults.stats_json")?;
+        if s.is_empty() {
+            return Err(String::from("field 'defaults.stats_json' must not be empty"));
+        }
+        if s.as_str() == "-" {
+            return Err(String::from(
+                "field 'defaults.stats_json' cannot be '-' in batch mode (stdout is reserved for JSONL)",
+            ));
+        }
+        d.stats_json_path = Some(s);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"stats_only") {
+        d.stats_only = Some(read_json_bool(doc, v, "defaults.stats_only")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"fail_on") {
+        d.fail_on = Some(read_json_fail_on(doc, v)?);
+    }
+    Ok(d)
+}
+
+fn job_err(
+    id: Option<String>,
+    input: Option<String>,
+    out: Option<String>,
+    message: String,
+) -> Result<ParsedBatchJob, BatchJobError> {
+    Err(BatchJobError {
+        id,
+        input,
+        out,
+        message,
+    })
+}
+
+fn parse_job_object(
+    doc: &JsonDoc,
+    obj_id: usize,
+    defaults: &BatchDefaults,
+) -> Result<ParsedBatchJob, BatchJobError> {
+    match doc.val(obj_id) {
+        Some(JsonVal::Obj(_, _)) => {}
+        _ => {
+            return job_err(
+                None,
+                None,
+                None,
+                String::from("batch job entry must be a JSON object"),
+            );
+        }
+    }
+
+    let id = match doc.obj_get(obj_id, b"id") {
+        Some(v) => match read_json_string(doc, v, "id") {
+            Ok(s) => Some(s),
+            Err(e) => return job_err(None, None, None, e),
+        },
+        None => None,
+    };
+
+    let input = match doc.obj_get(obj_id, b"input") {
+        Some(v) => match read_json_string(doc, v, "input") {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                return job_err(id, None, None, String::from("field 'input' must not be empty"));
+            }
+            Err(e) => return job_err(id, None, None, e),
+        },
+        None => {
+            return job_err(id, None, None, String::from("missing required field 'input'"));
+        }
+    };
+
+    let out_path = match doc.obj_get(obj_id, b"out") {
+        Some(v) => match read_json_string(doc, v, "out") {
+            Ok(s) if !s.is_empty() => s,
+            Ok(_) => {
+                return job_err(
+                    id,
+                    Some(input),
+                    None,
+                    String::from("field 'out' must not be empty"),
+                );
+            }
+            Err(e) => return job_err(id, Some(input), None, e),
+        },
+        None => match defaults.out {
+            Some(ref s) => String::from(s.as_str()),
+            None => String::from(DEFAULT_OUT),
+        },
+    };
+
+    let shader = match doc.obj_get(obj_id, b"shader") {
+        Some(v) => match read_json_string(doc, v, "shader") {
+            Ok(s) if !s.is_empty() => Some(s),
+            Ok(_) => {
+                return job_err(
+                    id,
+                    Some(input),
+                    Some(out_path),
+                    String::from("field 'shader' must not be empty"),
+                );
+            }
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => clone_opt_string(&defaults.shader),
+    };
+
+    let (width, height) = match doc.obj_get(obj_id, b"size") {
+        Some(v) => {
+            let s = match read_json_string(doc, v, "size") {
+                Ok(s) => s,
+                Err(e) => return job_err(id, Some(input), Some(out_path), e),
+            };
+            match args::parse_size(s.as_str()) {
+                Ok(dims) => dims,
+                Err(e) => return job_err(id, Some(input), Some(out_path), e),
+            }
+        }
+        None => (
+            defaults.width.unwrap_or(DEFAULT_WIDTH),
+            defaults.height.unwrap_or(DEFAULT_HEIGHT),
+        ),
+    };
+
+    let views = match doc.obj_get(obj_id, b"views") {
+        Some(v) => match read_json_views(doc, v) {
+            Ok(vm) => vm,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.views.unwrap_or(ViewMode::Single),
+    };
+
+    let up_axis = match doc.obj_get(obj_id, b"up") {
+        Some(v) => {
+            let s = match read_json_string(doc, v, "up") {
+                Ok(s) => s,
+                Err(e) => return job_err(id, Some(input), Some(out_path), e),
+            };
+            match args::parse_up_axis(s.as_str()) {
+                Ok(u) => Some(u),
+                Err(e) => return job_err(id, Some(input), Some(out_path), e),
+            }
+        }
+        None => defaults.up_axis,
+    };
+
+    let ssaa = match doc.obj_get(obj_id, b"ssaa") {
+        Some(v) => match read_json_ssaa(doc, v) {
+            Ok(s) => s,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.ssaa.unwrap_or(1),
+    };
+
+    let yaw_deg = match doc.obj_get(obj_id, b"yaw") {
+        Some(v) => match read_json_f32(doc, v, "yaw") {
+            Ok(x) => Some(x),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.yaw_deg,
+    };
+
+    let pitch_deg = match doc.obj_get(obj_id, b"pitch") {
+        Some(v) => match read_json_f32(doc, v, "pitch") {
+            Ok(x) => Some(x),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.pitch_deg,
+    };
+
+    let fov_y_deg = match doc.obj_get(obj_id, b"fov") {
+        Some(v) => match read_json_f32(doc, v, "fov") {
+            Ok(fov) if fov > 1.0 && fov < 179.0 => Some(fov),
+            Ok(fov) => {
+                return job_err(
+                    id,
+                    Some(input),
+                    Some(out_path),
+                    format!(
+                        "invalid 'fov' value {fov}: expected degrees strictly between 1 and 179"
+                    ),
+                );
+            }
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.fov_y_deg,
+    };
+
+    let use_blend_camera = match doc.obj_get(obj_id, b"use_blend_camera") {
+        Some(v) => match read_json_bool(doc, v, "use_blend_camera") {
+            Ok(b) => b,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.use_blend_camera.unwrap_or(false),
+    };
+
+    let ssao = match doc.obj_get(obj_id, b"ssao") {
+        Some(v) => match read_json_f32(doc, v, "ssao") {
+            Ok(s) if s >= 0.0 && s <= 1.0 => Some(s),
+            Ok(s) => {
+                return job_err(
+                    id,
+                    Some(input),
+                    Some(out_path),
+                    format!("invalid 'ssao' value {s}: expected finite value in 0..=1"),
+                );
+            }
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.ssao,
+    };
+
+    let no_ssao = match doc.obj_get(obj_id, b"no_ssao") {
+        Some(v) => match read_json_bool(doc, v, "no_ssao") {
+            Ok(b) => b,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.no_ssao.unwrap_or(false),
+    };
+
+    let stats_json_path = match doc.obj_get(obj_id, b"stats_json") {
+        Some(v) => match read_json_string(doc, v, "stats_json") {
+            Ok(s) if s.is_empty() => {
+                return job_err(
+                    id,
+                    Some(input),
+                    Some(out_path),
+                    String::from("field 'stats_json' must not be empty"),
+                );
+            }
+            Ok(s) if s.as_str() == "-" => {
+                return job_err(
+                    id,
+                    Some(input),
+                    Some(out_path),
+                    String::from(
+                        "field 'stats_json' cannot be '-' in batch mode (stdout is reserved for JSONL)",
+                    ),
+                );
+            }
+            Ok(s) => Some(s),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => clone_opt_string(&defaults.stats_json_path),
+    };
+
+    let stats_only = match doc.obj_get(obj_id, b"stats_only") {
+        Some(v) => match read_json_bool(doc, v, "stats_only") {
+            Ok(b) => b,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.stats_only.unwrap_or(false),
+    };
+
+    if !stats_only && out_path.as_str() == "-" {
+        return job_err(
+            id,
+            Some(input),
+            Some(out_path),
+            String::from(
+                "field 'out' cannot be '-' in batch mode (stdout is reserved for JSONL)",
+            ),
+        );
+    }
+
+    let fail_on = match doc.obj_get(obj_id, b"fail_on") {
+        Some(v) => match read_json_fail_on(doc, v) {
+            Ok(rules) => rules,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => match defaults.fail_on {
+            Some(ref rules) => clone_rules(rules.as_slice()),
+            None => Vec::new(),
+        },
+    };
+
+    Ok(ParsedBatchJob {
+        id,
+        opts: CliOptions {
+            input,
+            out_path,
+            shader,
+            width,
+            height,
+            views,
+            up_axis,
+            ssaa,
+            threads: 0,
+            yaw_deg,
+            pitch_deg,
+            fov_y_deg,
+            stats_json_path,
+            use_blend_camera,
+            ssao,
+            no_ssao,
+            stats_only,
+            fail_on,
+        },
+    })
+}
+
+fn parse_error_label(err: ParseError) -> &'static str {
+    match err {
+        ParseError::EmptyInput => "empty manifest JSON",
+        ParseError::UnsupportedFormat => "unsupported manifest format",
+        ParseError::InvalidHeader => "invalid manifest JSON",
+        ParseError::MalformedData => "malformed manifest JSON",
+    }
+}
+
+/// Parses a batch manifest JSON (either `[...]` or `{"defaults": {...}, "jobs": [...]}`).
+pub(crate) fn parse_manifest(
+    bytes: &[u8],
+) -> Result<Vec<Result<ParsedBatchJob, BatchJobError>>, String> {
+    let doc = match parse_json(bytes) {
+        Ok(d) => d,
+        Err(e) => return Err(String::from(parse_error_label(e))),
+    };
+
+    let (defaults, jobs_id) = match doc.val(doc.root) {
+        Some(JsonVal::Arr(_, _)) => (BatchDefaults::empty(), doc.root),
+        Some(JsonVal::Obj(_, _)) => {
+            let defaults = match doc.obj_get(doc.root, b"defaults") {
+                Some(def_id) => parse_defaults_object(&doc, def_id)?,
+                None => BatchDefaults::empty(),
+            };
+            let jobs_id = match doc.obj_get(doc.root, b"jobs") {
+                Some(j_id) => match doc.val(j_id) {
+                    Some(JsonVal::Arr(_, _)) => j_id,
+                    _ => return Err(String::from("manifest 'jobs' must be a JSON array")),
+                },
+                None => return Err(String::from("manifest object missing required 'jobs' array")),
+            };
+            (defaults, jobs_id)
+        }
+        _ => {
+            return Err(String::from(
+                "manifest root must be a JSON array or an object with a 'jobs' array",
+            ));
+        }
+    };
+
+    let count = doc.arr_len(jobs_id);
+    let mut out: Vec<Result<ParsedBatchJob, BatchJobError>> = Vec::with_capacity(count);
+    let mut i: usize = 0;
+    while i < count {
+        match doc.arr_get(jobs_id, i) {
+            Some(job_id) => out.push(parse_job_object(&doc, job_id, &defaults)),
+            None => out.push(job_err(
+                None,
+                None,
+                None,
+                String::from("invalid job array slot"),
+            )),
+        }
+        i += 1;
+    }
+    Ok(out)
+}
+
+fn format_opt_json_str(opt: &Option<String>) -> String {
+    match opt {
+        Some(s) => format!("\"{}\"", json_escape_str(s.as_str())),
+        None => String::from("null"),
+    }
+}
+
+fn format_job_jsonl(
+    id: &Option<String>,
+    index: usize,
+    status: &str,
+    input: &Option<String>,
+    out: &Option<String>,
+    vertices: usize,
+    triangles: usize,
+    png_bytes: usize,
+    violations: &[String],
+    error: &Option<String>,
+) -> String {
+    let id_json = format_opt_json_str(id);
+    let input_json = format_opt_json_str(input);
+    let out_json = format_opt_json_str(out);
+    let viol_json = format_string_array(violations);
+    let err_json = format_opt_json_str(error);
+    format!(
+        "{{\"id\":{id_json},\"index\":{index},\"status\":\"{status}\",\"input\":{input_json},\"out\":{out_json},\"vertices\":{vertices},\"triangles\":{triangles},\"png_bytes\":{png_bytes},\"violations\":{viol_json},\"error\":{err_json}}}\n"
+    )
+}
+
+fn emit_jsonl_line(line: &str) -> Result<(), String> {
+    let mut stdout = std::io::stdout();
+    if let Err(e) = stdout.write_all(line.as_bytes()) {
+        return Err(format!("failed to write batch JSONL to stdout: {e}"));
+    }
+    if let Err(e) = stdout.flush() {
+        return Err(format!("failed to flush batch JSONL stdout: {e}"));
+    }
+    Ok(())
+}
+
+/// Executes all jobs in a batch manifest, emitting and flushing one JSONL line per job plus a summary line.
+pub fn run_batch(opts: &BatchOptions) -> Result<BatchOutcome, String> {
+    let manifest_bytes = match std::fs::read(opts.manifest_path.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            return Err(format!(
+                "failed to read batch manifest '{}': {e}",
+                opts.manifest_path
+            ));
+        }
+    };
+    let jobs = parse_manifest(manifest_bytes.as_slice())?;
+    let resolved_threads = args::resolve_threads(opts.threads);
+
+    let total = jobs.len();
+    let mut ok_count: usize = 0;
+    let mut gate_failed_count: usize = 0;
+    let mut err_count: usize = 0;
+    let mut i: usize = 0;
+    while i < total {
+        match &jobs[i] {
+            Err(je) => {
+                err_count += 1;
+                let line = format_job_jsonl(
+                    &je.id,
+                    i,
+                    "error",
+                    &je.input,
+                    &je.out,
+                    0,
+                    0,
+                    0,
+                    &[],
+                    &Some(String::from(je.message.as_str())),
+                );
+                emit_jsonl_line(line.as_str())?;
+            }
+            Ok(job) => {
+                let job_threads = resolved_threads;
+                let input_opt = Some(String::from(job.opts.input.as_str()));
+                let out_opt = if job.opts.stats_only {
+                    None
+                } else {
+                    Some(String::from(job.opts.out_path.as_str()))
+                };
+                match execute_render_job(&job.opts, job_threads, false) {
+                    Ok((report, gate_passed)) => {
+                        let status = if gate_passed {
+                            ok_count += 1;
+                            "ok"
+                        } else {
+                            gate_failed_count += 1;
+                            "gate_failed"
+                        };
+                        let line = format_job_jsonl(
+                            &job.id,
+                            i,
+                            status,
+                            &input_opt,
+                            &out_opt,
+                            report.vertices,
+                            report.triangles,
+                            report.png_bytes,
+                            report.violations.as_slice(),
+                            &None,
+                        );
+                        emit_jsonl_line(line.as_str())?;
+                    }
+                    Err(msg) => {
+                        err_count += 1;
+                        let line = format_job_jsonl(
+                            &job.id,
+                            i,
+                            "error",
+                            &input_opt,
+                            &out_opt,
+                            0,
+                            0,
+                            0,
+                            &[],
+                            &Some(msg),
+                        );
+                        emit_jsonl_line(line.as_str())?;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let summary = format!(
+        "{{\"summary\":true,\"total\":{total},\"ok\":{ok_count},\"gate_failed\":{gate_failed_count},\"error\":{err_count}}}\n"
+    );
+    emit_jsonl_line(summary.as_str())?;
+
+    if err_count > 0 {
+        Ok(BatchOutcome::HasErrors)
+    } else if gate_failed_count > 0 {
+        Ok(BatchOutcome::GateFailed)
+    } else {
+        Ok(BatchOutcome::AllOk)
+    }
+}

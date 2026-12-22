@@ -3,6 +3,8 @@
 #![dialect(Rust)]
 
 mod args;
+mod batch;
+mod gate;
 mod presets;
 mod stats_json;
 
@@ -11,11 +13,12 @@ mod tests;
 
 use std::io::Write;
 
-use args::CliAction;
+use args::{CliAction, CliOptions, DiffOptions};
+use batch::BatchOutcome;
 use mesh_io::{Mesh, ParseError};
 use png_out::EncodeError;
 use rasterizer::RenderConfig;
-use shader_dsl::CompileError;
+use shader_dsl::{CompileError, Program};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MeshFormat {
@@ -25,6 +28,19 @@ pub(crate) enum MeshFormat {
     Glb,
     Gltf,
     Blend,
+}
+
+pub(crate) struct JobReport {
+    pub vertices: usize,
+    pub triangles: usize,
+    pub png_bytes: usize,
+    pub violations: Vec<String>,
+}
+
+enum ExitOutcome {
+    Ok,
+    GateFailed,
+    Err(String),
 }
 
 fn has_ext_ignore_ascii_case(path: &str, ext: &str) -> bool {
@@ -160,6 +176,10 @@ pub(crate) fn detect_format(path: &str, bytes: &[u8]) -> MeshFormat {
     }
 }
 
+fn is_pbr_format(fmt: MeshFormat) -> bool {
+    fmt == MeshFormat::Glb || fmt == MeshFormat::Gltf || fmt == MeshFormat::Blend
+}
+
 fn parent_dir(path: &str) -> Option<&str> {
     let pb = path.as_bytes();
     let mut i = pb.len();
@@ -241,6 +261,67 @@ fn parse_mesh(
     }
 }
 
+fn load_shader_program(shader_name: &str) -> Result<Program, String> {
+    let owned_shader: Vec<u8>;
+    let shader_src: &[u8] = match presets::lookup_preset(shader_name) {
+        Some(preset) => preset,
+        None => {
+            owned_shader = match std::fs::read(shader_name) {
+                Ok(b) => b,
+                Err(e) => return Err(format!("failed to read shader '{shader_name}': {e}")),
+            };
+            owned_shader.as_slice()
+        }
+    };
+    match shader_dsl::parse_and_compile(shader_src) {
+        Ok(p) => Ok(p),
+        Err(err) => Err(format!(
+            "failed to compile shader '{shader_name}': {}",
+            compile_error_msg(err)
+        )),
+    }
+}
+
+fn encode_and_write_png(
+    fb: &rasterizer::Framebuffer,
+    out_path: &str,
+    label: &str,
+) -> Result<usize, String> {
+    if fb.width == 0
+        || fb.height == 0
+        || fb.width > (u32::MAX as usize)
+        || fb.height > (u32::MAX as usize)
+    {
+        return Err(format!(
+            "renderer returned invalid dimensions: {}x{}",
+            fb.width, fb.height
+        ));
+    }
+    let png = match png_out::encode_rgb_png(fb.width as u32, fb.height as u32, fb.pixels.as_slice()) {
+        Ok(b) => b,
+        Err(err) => return Err(format!("failed to encode {label}: {}", encode_error_msg(err))),
+    };
+    write_output(out_path, png.as_slice(), label)?;
+    Ok(png.len())
+}
+
+fn write_output(path: &str, data: &[u8], label: &str) -> Result<(), String> {
+    if path == "-" {
+        let mut stdout = std::io::stdout();
+        if let Err(e) = stdout.write_all(data) {
+            return Err(format!("failed to write {label} to stdout: {e}"));
+        }
+        if let Err(e) = stdout.flush() {
+            return Err(format!("failed to flush stdout: {e}"));
+        }
+        Ok(())
+    } else if let Err(e) = std::fs::write(path, data) {
+        Err(format!("failed to write {label} '{path}': {e}"))
+    } else {
+        Ok(())
+    }
+}
+
 fn collect_args() -> Result<Vec<String>, String> {
     let mut iter = std::env::args();
     let _ = iter.next_bytes();
@@ -254,35 +335,25 @@ fn collect_args() -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-fn run(raw_args: &[String]) -> Result<(), String> {
-    let action = args::parse_args(raw_args)?;
-    let opts = match action {
-        CliAction::Help => {
-            print!("{}", args::help_text());
-            return Ok(());
-        }
-        CliAction::ListPresets => {
-            let mut i: usize = 0;
-            while i < presets::PRESET_NAMES.len() {
-                println!("{}", presets::PRESET_NAMES[i]);
-                i += 1;
-            }
-            return Ok(());
-        }
-        CliAction::Run(o) => o,
-    };
-
+/// Shared execution path for single-file `Run` and `--batch` jobs.
+/// Returns `(report, gate_passed)`. When `emit_stats_stdout` is `false` (batch mode),
+/// `--stats-only` without `--stats-json` suppresses multi-line stdout JSON so JSONL stays intact.
+pub(crate) fn execute_render_job(
+    opts: &CliOptions,
+    resolved_threads: usize,
+    emit_stats_stdout: bool,
+) -> Result<(JobReport, bool), String> {
     let mesh_bytes = match std::fs::read(opts.input.as_str()) {
         Ok(b) => b,
         Err(e) => return Err(format!("failed to read mesh '{}': {e}", opts.input)),
     };
-    let resolved_threads = args::resolve_threads(opts.threads);
     let aspect = if opts.height > 0 {
         ((opts.width as f64) / (opts.height as f64)) as f32
     } else {
         1.0
     };
-    let want_blend_camera = opts.use_blend_camera && opts.views == args::ViewMode::Single;
+    let want_blend_camera =
+        !opts.stats_only && opts.use_blend_camera && opts.views == args::ViewMode::Single;
     let (mesh, fmt, blend_camera) = parse_mesh(
         opts.input.as_str(),
         mesh_bytes.as_slice(),
@@ -290,46 +361,185 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         want_blend_camera,
         aspect,
     )?;
-    let stats = mesh_io::compute_stats(&mesh);
+    let diag = mesh_io::compute_diagnostics(&mesh);
+    let violations = gate::evaluate_gates(&diag, opts.fail_on.as_slice());
+    let gate_passed = violations.is_empty();
+    let report_violations = if opts.fail_on.is_empty() {
+        None
+    } else {
+        Some(violations.as_slice())
+    };
+
+    let png_bytes = if opts.stats_only {
+        0
+    } else {
+        let shader_name = match opts.shader {
+            Some(ref s) => s.as_str(),
+            None => {
+                if is_pbr_format(fmt) {
+                    "pbr"
+                } else {
+                    args::DEFAULT_SHADER
+                }
+            }
+        };
+        let program = load_shader_program(shader_name)?;
+
+        let mut config = RenderConfig::default_single(opts.width, opts.height);
+        config.layout = opts.views.to_layout();
+        config.up_axis = match opts.up_axis {
+            Some(u) => u,
+            None => {
+                if fmt == MeshFormat::Blend {
+                    rasterizer::UpAxis::PosZ
+                } else {
+                    rasterizer::UpAxis::PosY
+                }
+            }
+        };
+        config.ssaa = opts.ssaa;
+        config.threads = resolved_threads;
+        config.ssao_strength = args::resolve_ssao_strength(shader_name, opts.ssao, opts.no_ssao);
+        if let Some(yaw) = opts.yaw_deg {
+            config.yaw_deg = yaw;
+        }
+        if let Some(pitch) = opts.pitch_deg {
+            config.pitch_deg = pitch;
+        }
+        if let Some(fov) = opts.fov_y_deg {
+            config.fov_y_deg = fov;
+        }
+
+        let fb = if want_blend_camera {
+            match blend_camera {
+                Some(sc) => {
+                    let cam = rasterizer::Camera {
+                        eye: sc.eye,
+                        target: sc.target,
+                        up: sc.up,
+                        fov_y_deg: opts.fov_y_deg.unwrap_or(sc.fov_y_deg),
+                        near: sc.near,
+                        far: sc.far,
+                    };
+                    rasterizer::render_with_camera(&mesh, &program, &cam, &config)
+                }
+                None => {
+                    if fmt == MeshFormat::Blend && emit_stats_stdout {
+                        eprintln!(
+                            "ratshade: warning: no active camera found in '{}'; falling back to auto-frame",
+                            opts.input
+                        );
+                    }
+                    rasterizer::render(&mesh, &diag.stats, &program, &config)
+                }
+            }
+        } else {
+            rasterizer::render(&mesh, &diag.stats, &program, &config)
+        };
+        encode_and_write_png(&fb, opts.out_path.as_str(), "PNG")?
+    };
+
+    if let Some(ref stats_path) = opts.stats_json_path {
+        let json = stats_json::format_diagnostics_json(&diag, report_violations);
+        write_output(stats_path.as_str(), json.as_bytes(), "stats JSON")?;
+    } else if opts.stats_only && emit_stats_stdout {
+        let json = stats_json::format_diagnostics_json(&diag, report_violations);
+        write_output("-", json.as_bytes(), "stats JSON")?;
+    }
+
+    Ok((
+        JobReport {
+            vertices: diag.stats.vertex_count,
+            triangles: diag.stats.triangle_count,
+            png_bytes,
+            violations,
+        },
+        gate_passed,
+    ))
+}
+
+fn run_single(opts: &CliOptions) -> ExitOutcome {
+    let resolved_threads = args::resolve_threads(opts.threads);
+    match execute_render_job(opts, resolved_threads, true) {
+        Ok((report, gate_passed)) => {
+            if gate_passed {
+                ExitOutcome::Ok
+            } else {
+                let mut i: usize = 0;
+                while i < report.violations.len() {
+                    eprintln!("ratshade: gate failed: {}", report.violations[i]);
+                    i += 1;
+                }
+                ExitOutcome::GateFailed
+            }
+        }
+        Err(msg) => ExitOutcome::Err(msg),
+    }
+}
+
+fn run_diff(opts: &DiffOptions) -> ExitOutcome {
+    let bytes_a = match std::fs::read(opts.mesh_a.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_a));
+        }
+    };
+    let bytes_b = match std::fs::read(opts.mesh_b.as_str()) {
+        Ok(b) => b,
+        Err(e) => {
+            return ExitOutcome::Err(format!("failed to read mesh '{}': {e}", opts.mesh_b));
+        }
+    };
+    let resolved_threads = args::resolve_threads(opts.threads);
+    let (mesh_a, fmt_a, _) = match parse_mesh(
+        opts.mesh_a.as_str(),
+        bytes_a.as_slice(),
+        resolved_threads,
+        false,
+        1.0,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return ExitOutcome::Err(msg),
+    };
+    let (mesh_b, fmt_b, _) = match parse_mesh(
+        opts.mesh_b.as_str(),
+        bytes_b.as_slice(),
+        resolved_threads,
+        false,
+        1.0,
+    ) {
+        Ok(v) => v,
+        Err(msg) => return ExitOutcome::Err(msg),
+    };
+
+    let diag_a = mesh_io::compute_diagnostics(&mesh_a);
+    let diag_b = mesh_io::compute_diagnostics(&mesh_b);
 
     let shader_name = match opts.shader {
         Some(ref s) => s.as_str(),
-        None => match fmt {
-            MeshFormat::Glb | MeshFormat::Gltf | MeshFormat::Blend => "pbr",
-            _ => args::DEFAULT_SHADER,
-        },
-    };
-
-    let owned_shader: Vec<u8>;
-    let shader_src: &[u8] = match presets::lookup_preset(shader_name) {
-        Some(preset) => preset,
         None => {
-            owned_shader = match std::fs::read(shader_name) {
-                Ok(b) => b,
-                Err(e) => return Err(format!("failed to read shader '{shader_name}': {e}")),
-            };
-            owned_shader.as_slice()
+            if is_pbr_format(fmt_a) || is_pbr_format(fmt_b) {
+                "pbr"
+            } else {
+                args::DEFAULT_SHADER
+            }
         }
     };
-
-    let program = match shader_dsl::parse_and_compile(shader_src) {
+    let program = match load_shader_program(shader_name) {
         Ok(p) => p,
-        Err(err) => {
-            return Err(format!(
-                "failed to compile shader '{shader_name}': {}",
-                compile_error_msg(err)
-            ));
-        }
+        Err(msg) => return ExitOutcome::Err(msg),
     };
 
     let mut config = RenderConfig::default_single(opts.width, opts.height);
-    config.layout = opts.views.to_layout();
     config.up_axis = match opts.up_axis {
         Some(u) => u,
-        None => match fmt {
-            MeshFormat::Blend => rasterizer::UpAxis::PosZ,
-            _ => rasterizer::UpAxis::PosY,
-        },
+        None => {
+            if fmt_a == MeshFormat::Blend || fmt_b == MeshFormat::Blend {
+                rasterizer::UpAxis::PosZ
+            } else {
+                rasterizer::UpAxis::PosY
+            }
+        }
     };
     config.ssaa = opts.ssaa;
     config.threads = resolved_threads;
@@ -344,68 +554,76 @@ fn run(raw_args: &[String]) -> Result<(), String> {
         config.fov_y_deg = fov;
     }
 
-    let fb = if want_blend_camera {
-        match blend_camera {
-            Some(sc) => {
-                let cam = rasterizer::Camera {
-                    eye: sc.eye,
-                    target: sc.target,
-                    up: sc.up,
-                    fov_y_deg: opts.fov_y_deg.unwrap_or(sc.fov_y_deg),
-                    near: sc.near,
-                    far: sc.far,
-                };
-                rasterizer::render_with_camera(&mesh, &program, &cam, &config)
-            }
-            None => {
-                if fmt == MeshFormat::Blend {
-                    eprintln!(
-                        "ratshade: warning: no active camera found in '{}'; falling back to auto-frame",
-                        opts.input
-                    );
-                }
-                rasterizer::render(&mesh, &stats, &program, &config)
-            }
+    let diff_out =
+        rasterizer::render_diff(&mesh_a, &diag_a.stats, &mesh_b, &diag_b.stats, &program, &config);
+    if let Err(msg) = encode_and_write_png(&diff_out.fb, opts.out_path.as_str(), "diff PNG") {
+        return ExitOutcome::Err(msg);
+    }
+
+    let (gate_passed, json_gate_passed) = match opts.fail_on_diff {
+        Some(threshold) => {
+            let passed = diff_out.metrics.changed_ratio.is_finite()
+                && diff_out.metrics.changed_ratio <= threshold;
+            (passed, Some(passed))
         }
+        None => (true, None),
+    };
+
+    if let Some(ref json_path) = opts.diff_json_path {
+        let json = stats_json::format_diff_json(
+            &diag_a,
+            &diag_b,
+            &diff_out.metrics,
+            opts.fail_on_diff,
+            json_gate_passed,
+        );
+        if let Err(msg) = write_output(json_path.as_str(), json.as_bytes(), "diff JSON") {
+            return ExitOutcome::Err(msg);
+        }
+    }
+
+    if !gate_passed {
+        if let Some(threshold) = opts.fail_on_diff {
+            eprintln!(
+                "ratshade: gate failed: diff changed_ratio {} exceeds --fail-on-diff {}",
+                diff_out.metrics.changed_ratio, threshold
+            );
+        }
+        ExitOutcome::GateFailed
     } else {
-        rasterizer::render(&mesh, &stats, &program, &config)
+        ExitOutcome::Ok
+    }
+}
+
+fn run(raw_args: &[String]) -> ExitOutcome {
+    let action = match args::parse_args(raw_args) {
+        Ok(a) => a,
+        Err(msg) => return ExitOutcome::Err(msg),
     };
-    if fb.width == 0
-        || fb.height == 0
-        || fb.width > (u32::MAX as usize)
-        || fb.height > (u32::MAX as usize)
-    {
-        return Err(format!(
-            "renderer returned invalid dimensions: {}x{}",
-            fb.width, fb.height
-        ));
-    }
-
-    let png = match png_out::encode_rgb_png(fb.width as u32, fb.height as u32, fb.pixels.as_slice()) {
-        Ok(b) => b,
-        Err(err) => return Err(format!("failed to encode PNG: {}", encode_error_msg(err))),
-    };
-
-    if opts.out_path.as_str() == "-" {
-        let mut stdout = std::io::stdout();
-        if let Err(e) = stdout.write_all(png.as_slice()) {
-            return Err(format!("failed to write PNG to stdout: {e}"));
+    match action {
+        CliAction::Help => {
+            print!("{}", args::help_text());
+            ExitOutcome::Ok
         }
-        if let Err(e) = stdout.flush() {
-            return Err(format!("failed to flush stdout: {e}"));
+        CliAction::ListPresets => {
+            let mut i: usize = 0;
+            while i < presets::PRESET_NAMES.len() {
+                println!("{}", presets::PRESET_NAMES[i]);
+                i += 1;
+            }
+            ExitOutcome::Ok
         }
-    } else if let Err(e) = std::fs::write(opts.out_path.as_str(), png.as_slice()) {
-        return Err(format!("failed to write PNG '{}': {e}", opts.out_path));
+        CliAction::Run(opts) => run_single(&opts),
+        CliAction::Diff(opts) => run_diff(&opts),
+        CliAction::Batch(opts) => match batch::run_batch(&opts) {
+            Ok(BatchOutcome::AllOk) => ExitOutcome::Ok,
+            Ok(BatchOutcome::GateFailed) => ExitOutcome::GateFailed,
+            Ok(BatchOutcome::HasErrors) => {
+                ExitOutcome::Err(String::from("one or more batch jobs failed"))
+            }
+            Err(msg) => ExitOutcome::Err(msg),
+        },
     }
-
-    if let Some(ref stats_path) = opts.stats_json_path {
-        let json = stats_json::format_stats_json(&stats);
-        if let Err(e) = std::fs::write(stats_path.as_str(), json.as_bytes()) {
-            return Err(format!("failed to write stats JSON '{}': {e}", stats_path));
-        }
-    }
-
-    Ok(())
 }
 
 fn main() {
@@ -416,8 +634,12 @@ fn main() {
             std::process::exit(1);
         }
     };
-    if let Err(msg) = run(raw_args.as_slice()) {
-        eprintln!("ratshade: error: {msg}");
-        std::process::exit(1);
+    match run(raw_args.as_slice()) {
+        ExitOutcome::Ok => {}
+        ExitOutcome::GateFailed => std::process::exit(2),
+        ExitOutcome::Err(msg) => {
+            eprintln!("ratshade: error: {msg}");
+            std::process::exit(1);
+        }
     }
 }

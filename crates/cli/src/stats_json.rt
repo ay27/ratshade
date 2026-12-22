@@ -1,12 +1,72 @@
-//! Deterministic zero-dependency JSON formatter for `mesh_io::MeshStats`.
+//! Deterministic zero-dependency JSON formatters for mesh stats, diagnostics, and diff reports.
 
-use mesh_io::MeshStats;
+use crate::gate;
+use mesh_io::{MeshDiagnostics, MeshStats};
+use rasterizer::DiffMetrics;
+
+const HEX_LOWER: &[u8] = b"0123456789abcdef";
 
 fn format_json_f32(v: f32) -> String {
     if !v.is_finite() || v == 0.0 {
         String::from("0.0")
     } else {
         format!("{v}")
+    }
+}
+
+fn format_json_bool(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+/// Escapes a UTF-8 string for inclusion inside JSON double quotes (without surrounding quotes).
+pub fn json_escape_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c if c < 0x20 => {
+                let hi = ((c >> 4) & 0x0f) as usize;
+                let lo = (c & 0x0f) as usize;
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX_LOWER[hi]);
+                out.push(HEX_LOWER[lo]);
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    match std::str::from_utf8(out.as_slice()) {
+        Ok(t) => String::from(t),
+        Err(_) => String::from(""),
+    }
+}
+
+/// Formats a slice of strings as a compact JSON array of escaped strings.
+pub fn format_string_array(items: &[String]) -> String {
+    let mut out: Vec<u8> = Vec::new();
+    out.push(b'[');
+    let mut i: usize = 0;
+    while i < items.len() {
+        if i > 0 {
+            out.extend_from_slice(b", ");
+        }
+        let escaped = json_escape_str(items[i].as_str());
+        out.push(b'"');
+        out.extend_from_slice(escaped.as_bytes());
+        out.push(b'"');
+        i += 1;
+    }
+    out.push(b']');
+    match std::str::from_utf8(out.as_slice()) {
+        Ok(t) => String::from(t),
+        Err(_) => String::from("[]"),
     }
 }
 
@@ -26,5 +86,98 @@ pub fn format_stats_json(stats: &MeshStats) -> String {
         stats.degenerate_triangles,
         stats.boundary_edges,
         stats.non_manifold_edges,
+    )
+}
+
+/// Formats extended mesh diagnostics (preserving all 7 original `MeshStats` keys) and optional gate results.
+pub fn format_diagnostics_json(
+    diag: &MeshDiagnostics,
+    violations: Option<&[String]>,
+) -> String {
+    let stats = &diag.stats;
+    let min_x = format_json_f32(stats.bbox_min.x);
+    let min_y = format_json_f32(stats.bbox_min.y);
+    let min_z = format_json_f32(stats.bbox_min.z);
+    let max_x = format_json_f32(stats.bbox_max.x);
+    let max_y = format_json_f32(stats.bbox_max.y);
+    let max_z = format_json_f32(stats.bbox_max.z);
+    let uv_ratio = format_json_f32(gate::missing_uv_ratio(diag));
+    let uv_min_x = format_json_f32(diag.uv_min.u);
+    let uv_min_y = format_json_f32(diag.uv_min.v);
+    let uv_max_x = format_json_f32(diag.uv_max.u);
+    let uv_max_y = format_json_f32(diag.uv_max.v);
+    let gate_suffix = match violations {
+        Some(vs) => {
+            let passed = format_json_bool(vs.is_empty());
+            let arr = format_string_array(vs);
+            format!(",\n  \"gate_passed\": {passed},\n  \"violations\": {arr}")
+        }
+        None => String::from(""),
+    };
+    format!(
+        "{{\n  \"vertex_count\": {},\n  \"triangle_count\": {},\n  \"degenerate_triangles\": {},\n  \"boundary_edges\": {},\n  \"non_manifold_edges\": {},\n  \"bbox_min\": [{min_x}, {min_y}, {min_z}],\n  \"bbox_max\": [{max_x}, {max_y}, {max_z}],\n  \"connected_components\": {},\n  \"flipped_winding_edges\": {},\n  \"inverted_normal_triangles\": {},\n  \"has_uvs\": {},\n  \"missing_uv_triangles\": {},\n  \"missing_uv_ratio\": {uv_ratio},\n  \"uv_min\": [{uv_min_x}, {uv_min_y}],\n  \"uv_max\": [{uv_max_x}, {uv_max_y}],\n  \"uv_out_of_unit_box\": {},\n  \"material_count\": {},\n  \"texture_count\": {},\n  \"valid_texture_count\": {},\n  \"missing_texture_refs\": {},\n  \"texture_bytes\": {}{gate_suffix}\n}}\n",
+        stats.vertex_count,
+        stats.triangle_count,
+        stats.degenerate_triangles,
+        stats.boundary_edges,
+        stats.non_manifold_edges,
+        diag.connected_components,
+        diag.flipped_winding_edges,
+        diag.inverted_normal_triangles,
+        format_json_bool(diag.has_uvs),
+        diag.missing_uv_triangles,
+        diag.uv_out_of_unit_box,
+        diag.material_count,
+        diag.texture_count,
+        diag.valid_texture_count,
+        diag.missing_texture_refs,
+        diag.texture_bytes,
+    )
+}
+
+fn format_mesh_summary_json(diag: &MeshDiagnostics) -> String {
+    let stats = &diag.stats;
+    let min_x = format_json_f32(stats.bbox_min.x);
+    let min_y = format_json_f32(stats.bbox_min.y);
+    let min_z = format_json_f32(stats.bbox_min.z);
+    let max_x = format_json_f32(stats.bbox_max.x);
+    let max_y = format_json_f32(stats.bbox_max.y);
+    let max_z = format_json_f32(stats.bbox_max.z);
+    format!(
+        "{{\"vertex_count\": {}, \"triangle_count\": {}, \"connected_components\": {}, \"bbox_min\": [{min_x}, {min_y}, {min_z}], \"bbox_max\": [{max_x}, {max_y}, {max_z}]}}",
+        stats.vertex_count,
+        stats.triangle_count,
+        diag.connected_components,
+    )
+}
+
+/// Formats visual/depth diff metrics, mesh summaries, and optional diff gate outcome as JSON.
+pub fn format_diff_json(
+    diag_a: &MeshDiagnostics,
+    diag_b: &MeshDiagnostics,
+    metrics: &DiffMetrics,
+    fail_on_diff: Option<f32>,
+    gate_passed: Option<bool>,
+) -> String {
+    let mean_rgb = format_json_f32(metrics.mean_rgb_delta);
+    let max_rgb = format_json_f32(metrics.max_rgb_delta);
+    let mean_depth = format_json_f32(metrics.mean_depth_delta);
+    let max_depth = format_json_f32(metrics.max_depth_delta);
+    let changed_ratio = format_json_f32(metrics.changed_ratio);
+    let sum_a = format_mesh_summary_json(diag_a);
+    let sum_b = format_mesh_summary_json(diag_b);
+    let thresh_suffix = match fail_on_diff {
+        Some(t) => format!(",\n  \"fail_on_diff\": {}", format_json_f32(t)),
+        None => String::from(""),
+    };
+    let gate_suffix = match gate_passed {
+        Some(p) => format!(",\n  \"gate_passed\": {}", format_json_bool(p)),
+        None => String::from(""),
+    };
+    format!(
+        "{{\n  \"total_pixels\": {},\n  \"changed_pixels\": {},\n  \"silhouette_diff_pixels\": {},\n  \"mean_rgb_delta\": {mean_rgb},\n  \"max_rgb_delta\": {max_rgb},\n  \"mean_depth_delta\": {mean_depth},\n  \"max_depth_delta\": {max_depth},\n  \"changed_ratio\": {changed_ratio},\n  \"mesh_a\": {sum_a},\n  \"mesh_b\": {sum_b}{thresh_suffix}{gate_suffix}\n}}\n",
+        metrics.total_pixels,
+        metrics.changed_pixels,
+        metrics.silhouette_diff_pixels,
     )
 }

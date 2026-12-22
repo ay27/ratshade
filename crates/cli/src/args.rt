@@ -1,11 +1,15 @@
 //! Command-line argument parsing and validation for `ratshade`.
 
+use crate::gate::{GateRule, parse_gate_rules};
 use rasterizer::{UpAxis, ViewLayout};
 
 pub const DEFAULT_OUT: &str = "out.png";
+pub const DEFAULT_DIFF_OUT: &str = "diff.png";
 pub const DEFAULT_SHADER: &str = "clay";
 pub const DEFAULT_WIDTH: usize = 800;
 pub const DEFAULT_HEIGHT: usize = 600;
+pub const DEFAULT_DIFF_WIDTH: usize = 1200;
+pub const DEFAULT_DIFF_HEIGHT: usize = 400;
 pub const MAX_DIMENSION: usize = 8192;
 pub const MAX_AUTO_THREADS: usize = 64;
 
@@ -41,16 +45,44 @@ pub struct CliOptions {
     pub use_blend_camera: bool,
     pub ssao: Option<f32>,
     pub no_ssao: bool,
+    pub stats_only: bool,
+    pub fail_on: Vec<GateRule>,
+}
+
+pub struct DiffOptions {
+    pub mesh_a: String,
+    pub mesh_b: String,
+    pub out_path: String,
+    pub diff_json_path: Option<String>,
+    pub shader: Option<String>,
+    pub width: usize,
+    pub height: usize,
+    pub up_axis: Option<UpAxis>,
+    pub ssaa: usize,
+    pub threads: usize,
+    pub yaw_deg: Option<f32>,
+    pub pitch_deg: Option<f32>,
+    pub fov_y_deg: Option<f32>,
+    pub ssao: Option<f32>,
+    pub no_ssao: bool,
+    pub fail_on_diff: Option<f32>,
+}
+
+pub struct BatchOptions {
+    pub manifest_path: String,
+    pub threads: usize,
 }
 
 pub enum CliAction {
     Run(CliOptions),
+    Diff(DiffOptions),
+    Batch(BatchOptions),
     Help,
     ListPresets,
 }
 
 pub fn help_text() -> &'static str {
-    "Usage: ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend>\n\nOptions:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh topology diagnostics as JSON\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n"
+    "Usage:\n  ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend>\n  ratshade diff [OPTIONS] <mesh_a> <mesh_b>\n  ratshade --batch <manifest.json> [--threads <N>]\n\nRender & Inspect Options:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600; 1200x400 for diff)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh diagnostics as JSON, or '-' for stdout\n      --stats-only          Skip rendering/PNG output; print diagnostics JSON to stdout if --stats-json is omitted\n      --fail-on <rules>     Repeatable comma-separated quality gates:\n                            non-manifold, boundary, degenerate, flipped-normals,\n                            missing-uvs[=ratio], missing-textures, max-tris=N,\n                            max-verts=N, max-islands=N\n      --batch <manifest>    Run jobs from a JSON manifest (array or {defaults, jobs}), emitting JSONL\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n\nDiff Options (with `ratshade diff`):\n  -o, --out <path>          Output side-by-side + heatmap PNG, or '-' for stdout (default: diff.png)\n      --diff-json <path>    Write diff metrics as JSON, or '-' for stdout\n      --fail-on-diff <0..1> Fail (exit 2) when changed_ratio exceeds threshold\n\nExit Codes:\n  0  Success\n  1  Runtime or usage error\n  2  Quality or diff gate failed\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -69,7 +101,7 @@ fn is_ascii_digits(s: &str) -> bool {
     true
 }
 
-fn parse_strict_usize(s: &str, flag: &str) -> Result<usize, String> {
+pub(crate) fn parse_strict_usize(s: &str, flag: &str) -> Result<usize, String> {
     if !is_ascii_digits(s) {
         return Err(format!("invalid integer for {flag}: '{s}'"));
     }
@@ -79,13 +111,22 @@ fn parse_strict_usize(s: &str, flag: &str) -> Result<usize, String> {
     }
 }
 
-fn parse_finite_f32(s: &str, flag: &str) -> Result<f32, String> {
+pub(crate) fn parse_finite_f32(s: &str, flag: &str) -> Result<f32, String> {
     let val = match s.parse::<f32>() {
         Ok(v) => v,
         Err(_) => return Err(format!("invalid float for {flag}: '{s}'")),
     };
     if !val.is_finite() {
         return Err(format!("non-finite float for {flag}: '{s}'"));
+    }
+    Ok(val)
+}
+
+pub fn parse_unit_f32(val: f32, raw: &str, flag: &str) -> Result<f32, String> {
+    if !val.is_finite() || !(val >= 0.0 && val <= 1.0) {
+        return Err(format!(
+            "invalid {flag} '{raw}': expected finite value in 0..=1"
+        ));
     }
     Ok(val)
 }
@@ -182,8 +223,200 @@ fn split_long_option<'a>(arg: &'a str) -> (&'a str, Option<&'a str>) {
     }
 }
 
+fn is_stdout_path(opt: &Option<String>) -> bool {
+    match opt {
+        Some(p) => p.as_str() == "-",
+        None => false,
+    }
+}
+
+fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
+    let mut mesh_a: Option<String> = None;
+    let mut mesh_b: Option<String> = None;
+    let mut out_path = String::from(DEFAULT_DIFF_OUT);
+    let mut diff_json_path: Option<String> = None;
+    let mut shader: Option<String> = None;
+    let mut width: usize = DEFAULT_DIFF_WIDTH;
+    let mut height: usize = DEFAULT_DIFF_HEIGHT;
+    let mut up_axis: Option<UpAxis> = None;
+    let mut ssaa: usize = 1;
+    let mut threads: usize = 0;
+    let mut yaw_deg: Option<f32> = None;
+    let mut pitch_deg: Option<f32> = None;
+    let mut fov_y_deg: Option<f32> = None;
+    let mut ssao: Option<f32> = None;
+    let mut no_ssao = false;
+    let mut fail_on_diff: Option<f32> = None;
+    let mut positional_only = false;
+
+    let mut i: usize = 0;
+    while i < args.len() {
+        let arg = args[i].as_str();
+        if positional_only {
+            if arg.is_empty() {
+                return Err(String::from("diff input path must not be empty"));
+            }
+            if mesh_a.is_none() {
+                mesh_a = Some(String::from(arg));
+            } else if mesh_b.is_none() {
+                mesh_b = Some(String::from(arg));
+            } else {
+                return Err(format!("unexpected extra positional argument: '{arg}'"));
+            }
+            i += 1;
+            continue;
+        }
+
+        if arg == "--" {
+            positional_only = true;
+            i += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Help);
+            }
+            "-o" | "--out" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(format!("value for {flag} must not be empty"));
+                }
+                out_path = String::from(val);
+            }
+            "--diff-json" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(String::from("value for --diff-json must not be empty"));
+                }
+                diff_json_path = Some(String::from(val));
+            }
+            "-s" | "--shader" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(format!("value for {flag} must not be empty"));
+                }
+                shader = Some(String::from(val));
+            }
+            "--size" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let dims = parse_size(val)?;
+                width = dims.0;
+                height = dims.1;
+            }
+            "--up" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                up_axis = Some(parse_up_axis(val)?);
+            }
+            "--ssaa" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                match val {
+                    "1" => ssaa = 1,
+                    "2" => ssaa = 2,
+                    _ => return Err(format!("invalid --ssaa '{val}': expected 1 or 2")),
+                }
+            }
+            "--threads" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                threads = parse_strict_usize(val, "--threads")?;
+            }
+            "--yaw" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                yaw_deg = Some(parse_finite_f32(val, "--yaw")?);
+            }
+            "--pitch" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                pitch_deg = Some(parse_finite_f32(val, "--pitch")?);
+            }
+            "--fov" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let fov = parse_finite_f32(val, "--fov")?;
+                if !fov.is_finite() || !(fov > 1.0 && fov < 179.0) {
+                    return Err(format!(
+                        "invalid --fov '{val}': expected degrees strictly between 1 and 179"
+                    ));
+                }
+                fov_y_deg = Some(fov);
+            }
+            "--ssao" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let strength = parse_finite_f32(val, "--ssao")?;
+                ssao = Some(parse_unit_f32(strength, val, "--ssao")?);
+            }
+            "--no-ssao" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                no_ssao = true;
+            }
+            "--fail-on-diff" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let thresh = parse_finite_f32(val, "--fail-on-diff")?;
+                fail_on_diff = Some(parse_unit_f32(thresh, val, "--fail-on-diff")?);
+            }
+            _ => {
+                if arg.starts_with('-') && arg != "-" {
+                    return Err(format!("unknown option for diff: '{arg}'"));
+                }
+                if arg.is_empty() {
+                    return Err(String::from("diff input path must not be empty"));
+                }
+                if mesh_a.is_none() {
+                    mesh_a = Some(String::from(arg));
+                } else if mesh_b.is_none() {
+                    mesh_b = Some(String::from(arg));
+                } else {
+                    return Err(format!("unexpected extra positional argument: '{arg}'"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let path_a = match mesh_a {
+        Some(p) => p,
+        None => return Err(String::from("missing mesh_a and mesh_b for 'diff'; try --help")),
+    };
+    let path_b = match mesh_b {
+        Some(p) => p,
+        None => return Err(String::from("missing mesh_b for 'diff'; try --help")),
+    };
+    if out_path.as_str() == "-" && is_stdout_path(&diff_json_path) {
+        return Err(String::from(
+            "cannot write both diff PNG and --diff-json to stdout ('-')",
+        ));
+    }
+
+    Ok(CliAction::Diff(DiffOptions {
+        mesh_a: path_a,
+        mesh_b: path_b,
+        out_path,
+        diff_json_path,
+        shader,
+        width,
+        height,
+        up_axis,
+        ssaa,
+        threads,
+        yaw_deg,
+        pitch_deg,
+        fov_y_deg,
+        ssao,
+        no_ssao,
+        fail_on_diff,
+    }))
+}
+
 /// Parses command-line arguments (excluding argv[0]).
 pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
+    if !args.is_empty() && args[0].as_str() == "diff" {
+        return parse_diff_args(&args[1..]);
+    }
+
     let mut input: Option<String> = None;
     let mut out_path = String::from(DEFAULT_OUT);
     let mut shader: Option<String> = None;
@@ -200,6 +433,10 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut use_blend_camera = false;
     let mut ssao: Option<f32> = None;
     let mut no_ssao = false;
+    let mut stats_only = false;
+    let mut fail_on: Vec<GateRule> = Vec::new();
+    let mut batch_path: Option<String> = None;
+    let mut saw_run_only_flag = false;
     let mut positional_only = false;
 
     let mut i: usize = 0;
@@ -237,12 +474,23 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 return Ok(CliAction::ListPresets);
             }
+            "--batch" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                if val.is_empty() {
+                    return Err(String::from("value for --batch must not be empty"));
+                }
+                if batch_path.is_some() {
+                    return Err(String::from("duplicate --batch option"));
+                }
+                batch_path = Some(String::from(val));
+            }
             "-o" | "--out" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 if val.is_empty() {
                     return Err(format!("value for {flag} must not be empty"));
                 }
                 out_path = String::from(val);
+                saw_run_only_flag = true;
             }
             "-s" | "--shader" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -250,12 +498,14 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     return Err(format!("value for {flag} must not be empty"));
                 }
                 shader = Some(String::from(val));
+                saw_run_only_flag = true;
             }
             "--size" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 let dims = parse_size(val)?;
                 width = dims.0;
                 height = dims.1;
+                saw_run_only_flag = true;
             }
             "--views" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -264,10 +514,12 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     "4" => views = ViewMode::FourView,
                     _ => return Err(format!("invalid --views '{val}': expected 1 or 4")),
                 }
+                saw_run_only_flag = true;
             }
             "--up" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 up_axis = Some(parse_up_axis(val)?);
+                saw_run_only_flag = true;
             }
             "--ssaa" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -276,6 +528,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     "2" => ssaa = 2,
                     _ => return Err(format!("invalid --ssaa '{val}': expected 1 or 2")),
                 }
+                saw_run_only_flag = true;
             }
             "--threads" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -284,10 +537,12 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
             "--yaw" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 yaw_deg = Some(parse_finite_f32(val, "--yaw")?);
+                saw_run_only_flag = true;
             }
             "--pitch" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 pitch_deg = Some(parse_finite_f32(val, "--pitch")?);
+                saw_run_only_flag = true;
             }
             "--fov" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -298,28 +553,27 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     ));
                 }
                 fov_y_deg = Some(fov);
+                saw_run_only_flag = true;
             }
             "--use-blend-camera" => {
                 if inline.is_some() {
                     return Err(format!("option {flag} does not accept a value"));
                 }
                 use_blend_camera = true;
+                saw_run_only_flag = true;
             }
             "--ssao" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 let strength = parse_finite_f32(val, "--ssao")?;
-                if !strength.is_finite() || !(strength >= 0.0 && strength <= 1.0) {
-                    return Err(format!(
-                        "invalid --ssao '{val}': expected finite value in 0..=1"
-                    ));
-                }
-                ssao = Some(strength);
+                ssao = Some(parse_unit_f32(strength, val, "--ssao")?);
+                saw_run_only_flag = true;
             }
             "--no-ssao" => {
                 if inline.is_some() {
                     return Err(format!("option {flag} does not accept a value"));
                 }
                 no_ssao = true;
+                saw_run_only_flag = true;
             }
             "--stats-json" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -327,6 +581,24 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     return Err(String::from("value for --stats-json must not be empty"));
                 }
                 stats_json_path = Some(String::from(val));
+                saw_run_only_flag = true;
+            }
+            "--stats-only" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                stats_only = true;
+                saw_run_only_flag = true;
+            }
+            "--fail-on" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                let parsed = parse_gate_rules(val)?;
+                let mut ri: usize = 0;
+                while ri < parsed.len() {
+                    fail_on.push(parsed[ri]);
+                    ri += 1;
+                }
+                saw_run_only_flag = true;
             }
             _ => {
                 if arg.starts_with('-') && arg != "-" {
@@ -344,10 +616,36 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
 
+    if let Some(manifest_path) = batch_path {
+        if input.is_some() {
+            return Err(String::from(
+                "--batch cannot be combined with a positional input mesh path",
+            ));
+        }
+        if saw_run_only_flag {
+            return Err(String::from(
+                "--batch cannot be combined with single-file render or gate options",
+            ));
+        }
+        return Ok(CliAction::Batch(BatchOptions {
+            manifest_path,
+            threads,
+        }));
+    }
+
     let input_path = match input {
         Some(p) => p,
-        None => return Err(String::from("missing input mesh path (.obj, .ply, .stl, .glb, .gltf, or .blend); try --help")),
+        None => {
+            return Err(String::from(
+                "missing input mesh path (.obj, .ply, .stl, .glb, .gltf, or .blend); try --help",
+            ));
+        }
     };
+    if !stats_only && out_path.as_str() == "-" && is_stdout_path(&stats_json_path) {
+        return Err(String::from(
+            "cannot write both PNG and --stats-json to stdout ('-')",
+        ));
+    }
 
     Ok(CliAction::Run(CliOptions {
         input: input_path,
@@ -366,5 +664,7 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         use_blend_camera,
         ssao,
         no_ssao,
+        stats_only,
+        fail_on,
     }))
 }

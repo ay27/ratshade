@@ -1,14 +1,18 @@
-//! Unit tests for CLI argument parsing, shader presets, format detection, and stats JSON.
+//! Unit tests for CLI argument parsing, quality gates, batch manifests, presets, format detection, and JSON formatters.
 
 use crate::args::{
-    CliAction, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_WIDTH, ViewMode, parse_args,
-    resolve_ssao_strength,
+    CliAction, DEFAULT_DIFF_HEIGHT, DEFAULT_DIFF_OUT, DEFAULT_DIFF_WIDTH, DEFAULT_HEIGHT,
+    DEFAULT_OUT, DEFAULT_WIDTH, ViewMode, parse_args, resolve_ssao_strength,
 };
+use crate::batch::parse_manifest;
+use crate::gate::{GateRule, evaluate_gates, missing_uv_ratio, parse_gate_rules};
 use crate::presets::{PRESET_NAMES, lookup_preset};
-use crate::stats_json::format_stats_json;
+use crate::stats_json::{
+    format_diagnostics_json, format_diff_json, format_stats_json, json_escape_str,
+};
 use crate::{MeshFormat, detect_format};
-use mesh_io::{MeshStats, Vec3};
-use rasterizer::UpAxis;
+use mesh_io::{MeshDiagnostics, MeshStats, Vec2, Vec3};
+use rasterizer::{DiffMetrics, UpAxis};
 
 fn to_args(items: &[&str]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -18,6 +22,84 @@ fn to_args(items: &[&str]) -> Vec<String> {
         i += 1;
     }
     out
+}
+
+fn sample_diagnostics() -> MeshDiagnostics {
+    MeshDiagnostics {
+        stats: MeshStats {
+            vertex_count: 8,
+            triangle_count: 12,
+            degenerate_triangles: 1,
+            boundary_edges: 2,
+            non_manifold_edges: 3,
+            bbox_min: Vec3 {
+                x: -1.5,
+                y: -0.0,
+                z: f32::NAN,
+            },
+            bbox_max: Vec3 {
+                x: 2.25,
+                y: 0.0,
+                z: f32::INFINITY,
+            },
+        },
+        connected_components: 2,
+        flipped_winding_edges: 1,
+        inverted_normal_triangles: 4,
+        has_uvs: true,
+        missing_uv_triangles: 3,
+        uv_min: Vec2 { u: 0.0, v: -0.25 },
+        uv_max: Vec2 { u: 1.5, v: 1.0 },
+        uv_out_of_unit_box: 2,
+        material_count: 1,
+        texture_count: 2,
+        valid_texture_count: 1,
+        missing_texture_refs: 1,
+        texture_bytes: 1024,
+    }
+}
+
+fn rule_eq(a: GateRule, b: GateRule) -> bool {
+    match (a, b) {
+        (GateRule::NonManifold, GateRule::NonManifold) => true,
+        (GateRule::Boundary, GateRule::Boundary) => true,
+        (GateRule::Degenerate, GateRule::Degenerate) => true,
+        (GateRule::FlippedNormals, GateRule::FlippedNormals) => true,
+        (GateRule::MissingUvs(x), GateRule::MissingUvs(y)) => x == y,
+        (GateRule::MissingTextures, GateRule::MissingTextures) => true,
+        (GateRule::MaxTris(x), GateRule::MaxTris(y)) => x == y,
+        (GateRule::MaxVerts(x), GateRule::MaxVerts(y)) => x == y,
+        (GateRule::MaxIslands(x), GateRule::MaxIslands(y)) => x == y,
+        _ => false,
+    }
+}
+
+fn str_contains(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if hb.len() < nb.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i <= hb.len() - nb.len() {
+        let mut j: usize = 0;
+        let mut matched = true;
+        while j < nb.len() {
+            if hb[i + j] != nb[j] {
+                matched = false;
+                break;
+            }
+            j += 1;
+        }
+        if matched {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 #[test]
@@ -41,6 +123,8 @@ fn parse_defaults_and_flags() {
             assert!(!opts.use_blend_camera);
             assert!(opts.ssao.is_none());
             assert!(!opts.no_ssao);
+            assert!(!opts.stats_only);
+            assert!(opts.fail_on.is_empty());
         }
         _ => panic!("expected Run with defaults"),
     }
@@ -66,6 +150,9 @@ fn parse_defaults_and_flags() {
         "50",
         "--stats-json",
         "stats.json",
+        "--fail-on",
+        "boundary,max-tris=500",
+        "--fail-on=degenerate",
         "--",
         "-weird.ply",
     ]);
@@ -89,11 +176,22 @@ fn parse_defaults_and_flags() {
                 Some(p) => assert_eq!(p.as_str(), "stats.json"),
                 None => panic!("expected stats_json_path"),
             }
+            assert_eq!(opts.fail_on.len(), 3);
+            assert!(rule_eq(opts.fail_on[0], GateRule::Boundary));
+            assert!(rule_eq(opts.fail_on[1], GateRule::MaxTris(500)));
+            assert!(rule_eq(opts.fail_on[2], GateRule::Degenerate));
         }
         _ => panic!("expected Run with overrides"),
     }
 
-    let a3 = to_args(&["--size=640x480", "--out=a.png", "--views=4", "--up=-z", "--ssaa=2", "c.ply"]);
+    let a3 = to_args(&[
+        "--size=640x480",
+        "--out=a.png",
+        "--views=4",
+        "--up=-z",
+        "--ssaa=2",
+        "c.ply",
+    ]);
     match parse_args(a3.as_slice()) {
         Ok(CliAction::Run(opts)) => {
             assert_eq!(opts.input.as_str(), "c.ply");
@@ -137,6 +235,101 @@ fn parse_defaults_and_flags() {
         }
         _ => panic!("expected Run with --no-ssao and --ssao=1"),
     }
+
+    let a8 = to_args(&["--stats-only", "--out", "-", "--stats-json", "-", "h.obj"]);
+    match parse_args(a8.as_slice()) {
+        Ok(CliAction::Run(opts)) => {
+            assert!(opts.stats_only);
+            assert_eq!(opts.out_path.as_str(), "-");
+            match opts.stats_json_path {
+                Some(p) => assert_eq!(p.as_str(), "-"),
+                None => panic!("expected stats_json_path '-'"),
+            }
+        }
+        _ => panic!("expected Run with --stats-only"),
+    }
+}
+
+#[test]
+fn parse_diff_and_batch_args() {
+    let d1 = to_args(&["diff", "a.obj", "b.obj"]);
+    match parse_args(d1.as_slice()) {
+        Ok(CliAction::Diff(opts)) => {
+            assert_eq!(opts.mesh_a.as_str(), "a.obj");
+            assert_eq!(opts.mesh_b.as_str(), "b.obj");
+            assert_eq!(opts.out_path.as_str(), DEFAULT_DIFF_OUT);
+            assert!(opts.diff_json_path.is_none());
+            assert_eq!(opts.width, DEFAULT_DIFF_WIDTH);
+            assert_eq!(opts.height, DEFAULT_DIFF_HEIGHT);
+            assert!(opts.fail_on_diff.is_none());
+        }
+        _ => panic!("expected Diff with defaults"),
+    }
+
+    let d2 = to_args(&[
+        "diff",
+        "-o",
+        "cmp.png",
+        "--diff-json",
+        "-",
+        "--fail-on-diff",
+        "0.05",
+        "--size",
+        "900x300",
+        "--shader",
+        "clay",
+        "--up",
+        "z",
+        "--ssaa",
+        "2",
+        "--threads",
+        "3",
+        "--yaw",
+        "15",
+        "--pitch",
+        "-10",
+        "--fov",
+        "45",
+        "--ssao",
+        "0.2",
+        "a.glb",
+        "b.glb",
+    ]);
+    match parse_args(d2.as_slice()) {
+        Ok(CliAction::Diff(opts)) => {
+            assert_eq!(opts.out_path.as_str(), "cmp.png");
+            match opts.diff_json_path {
+                Some(p) => assert_eq!(p.as_str(), "-"),
+                None => panic!("expected diff_json_path"),
+            }
+            assert_eq!(opts.fail_on_diff, Some(0.05));
+            assert_eq!(opts.width, 900);
+            assert_eq!(opts.height, 300);
+            assert!(opts.up_axis == Some(UpAxis::PosZ));
+            assert_eq!(opts.ssaa, 2);
+            assert_eq!(opts.threads, 3);
+            assert_eq!(opts.yaw_deg, Some(15.0));
+            assert_eq!(opts.pitch_deg, Some(-10.0));
+            assert_eq!(opts.fov_y_deg, Some(45.0));
+            assert_eq!(opts.ssao, Some(0.2));
+        }
+        _ => panic!("expected Diff with overrides"),
+    }
+
+    let dh = to_args(&["diff", "--help"]);
+    assert!(match parse_args(dh.as_slice()) {
+        Ok(CliAction::Help) => true,
+        _ => false,
+    });
+
+    let b1 = to_args(&["--batch", "jobs.json", "--threads", "8"]);
+    match parse_args(b1.as_slice()) {
+        Ok(CliAction::Batch(opts)) => {
+            assert_eq!(opts.manifest_path.as_str(), "jobs.json");
+            assert_eq!(opts.threads, 8);
+        }
+        _ => panic!("expected Batch action"),
+    }
 }
 
 #[test]
@@ -160,7 +353,7 @@ fn parse_help_and_list_presets() {
 
 #[test]
 fn parse_invalid_flags_and_values() {
-    let cases: [&[&str]; 21] = [
+    let cases: [&[&str]; 34] = [
         &[],
         &["--unknown", "a.obj"],
         &["a.obj", "b.obj"],
@@ -182,6 +375,19 @@ fn parse_invalid_flags_and_values() {
         &["--ssao", "-0.1", "a.obj"],
         &["--ssao", "nan", "a.obj"],
         &["--ssao", "inf", "a.obj"],
+        &["--stats-only=1", "a.obj"],
+        &["--fail-on", "", "a.obj"],
+        &["--fail-on", "bogus", "a.obj"],
+        &["-o", "-", "--stats-json", "-", "a.obj"],
+        &["--batch", "m.json", "a.obj"],
+        &["--batch", "m.json", "--stats-only"],
+        &["--batch", "a.json", "--batch", "b.json"],
+        &["diff"],
+        &["diff", "a.obj"],
+        &["diff", "a.obj", "b.obj", "c.obj"],
+        &["diff", "--fail-on-diff", "1.1", "a.obj", "b.obj"],
+        &["diff", "--fail-on-diff", "nan", "a.obj", "b.obj"],
+        &["diff", "-o", "-", "--diff-json", "-", "a.obj", "b.obj"],
     ];
     let mut i: usize = 0;
     while i < cases.len() {
@@ -189,6 +395,96 @@ fn parse_invalid_flags_and_values() {
         assert!(parse_args(a.as_slice()).is_err());
         i += 1;
     }
+}
+
+#[test]
+fn gate_rules_parse_and_evaluate() {
+    let rules = match parse_gate_rules(
+        " non-manifold , non_manifold , boundary , open-edges , open_edges , non-watertight , non_watertight , degenerate , flipped-normals , flipped_normals , flipped-winding , flipped_winding , missing-uvs , missing_uvs=0.25 , missing-textures , missing_textures , max-tris=10 , max_tris=12 , max-verts=7 , max_verts=8 , max-islands=1 , max_components=2 ",
+    ) {
+        Ok(r) => r,
+        Err(e) => panic!("unexpected parse_gate_rules error: {e}"),
+    };
+    assert_eq!(rules.len(), 22);
+    assert!(rule_eq(rules[0], GateRule::NonManifold));
+    assert!(rule_eq(rules[2], GateRule::Boundary));
+    assert!(rule_eq(rules[7], GateRule::Degenerate));
+    assert!(rule_eq(rules[8], GateRule::FlippedNormals));
+    assert!(rule_eq(rules[12], GateRule::MissingUvs(0.0)));
+    assert!(rule_eq(rules[13], GateRule::MissingUvs(0.25)));
+    assert!(rule_eq(rules[14], GateRule::MissingTextures));
+    assert!(rule_eq(rules[16], GateRule::MaxTris(10)));
+    assert!(rule_eq(rules[18], GateRule::MaxVerts(7)));
+    assert!(rule_eq(rules[20], GateRule::MaxIslands(1)));
+    assert!(rule_eq(rules[21], GateRule::MaxIslands(2)));
+
+    let bad: [&str; 12] = [
+        "",
+        "   ",
+        "boundary,",
+        ",boundary",
+        "boundary,,degenerate",
+        "unknown",
+        "max-tris",
+        "max-tris=-1",
+        "max-verts=abc",
+        "missing-uvs=1.5",
+        "missing-uvs=-0.1",
+        "boundary=1",
+    ];
+    let mut bi: usize = 0;
+    while bi < bad.len() {
+        assert!(parse_gate_rules(bad[bi]).is_err());
+        bi += 1;
+    }
+
+    let diag = sample_diagnostics();
+    assert_eq!(missing_uv_ratio(&diag), 0.25);
+
+    let active = [
+        GateRule::NonManifold,
+        GateRule::Boundary,
+        GateRule::Degenerate,
+        GateRule::FlippedNormals,
+        GateRule::MissingUvs(0.25),
+        GateRule::MissingUvs(0.24),
+        GateRule::MissingTextures,
+        GateRule::MaxTris(12),
+        GateRule::MaxTris(11),
+        GateRule::MaxVerts(8),
+        GateRule::MaxVerts(7),
+        GateRule::MaxIslands(2),
+        GateRule::MaxIslands(1),
+    ];
+    let viols = evaluate_gates(&diag, active.as_slice());
+    assert_eq!(viols.len(), 9);
+    assert!(str_contains(viols[0].as_str(), "non-manifold"));
+    assert!(str_contains(viols[1].as_str(), "boundary"));
+    assert!(str_contains(viols[2].as_str(), "degenerate"));
+    assert!(str_contains(viols[3].as_str(), "flipped normals"));
+    assert!(str_contains(viols[4].as_str(), "missing UVs"));
+    assert!(str_contains(viols[5].as_str(), "missing texture"));
+    assert!(str_contains(viols[6].as_str(), "triangle count"));
+    assert!(str_contains(viols[7].as_str(), "vertex count"));
+    assert!(str_contains(viols[8].as_str(), "connected components"));
+
+    // Inverted normal triangles alone also trigger FlippedNormals.
+    let mut inv_only = sample_diagnostics();
+    inv_only.flipped_winding_edges = 0;
+    inv_only.inverted_normal_triangles = 1;
+    assert_eq!(
+        evaluate_gates(&inv_only, [GateRule::FlippedNormals].as_slice()).len(),
+        1
+    );
+    inv_only.inverted_normal_triangles = 0;
+    assert!(evaluate_gates(&inv_only, [GateRule::FlippedNormals].as_slice()).is_empty());
+
+    // Empty mesh has 0.0 missing_uv_ratio and passes MissingUvs(0.0).
+    let mut empty = sample_diagnostics();
+    empty.stats.triangle_count = 0;
+    empty.missing_uv_triangles = 0;
+    assert_eq!(missing_uv_ratio(&empty), 0.0);
+    assert!(evaluate_gates(&empty, [GateRule::MissingUvs(0.0)].as_slice()).is_empty());
 }
 
 #[test]
@@ -269,25 +565,146 @@ fn ssao_strength_resolution() {
 }
 
 #[test]
-fn stats_json_structure_and_normalization() {
-    let stats = MeshStats {
-        vertex_count: 8,
-        triangle_count: 12,
-        degenerate_triangles: 1,
-        boundary_edges: 2,
-        non_manifold_edges: 3,
-        bbox_min: Vec3 {
-            x: -1.5,
-            y: -0.0,
-            z: f32::NAN,
-        },
-        bbox_max: Vec3 {
-            x: 2.25,
-            y: 0.0,
-            z: f32::INFINITY,
-        },
-    };
-    let json = format_stats_json(&stats);
+fn stats_diagnostics_diff_and_escape_json() {
+    assert_eq!(
+        json_escape_str("a\"b\\c\nd\re\tf\x01\x1f").as_str(),
+        "a\\\"b\\\\c\\nd\\re\\tf\\u0001\\u001f"
+    );
+
+    let diag = sample_diagnostics();
+    let json = format_stats_json(&diag.stats);
     let expected = "{\n  \"vertex_count\": 8,\n  \"triangle_count\": 12,\n  \"degenerate_triangles\": 1,\n  \"boundary_edges\": 2,\n  \"non_manifold_edges\": 3,\n  \"bbox_min\": [-1.5, 0.0, 0.0],\n  \"bbox_max\": [2.25, 0.0, 0.0]\n}\n";
     assert_eq!(json.as_str(), expected);
+
+    let djson = format_diagnostics_json(&diag, None);
+    assert!(str_contains(djson.as_str(), "\"vertex_count\": 8"));
+    assert!(str_contains(djson.as_str(), "\"triangle_count\": 12"));
+    assert!(str_contains(djson.as_str(), "\"degenerate_triangles\": 1"));
+    assert!(str_contains(djson.as_str(), "\"boundary_edges\": 2"));
+    assert!(str_contains(djson.as_str(), "\"non_manifold_edges\": 3"));
+    assert!(str_contains(djson.as_str(), "\"bbox_min\": [-1.5, 0.0, 0.0]"));
+    assert!(str_contains(djson.as_str(), "\"bbox_max\": [2.25, 0.0, 0.0]"));
+    assert!(str_contains(djson.as_str(), "\"connected_components\": 2"));
+    assert!(str_contains(djson.as_str(), "\"flipped_winding_edges\": 1"));
+    assert!(str_contains(djson.as_str(), "\"inverted_normal_triangles\": 4"));
+    assert!(str_contains(djson.as_str(), "\"has_uvs\": true"));
+    assert!(str_contains(djson.as_str(), "\"missing_uv_triangles\": 3"));
+    assert!(str_contains(djson.as_str(), "\"missing_uv_ratio\": 0.25"));
+    assert!(str_contains(djson.as_str(), "\"uv_min\": [0.0, -0.25]"));
+    assert!(str_contains(djson.as_str(), "\"uv_max\": [1.5, 1]"));
+    assert!(str_contains(djson.as_str(), "\"uv_out_of_unit_box\": 2"));
+    assert!(str_contains(djson.as_str(), "\"material_count\": 1"));
+    assert!(str_contains(djson.as_str(), "\"texture_count\": 2"));
+    assert!(str_contains(djson.as_str(), "\"valid_texture_count\": 1"));
+    assert!(str_contains(djson.as_str(), "\"missing_texture_refs\": 1"));
+    assert!(str_contains(djson.as_str(), "\"texture_bytes\": 1024"));
+    assert!(!str_contains(djson.as_str(), "\"gate_passed\""));
+
+    let viols = [String::from("bad \"mesh\"")];
+    let djson_gate = format_diagnostics_json(&diag, Some(viols.as_slice()));
+    assert!(str_contains(djson_gate.as_str(), "\"gate_passed\": false"));
+    assert!(str_contains(djson_gate.as_str(), "\"violations\": [\"bad \\\"mesh\\\"\"]"));
+
+    let metrics = DiffMetrics {
+        total_pixels: 400,
+        changed_pixels: 40,
+        silhouette_diff_pixels: 10,
+        mean_rgb_delta: 0.125,
+        max_rgb_delta: 0.75,
+        mean_depth_delta: 0.05,
+        max_depth_delta: 0.5,
+        changed_ratio: 0.1,
+    };
+    let diff_j = format_diff_json(&diag, &diag, &metrics, Some(0.05), Some(false));
+    assert!(str_contains(diff_j.as_str(), "\"total_pixels\": 400"));
+    assert!(str_contains(diff_j.as_str(), "\"changed_pixels\": 40"));
+    assert!(str_contains(diff_j.as_str(), "\"silhouette_diff_pixels\": 10"));
+    assert!(str_contains(diff_j.as_str(), "\"mean_rgb_delta\": 0.125"));
+    assert!(str_contains(diff_j.as_str(), "\"max_rgb_delta\": 0.75"));
+    assert!(str_contains(diff_j.as_str(), "\"mean_depth_delta\": 0.05"));
+    assert!(str_contains(diff_j.as_str(), "\"max_depth_delta\": 0.5"));
+    assert!(str_contains(diff_j.as_str(), "\"changed_ratio\": 0.1"));
+    assert!(str_contains(diff_j.as_str(), "\"mesh_a\": {"));
+    assert!(str_contains(diff_j.as_str(), "\"mesh_b\": {"));
+    assert!(str_contains(diff_j.as_str(), "\"fail_on_diff\": 0.05"));
+    assert!(str_contains(diff_j.as_str(), "\"gate_passed\": false"));
+}
+
+#[test]
+fn batch_manifest_array_and_defaults_forms() {
+    let arr_manifest = b"[{\"id\":\"j1\",\"input\":\"a.obj\",\"out\":\"a.png\",\"views\":4,\"ssaa\":2,\"fail_on\":\"boundary\"},{\"input\":\"b.ply\",\"views\":\"1\",\"stats_only\":true,\"fail_on\":[\"degenerate\",\"max-tris=100\"]}]";
+    let jobs1 = match parse_manifest(arr_manifest) {
+        Ok(j) => j,
+        Err(e) => panic!("unexpected manifest error: {e}"),
+    };
+    assert_eq!(jobs1.len(), 2);
+    match &jobs1[0] {
+        Ok(j) => {
+            assert!(match j.id {
+                Some(ref s) => s.as_str() == "j1",
+                None => false,
+            });
+            assert_eq!(j.opts.input.as_str(), "a.obj");
+            assert_eq!(j.opts.out_path.as_str(), "a.png");
+            assert!(j.opts.views == ViewMode::FourView);
+            assert_eq!(j.opts.ssaa, 2);
+            assert_eq!(j.opts.fail_on.len(), 1);
+            assert!(rule_eq(j.opts.fail_on[0], GateRule::Boundary));
+        }
+        Err(e) => panic!("unexpected job0 error: {}", e.message),
+    }
+    match &jobs1[1] {
+        Ok(j) => {
+            assert!(j.id.is_none());
+            assert_eq!(j.opts.input.as_str(), "b.ply");
+            assert!(j.opts.views == ViewMode::Single);
+            assert!(j.opts.stats_only);
+            assert_eq!(j.opts.fail_on.len(), 2);
+            assert!(rule_eq(j.opts.fail_on[0], GateRule::Degenerate));
+            assert!(rule_eq(j.opts.fail_on[1], GateRule::MaxTris(100)));
+        }
+        Err(e) => panic!("unexpected job1 error: {}", e.message),
+    }
+
+    let obj_manifest = b"{\"defaults\":{\"shader\":\"wireframe\",\"size\":\"512x256\",\"up\":\"z\",\"ssaa\":2,\"yaw\":10,\"pitch\":5,\"fov\":40,\"use_blend_camera\":true,\"ssao\":0.4,\"no_ssao\":false,\"stats_json\":\"d.json\",\"fail_on\":[\"boundary\"]},\"jobs\":[{\"id\":\"inherit\",\"input\":\"c.blend\"},{\"id\":\"override\",\"input\":\"d.obj\",\"shader\":\"clay\",\"fail_on\":[]},{\"id\":\"bad\"}]}";
+    let jobs2 = match parse_manifest(obj_manifest) {
+        Ok(j) => j,
+        Err(e) => panic!("unexpected obj manifest error: {e}"),
+    };
+    assert_eq!(jobs2.len(), 3);
+    match &jobs2[0] {
+        Ok(j) => {
+            assert_eq!(j.opts.width, 512);
+            assert_eq!(j.opts.height, 256);
+            assert!(j.opts.up_axis == Some(UpAxis::PosZ));
+            assert_eq!(j.opts.ssaa, 2);
+            assert_eq!(j.opts.yaw_deg, Some(10.0));
+            assert_eq!(j.opts.pitch_deg, Some(5.0));
+            assert_eq!(j.opts.fov_y_deg, Some(40.0));
+            assert!(j.opts.use_blend_camera);
+            assert_eq!(j.opts.ssao, Some(0.4));
+            assert_eq!(j.opts.fail_on.len(), 1);
+            assert!(match j.opts.stats_json_path {
+                Some(ref s) => s.as_str() == "d.json",
+                None => false,
+            });
+        }
+        Err(e) => panic!("unexpected inherit job error: {}", e.message),
+    }
+    match &jobs2[1] {
+        Ok(j) => {
+            assert!(match j.opts.shader {
+                Some(ref s) => s.as_str() == "clay",
+                None => false,
+            });
+            assert!(j.opts.fail_on.is_empty());
+        }
+        Err(e) => panic!("unexpected override job error: {}", e.message),
+    }
+    assert!(jobs2[2].is_err());
+
+    assert!(parse_manifest(b"{}").is_err());
+    assert!(parse_manifest(b"{\"jobs\":\"nope\"}").is_err());
+    assert!(parse_manifest(b"not json").is_err());
+    assert!(parse_manifest(b"{\"defaults\":{\"stats_json\":\"-\"},\"jobs\":[]}").is_err());
 }

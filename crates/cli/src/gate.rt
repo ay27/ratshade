@@ -1,0 +1,245 @@
+//! Quality gate rule parsing and evaluation against `mesh_io::MeshDiagnostics`.
+
+use mesh_io::MeshDiagnostics;
+
+#[derive(Clone, Copy)]
+pub enum GateRule {
+    NonManifold,
+    Boundary,
+    Degenerate,
+    FlippedNormals,
+    MissingUvs(f32),
+    MissingTextures,
+    MaxTris(usize),
+    MaxVerts(usize),
+    MaxIslands(usize),
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn trim_ascii(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start: usize = 0;
+    let mut end: usize = bytes.len();
+    while start < end && is_ascii_ws(bytes[start]) {
+        start += 1;
+    }
+    while end > start && is_ascii_ws(bytes[end - 1]) {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn parse_gate_usize(s: &str, rule: &str) -> Result<usize, String> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return Err(format!("missing integer value for --fail-on rule '{rule}'"));
+    }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b < b'0' || b > b'9' {
+            return Err(format!(
+                "invalid integer for --fail-on rule '{rule}': '{s}'"
+            ));
+        }
+        i += 1;
+    }
+    match s.parse::<usize>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!(
+            "integer out of range for --fail-on rule '{rule}': '{s}'"
+        )),
+    }
+}
+
+fn parse_gate_ratio(s: &str, rule: &str) -> Result<f32, String> {
+    if s.is_empty() {
+        return Err(format!("missing ratio value for --fail-on rule '{rule}'"));
+    }
+    let val = match s.parse::<f32>() {
+        Ok(v) => v,
+        Err(_) => {
+            return Err(format!(
+                "invalid ratio for --fail-on rule '{rule}': '{s}'"
+            ));
+        }
+    };
+    if !val.is_finite() || !(val >= 0.0 && val <= 1.0) {
+        return Err(format!(
+            "invalid ratio for --fail-on rule '{rule}': '{s}' (expected finite value in 0..=1)"
+        ));
+    }
+    Ok(val)
+}
+
+fn parse_single_rule(raw: &str) -> Result<GateRule, String> {
+    let trimmed = trim_ascii(raw);
+    if trimmed.is_empty() {
+        return Err(String::from("empty rule in --fail-on"));
+    }
+    match trimmed.split_once('=') {
+        None => match trimmed {
+            "non-manifold" | "non_manifold" => Ok(GateRule::NonManifold),
+            "boundary" | "open-edges" | "open_edges" | "non-watertight" | "non_watertight" => {
+                Ok(GateRule::Boundary)
+            }
+            "degenerate" => Ok(GateRule::Degenerate),
+            "flipped-normals" | "flipped_normals" | "flipped-winding" | "flipped_winding" => {
+                Ok(GateRule::FlippedNormals)
+            }
+            "missing-uvs" | "missing_uvs" => Ok(GateRule::MissingUvs(0.0)),
+            "missing-textures" | "missing_textures" => Ok(GateRule::MissingTextures),
+            "max-tris" | "max_tris" | "max-verts" | "max_verts" | "max-islands"
+            | "max_islands" | "max-components" | "max_components" => {
+                Err(format!("--fail-on rule '{trimmed}' requires '=N'"))
+            }
+            _ => Err(format!("unknown --fail-on rule: '{trimmed}'")),
+        },
+        Some((raw_key, raw_val)) => {
+            let key = trim_ascii(raw_key);
+            let val = trim_ascii(raw_val);
+            match key {
+                "missing-uvs" | "missing_uvs" => Ok(GateRule::MissingUvs(parse_gate_ratio(val, key)?)),
+                "max-tris" | "max_tris" => Ok(GateRule::MaxTris(parse_gate_usize(val, key)?)),
+                "max-verts" | "max_verts" => Ok(GateRule::MaxVerts(parse_gate_usize(val, key)?)),
+                "max-islands" | "max_islands" | "max-components" | "max_components" => {
+                    Ok(GateRule::MaxIslands(parse_gate_usize(val, key)?))
+                }
+                "non-manifold" | "non_manifold" | "boundary" | "open-edges" | "open_edges"
+                | "non-watertight" | "non_watertight" | "degenerate" | "flipped-normals"
+                | "flipped_normals" | "flipped-winding" | "flipped_winding"
+                | "missing-textures" | "missing_textures" => {
+                    Err(format!("--fail-on rule '{key}' does not accept a value"))
+                }
+                _ => Err(format!("unknown --fail-on rule: '{key}'")),
+            }
+        }
+    }
+}
+
+/// Parses comma-separated gate rules, rejecting empty specifications and empty items.
+pub fn parse_gate_rules(spec: &str) -> Result<Vec<GateRule>, String> {
+    let trimmed = trim_ascii(spec);
+    if trimmed.is_empty() {
+        return Err(String::from("--fail-on requires at least one rule"));
+    }
+    let bytes = trimmed.as_bytes();
+    let mut rules: Vec<GateRule> = Vec::new();
+    let mut start: usize = 0;
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == b',' {
+            rules.push(parse_single_rule(&trimmed[start..i])?);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    rules.push(parse_single_rule(&trimmed[start..bytes.len()])?);
+    Ok(rules)
+}
+
+/// Returns the fraction of triangles missing UVs, or `0.0` for empty meshes.
+pub fn missing_uv_ratio(diag: &MeshDiagnostics) -> f32 {
+    let total = diag.stats.triangle_count;
+    if total == 0 {
+        return 0.0;
+    }
+    let ratio = ((diag.missing_uv_triangles as f64) / (total as f64)) as f32;
+    if !ratio.is_finite() || ratio == 0.0 {
+        0.0
+    } else {
+        ratio
+    }
+}
+
+/// Evaluates all gate rules against `diag`, returning violation messages (empty = passed).
+pub fn evaluate_gates(diag: &MeshDiagnostics, rules: &[GateRule]) -> Vec<String> {
+    let mut violations: Vec<String> = Vec::new();
+    let mut i: usize = 0;
+    while i < rules.len() {
+        match rules[i] {
+            GateRule::NonManifold => {
+                if diag.stats.non_manifold_edges > 0 {
+                    violations.push(format!(
+                        "non-manifold edges: {}",
+                        diag.stats.non_manifold_edges
+                    ));
+                }
+            }
+            GateRule::Boundary => {
+                if diag.stats.boundary_edges > 0 {
+                    violations.push(format!(
+                        "boundary edges: {}",
+                        diag.stats.boundary_edges
+                    ));
+                }
+            }
+            GateRule::Degenerate => {
+                if diag.stats.degenerate_triangles > 0 {
+                    violations.push(format!(
+                        "degenerate triangles: {}",
+                        diag.stats.degenerate_triangles
+                    ));
+                }
+            }
+            GateRule::FlippedNormals => {
+                if diag.flipped_winding_edges > 0 || diag.inverted_normal_triangles > 0 {
+                    violations.push(format!(
+                        "flipped normals: {} flipped winding edges, {} inverted normal triangles",
+                        diag.flipped_winding_edges, diag.inverted_normal_triangles
+                    ));
+                }
+            }
+            GateRule::MissingUvs(max_ratio) => {
+                let total = diag.stats.triangle_count;
+                if total > 0 {
+                    let ratio_f64 = (diag.missing_uv_triangles as f64) / (total as f64);
+                    if ratio_f64 > (max_ratio as f64) {
+                        let ratio_f32 = missing_uv_ratio(diag);
+                        violations.push(format!(
+                            "missing UVs: {}/{} triangles (ratio {} > {})",
+                            diag.missing_uv_triangles, total, ratio_f32, max_ratio
+                        ));
+                    }
+                }
+            }
+            GateRule::MissingTextures => {
+                if diag.missing_texture_refs > 0 {
+                    violations.push(format!(
+                        "missing texture refs: {}",
+                        diag.missing_texture_refs
+                    ));
+                }
+            }
+            GateRule::MaxTris(limit) => {
+                if diag.stats.triangle_count > limit {
+                    violations.push(format!(
+                        "triangle count {} exceeds max-tris {}",
+                        diag.stats.triangle_count, limit
+                    ));
+                }
+            }
+            GateRule::MaxVerts(limit) => {
+                if diag.stats.vertex_count > limit {
+                    violations.push(format!(
+                        "vertex count {} exceeds max-verts {}",
+                        diag.stats.vertex_count, limit
+                    ));
+                }
+            }
+            GateRule::MaxIslands(limit) => {
+                if diag.connected_components > limit {
+                    violations.push(format!(
+                        "connected components {} exceeds max-islands {}",
+                        diag.connected_components, limit
+                    ));
+                }
+            }
+        }
+        i += 1;
+    }
+    violations
+}
