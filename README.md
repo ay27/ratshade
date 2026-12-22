@@ -4,15 +4,37 @@
 
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.glb`, and `.blend` meshes (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd, with packed or external `//...` PNG/JPEG textures, PBR materials, clay, wireframe, backface winding, normals, UV checkerboard, albedo, and linear depth) without installing Blender, Mesa, or GPU drivers.
 
-> Status: **v0.3 — all 7 crates AnTT-verified**, compiled to a **910.4 KiB (932,232 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`).
+> Status: **v0.3.0 — all 7 crates AnTT-verified**, compiled to a **926.4 KiB (948,592 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`).
 > License: MIT.
+
+| `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
+| :---: | :---: |
+| ![DamagedHelmet 4-view PBR render](docs/images/damaged_helmet_4view.jpg) | ![DamagedHelmet PBR render](docs/images/damaged_helmet_pbr.jpg) |
+| `BoomBox` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) | `DamagedHelmet` (`.glb`, wireframe `1600×1200 --ssaa 2`) |
+| ![BoomBox PBR render](docs/images/boombox_pbr.jpg) | ![DamagedHelmet wireframe render](docs/images/damaged_helmet_wireframe.jpg) |
+
+---
+
+## Quick Start (Prebuilt Linux Binary)
+
+Download the single proved static `x86_64-linux` binary from the [v0.3.0 Release](https://github.com/ay27/ratshade/releases/tag/v0.3.0) (no Blender, Mesa, glibc, or GPU drivers needed):
+
+```sh
+curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.3.0/ratshade-linux-x86_64 -o ratshade
+curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.3.0/SHA256SUMS.txt | sha256sum -c -
+chmod +x ratshade
+
+./ratshade scene.blend --out pbr.png
+./ratshade model.glb --views 4 --size 2048x2048 --ssaa 2 --out sheet.png
+./ratshade mesh.obj -s wireframe --stats-json stats.json --out wire.png
+```
 
 ---
 
 ## Highlights
 
-- **Zero runtime dependencies**: Single static `x86_64-linux` PIE ELF (`932,232` bytes) built with Rattle's verified O3 backend — **1,550x smaller** than a headless Blender 3.6.23 installation (`1.3 GiB`).
-- **Native `.blend` support (Blender 2.8–3.6, 4.5, 5.x)**: Pure-Rattle SDNA + `LargeBHead8` / `AttributeStorage` / `CustomData` / legacy `MVert`/`MPoly` loader, uncompressed + Gzip (`img_dec`) + parallel seekable multi-frame Zstd (`zstd_dec`), `obmat` and recursive TRS/`parentinv` hierarchies, Principled BSDF / `SeparateColor` / `NormalMap` / `Mix` / glTF-AO node graphs, packed PNG/JPEG (parallel decode via `std::thread::join`), and unpacked external relative (`//...`) / absolute texture references with graceful fallback. Defaults automatically to `--up z` and `--shader pbr`.
+- **Zero runtime dependencies**: Single static `x86_64-linux` PIE ELF (`948,592` bytes) built with Rattle's verified O3 backend — **1,523x smaller** than a headless Blender 3.6.23 installation (`1.3 GiB`).
+- **Native `.blend` support (Blender 2.8–3.6, 4.5, 5.x)**: Pure-Rattle SDNA + `LargeBHead8` / `AttributeStorage` / `CustomData` / legacy `MVert`/`MPoly` loader, uncompressed + Gzip (`img_dec`) + parallel seekable multi-frame Zstd (`zstd_dec`), `obmat` and recursive TRS/`parentinv` hierarchies, Principled BSDF / `ShaderNodeGroup` / `VectorMath` / `CombineColor` / `SeparateColor` / `NormalMap` / `Mix` / glTF-AO node graphs (including RG-Normal + B-Roughness packed maps), packed PNG/JPEG (parallel decode via `std::thread::join`), and unpacked external relative (`//...`) / absolute texture references with graceful fallback. Defaults automatically to `--up z` and `--shader pbr`.
 - **glTF 2.0 `.glb` + PBR out of the box**: Pure-Rattle JSON parser, glTF 2.0 scene/node transform & material loader, **multithreaded** PNG + Baseline (`SOF0`) & Progressive (`SOF2`) JPEG decoding (`std::thread::join`), bilinear sRGB/linear sampling, TBN normal mapping, and `ALPHA_MASK` cutout.
 - **Fast headless diagnostics**: Multithreaded 32x32 CPU tile rasterizer with tight 8-corner AABB-projected auto-framing, camera-relative lighting, `--up` axis override, 4-view contact sheets, SSAA 2x, pure Rattle PNG output, and JSON topology stats (`--stats-json`).
 - **Provably terminating Shader DSL (`.rsl`)**: Pure, loop-free fragment expression language compiled to a strictly-forward flat register bytecode VM with zero FFI and no runtime `mmap`.
@@ -34,7 +56,7 @@ All 7 crates and all 7 test suites pass full AnTT theorem checking and typing (`
 | `crates/rasterizer` | Auto-framing camera, 32x32 tile rasterizer, Z-buffer, bilinear sRGB/linear texturing, TBN normal mapping, `ALPHA_MASK`, barycentric wireframe, `std::thread::join` parallelism | `valid_fb` (`pixels.len() ≡ width * height * 3`) on `fill_framebuffer`, `render_with_camera`, `render_quadrant`, `render`; checked overflow-free pixel/texel/tile indexing and dimension preservation in `blit_tile`/`blit_region` |
 | `crates/cli` | CLI driver (`#![dialect(Rust)]`), 8 built-in presets, format/magic detection (`.blend`/`.glb`/`.ply`/`.obj`), format-aware defaults (`--up z` & `--shader pbr` for `.blend`), multi-view sheets, `--stats-json` | Full end-to-end AnTT verdict on `ratshade`, `ratshade_o3`, and `cli_test` calling all verified library crates |
 
-> **`.blend` scope & limits**: Reads stored static mesh geometry and `Principled BSDF` / `Emission` / `MixShader` / `NormalMap` / `SeparateColor` / `SeparateRGB` / `Mix` / `MixRGB` / glTF `Occlusion` node graphs (packed PNG/JPEG or external `//...` / absolute files relative to the `.blend` directory, degrading gracefully if missing). Does **not** evaluate unapplied modifiers, Geometry Nodes, armature/shape-key deformations, complex procedural shader trees, or linked external `.blend` libraries.
+> **`.blend` scope & limits**: Reads stored static mesh geometry and `Principled BSDF` / `Emission` / `MixShader` / `ShaderNodeGroup` (`NT\0\0`) / `VectorMath` / `CombineColor` / `NormalMap` / `SeparateColor` / `SeparateRGB` / `Mix` / `MixRGB` / glTF `Occlusion` node graphs (including RG-Normal + B-Roughness packed maps, packed PNG/JPEG, or external `//...` / absolute files relative to the `.blend` directory, degrading gracefully if missing). Does **not** evaluate unapplied modifiers, Geometry Nodes, armature/shape-key deformations, complex procedural shader trees, or linked external `.blend` libraries.
 
 ---
 
@@ -42,7 +64,7 @@ All 7 crates and all 7 test suites pass full AnTT theorem checking and typing (`
 
 Cold-start wall-clock time (process launch to PNG written on disk), **1 warmup + 3 timed runs (median reported)**, on Linux `x86_64` with **AMD EPYC 7K62** (`32` vCPUs / `16` physical cores).
 
-- **Binary footprint**: proved `ratshade_o3` = **910.4 KiB** (`932,232` bytes, static PIE ELF) vs Blender (`/usr/blender`) = **1.3 GiB** (`1,444,908,738` bytes) — **1,550x smaller** (v0.2 GLB build was 661.9 KiB / `677,832` B, **2,132x** smaller; v0.1 OBJ/PLY-only build was 446.8 KiB / `457,488` B, **3,158x** smaller).
+- **Binary footprint**: proved `ratshade_o3` = **926.4 KiB** (`948,592` bytes, static PIE ELF) vs Blender (`/usr/blender`) = **1.3 GiB** (`1,444,908,738` bytes) — **1,523x smaller** (v0.2 GLB build was 661.9 KiB / `677,832` B, **2,132x** smaller; v0.1 OBJ/PLY-only build was 446.8 KiB / `457,488` B, **3,158x** smaller).
 - **Blender mode note**: `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, so headless Blender comparisons use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, 800x600 RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR GLB).
 - **OBJ/PLY clay models** (measured on v0.1 `ratshade_o3`): `stanford-bunny.obj`, `nefertiti.obj`, `armadillo.obj`, and `xyzrgb_dragon.obj` from `alecjacobson/common-3d-test-models`, plus synthetic `torus_500k.ply` generated via `bench/gen_mesh.py`.
 
@@ -65,7 +87,7 @@ Cold-start wall-clock time (process launch to PNG written on disk), **1 warmup +
 
 > Parallelizing `img_dec` across `--threads` via `std::thread::join` cut `DamagedHelmet` cold-start from **1.71 s → 653.4 ms** (**2.6x faster**), `Avocado` from **513.9 → 252.1 ms**, and `BoomBox` from **650.5 → 302.6 ms** — beating Blender Cycles 1spp on all 4 models. At high resolution with `--ssaa 2` (`1600×1200`, 3200×2400 internal samples): `BoxTextured` **963.9 ms**, `Avocado` **1.05 s**, `BoomBox` **1.08 s**, `DamagedHelmet` **1.34 s** (`wireframe` **835.0 ms**), and `DamagedHelmet` `2048×2048 --views 4 --ssaa 2` **4.12 s**.
 
-- **Blender `.blend` files (3.6.23 / 4.5.5 LTS / 5.2.6 LTS)** (measured on proved `ratshade_o3`, `932,232` B, auto `--up z` and `--shader pbr`, `800×600` cold-start):
+- **Blender `.blend` files (3.6.23 / 4.5.5 LTS / 5.2.6 LTS)** (measured on proved v0.3 `ratshade_o3`, `932,232` B prior to `ShaderNodeGroup` / RG-normal extension, auto `--up z` and `--shader pbr`, `800×600` cold-start):
 
 | Model | File | Format | `ratshade` 1t | `ratshade` auto | Blender 3.6 Cycles 1spp | Speedup vs 1spp |
 | --- | ---: | --- | ---: | ---: | ---: | ---: |
@@ -165,7 +187,7 @@ python3 bench/gen_mesh.py --malformed --out bench/fixtures/bad.obj
 - [x] **Phase 3 (Benchmarks)**: Complex public 3D models vs headless Blender 3.6.23 Cycles CPU benchmark (`bench/fetch_models.sh`, `bench/blender_render.py`, `bench/bench_compare.py`).
 - [x] **Phase 3 (Diagnostics UX)**: Camera-relative lighting (`view_normal` / `view_face_normal`) across all lit presets and `--up <axis>` model up-axis override.
 - [x] **v0.2 (GLB + Textures + PBR)**: Pure-Rattle `img_dec` (PNG + Baseline `SOF0` & Progressive `SOF2` JPEG), JSON + glTF 2.0 `.glb` loader with parallel texture decoding (`parse_glb_with_threads`), tight AABB-projected auto-framing, pre-sampled PBR `FragCtx` inputs, `pbr`/`albedo` presets, bilinear sRGB/linear texturing, TBN normal mapping, and `ALPHA_MASK` (`677,832` B proved static ELF, validated on Khronos `BoxTextured`, `DamagedHelmet`, `Avocado`, `BoomBox`).
-- [x] **v0.3 (Blender `.blend`)**: Pure-Rattle RFC 8878 `zstd_dec` (multi-frame + seekable parallel), Gzip in `img_dec`, `.blend` SDNA + Blender 5.x `LargeBHead8` / `AttributeStorage` (with scoped `DATA` pointer lookup) + 3.4–4.5 `CustomData` + legacy `MVert`/`MPoly`, `obmat` & recursive TRS/`parentinv`, Principled/Emission/NormalMap/SeparateColor/Mix/glTF-AO shader graphs, packed + external `//...` textures, auto `--up z` & `--shader pbr` (`932,232` B proved static ELF, verified on real Blender 3.6.23 / 4.5.5 / 5.2.6 files).
+- [x] **v0.3.0 (Blender `.blend` + Release)**: Pure-Rattle RFC 8878 `zstd_dec` (multi-frame + seekable parallel), Gzip in `img_dec`, `.blend` SDNA + Blender 5.x `LargeBHead8` / `AttributeStorage` (with scoped `DATA` pointer lookup) + 3.4–4.5 `CustomData` + legacy `MVert`/`MPoly`, `obmat` & recursive TRS/`parentinv`, Principled/Emission/MixShader/`ShaderNodeGroup`/`VectorMath`/`CombineColor`/NormalMap/SeparateColor/Mix/glTF-AO shader graphs + RG-Normal/B-Roughness reconstruction, packed + external `//...` textures, auto `--up z` & `--shader pbr`, prebuilt static-PIE Release binary (`948,592` B, zero `DT_NEEDED`).
 - [ ] **v0.4 (Follow-up)**: `ALPHA_BLEND` sorting, formal AnTT proof of `shader_dsl` AST≡VM equivalence, Agent Skill / MCP wrapper, published GitHub Release binary, screen-space AO.
 
 ---
