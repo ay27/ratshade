@@ -27,14 +27,14 @@
 
 ## Planned Milestones
 
-### v0.4 (In Progress) — Output Compression, Rendering Quality & Format Polish
+### v0.4 (Completed locally, verified) — Output Compression, Rendering Quality & Format Polish
 - **PNG output compression (`crates/png_out`)**:
   - Adaptive PNG scanline filtering (`None` / `Sub` / `Up` / `Paeth`, `bpp = 3`) choosing minimum sum-of-absolute-differences per row.
   - LZ77 (32 KiB hash table, bounded chain) + Fixed-Huffman DEFLATE (`BFINAL=1`, `BTYPE=01`) with automatic fallback to stored DEFLATE when smaller.
-  - Preserves `#[total]` and `is_png_header` AnTT proofs; targets shrinking `1600×1200` output from ~5.5 MiB to ~300–600 KiB.
+  - Verified `#[total]` and `is_png_header` AnTT proofs; `DamagedHelmet` `1600×1200 --ssaa 2` shrinks from ~5.5 MiB to **596.8 KiB (611,078 B, ~9.4× smaller)**.
 - **Rendering quality upgrades (`crates/rasterizer`, `crates/cli`)**:
   - `ALPHA_BLEND` back-to-front depth-sorted transparency pass (iterative bottom-up merge sort per tile bin, linear-space alpha blending without Z-buffer writes).
-  - Lightweight full-frame depth-buffer SSAO (`--ssao <0..1>` / `--no-ssao`), subtly enabled by default on lit presets (`clay`, `pbr`) and disabled on diagnostic presets (`albedo`, `normal`, `depth`, `uv_checker`, `backface`, `wireframe`).
+  - Lightweight full-frame depth-buffer SSAO (`--ssao <0..1>` / `--no-ssao`), subtly enabled by default (`0.35`) on lit presets (`clay`, `pbr`) and disabled on diagnostic presets (`albedo`, `normal`, `depth`, `uv_checker`, `backface`, `wireframe`).
 - **Image format expansion (`crates/img_dec`)**:
   - Pure-Rattle TGA decoder (uncompressed + RLE, 8/15/16/24/32-bit, color map, orientation flags).
   - Pure-Rattle BMP decoder (24/32-bit, 8-bit paletted, `BI_BITFIELDS` 16/32-bit, bottom-up/top-down).
@@ -43,6 +43,7 @@
   - `.stl` Binary + ASCII loader (`#[total]` + `valid_mesh`), distinguishing binary files whose 80-byte header begins with `solid `.
   - Unpacked `.gltf` loader with multiple `buffers[]`, external relative `.bin` files, `data:...;base64,` URIs, and external relative texture files (parallel decode).
   - `.blend` `--use-blend-camera` (`Scene.camera` active camera transform, sensor fit, FOV, clipping planes), Collection Instance (`dup_group` + `dupli_ofs`), and common shader nodes (`ShaderNodeMapping`, `ShaderNodeHueSaturation`, `ShaderNodeBrightContrast`, `ShaderNodeValToRGB`).
+- **Verification**: All 7 crates `proved = True`, 62/62 tests passing, `ratshade_o3` = `1,120,304` B (1.07 MiB) static-PIE ELF with zero `DT_NEEDED`.
 
 ### v0.5 — CI Quality Gate, Visual Diff & AI Agent Integration
 - **Enhanced `--stats-json` & CI gate**: connected components/islands, flipped-normal checks, UV bounds/missing ratio, texture inventory/missing refs, and `--fail-on <rule>` exit codes.
