@@ -26,7 +26,8 @@ All Blender comparisons measure **cold-start wall-clock time** (process launch t
 | v0.4.0 (PNG deflate, SSAO, STL/TGA/BMP) | `1,120,304` B (`1.07 MiB`) | — | 7/7 crates (62/62 tests) |
 | v0.5.0 (CI gate, diff, batch, MCP) | `1,263,120` B (`1.20 MiB`) | — | 7/7 crates (73/73 tests + 8/8 MCP) |
 | v0.6.0 (`AST≡VM` proof, total stats) | `1,258,552` B (`1.20 MiB`) | — | 7/7 crates + `crate_bench` (77/77 + 8/8 MCP) |
-| **v1.0.0 (`param` uniforms, bg/light, 16K cap)** | **`1,404,928` B (`1.34 MiB`)** | **1,028× smaller** | **7/7 crates + `crate_bench` (89/89 + 9/9 MCP)** |
+| v1.0.0 (`param` uniforms, bg/light, 16K cap) | `1,404,928` B (`1.34 MiB`) | 1,028× smaller | 7/7 crates + `crate_bench` (89/89 + 9/9 MCP) |
+| **v1.1.0 (FBX, `.hdr`, RGBA PNG, views/ortho, `serve-jsonl`, totality, Action)** | **`1,772,496` B (`1.69 MiB`)** | **815× smaller** | **7/7 crates + `crate_bench` (113/113 + 11/11 MCP, 308 `#[total]`)** |
 
 ### OBJ / PLY Clay Models (measured on v0.1 `ratshade_o3`, `457,488` B)
 
@@ -140,6 +141,19 @@ Measured in-process with `//bench:crate_bench` (**`426,048` B / `416.1 KiB`**, O
 | `synth gradient+grain` | 1600×1200 | 5.49 MiB | 2.87 MiB | 52.3% | **155.54 ms** | 35.3 MiB/s |
 | `synth gradient+grain` | 2048×2048 | 12.00 MiB | 6.11 MiB | 50.9% | **324.12 ms** | **37.0 MiB/s** |
 | `synth noise (stored)` | 800×600 | 1.37 MiB | 1.37 MiB | 100.0% | **61.47 ms** | 22.3 MiB/s |
+
+`v1.1.0` adds `png-rgba` (`crate_bench` = `442,928` B, 0 `DT_NEEDED`, 308 `#[total]` functions across the repo): `800×600` **51.73 ms** (`35.4 MiB/s`, 46.0%), `1600×1200` **182.61 ms** (`40.1 MiB/s`, 41.4%), `2048×2048` **381.33 ms** (`42.0 MiB/s`, 40.1%), `noise` **80.84 ms** (`22.6 MiB/s`), and real Radiance `.hdr` decode (`StinsonBeach.hdr`, `1024×512`, `1.46 MiB`) **42.78 ms** (`12.25 Mpx/s`, `46.75 MiB/s`).
+
+### `v1.1.0` Runtime & Throughput Gains vs `v1.0.0` (`1w+7i` median, AMD EPYC 7K62 32c)
+
+| Workload | `v1.0.0` | `v1.1.0` | Delta |
+| --- | ---: | ---: | ---: |
+| `DamagedHelmet.glb` PBR `1200×900` (`-t 1`) | 3,179.92 ms | **2,809.52 ms** | **-11.6% (1.13×)** |
+| `stanford-bunny` clay `1200×900` (`-t 1`) | 423.04 ms | **384.49 ms** | **-9.1% (1.10×)** |
+| `DamagedHelmet.glb` PBR `1200×900` (`-t 0`) | 798.70 ms | **757.73 ms** | **-5.1% (1.05×)** |
+| `DamagedHelmet_52_zst.blend` PBR `1200×900` (`-t 0`) | 825.00 ms | **787.96 ms** | **-4.5% (1.05×)** |
+| `--serve-jsonl` (20× `bunny` clay `800×600`, `-t 0`) | 2,385.60 ms (cold) | **2,137.81 ms** | **-10.4% (1.12×, ~13 ms saved/call)** |
+| `--batch --jobs 4` vs `--jobs 1` (4 meshes `800×600`) | 1,072.23 ms (`-j 1`) | **778.74 ms** (`-j 4`) | **-27.4% (1.38×)** |
 
 ---
 

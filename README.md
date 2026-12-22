@@ -1,19 +1,23 @@
 # ratshade
 
 [![CI](https://github.com/ay27/ratshade/actions/workflows/ci.yml/badge.svg)](https://github.com/ay27/ratshade/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ay27/ratshade?label=release)](https://github.com/ay27/ratshade/releases)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![Static PIE](https://img.shields.io/badge/ELF-0%20DT__NEEDED-0ea5e9)](https://github.com/ay27/ratshade/releases/tag/v1.1.0)
+[![AnTT Verified](https://img.shields.io/badge/AnTT-proved%20%3D%20True%20%C2%B7%200%20axioms-10b981)](#formal-verification-status-antt)
 
 **A zero-dependency, formally verified Linux 3D engineering diagnostic mesh renderer & provably terminating Shader DSL, written in [Rattle](https://github.com/anthropics/rattle).**
 
+![ratshade diagnostic render modes: PBR, wireframe, island ID, and UV layout](docs/images/hero_banner.jpg)
+
+| Binary Footprint | Runtime Deps | Cold-Start (`stanford-bunny`) | Formal Proof |
+| :---: | :---: | :---: | :---: |
+| **`1.69 MiB`** (`1,772,496` B)<br>**815× smaller** than Blender `1.3 GiB` | **`0 DT_NEEDED`**<br>No Blender, Mesa, glibc, or GPU | **`81.9 ms`** vs `722.7 ms`<br>**8.8× faster** than Cycles CPU 1spp (`v0.1`) | **7/7 crates AnTT `proved = True`**<br>`308 #[total]` · `0 axioms` · `AST ≡ VM` |
+
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, `.blend` (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd), and **Binary FBX 7.1–7.7 (`.fbx`)** meshes — with packed or external PNG/JPEG/BMP/TGA/**Radiance `.hdr` (RGBE)** textures, PBR materials, `ALPHA_BLEND` transparency, RGBA8 transparent PNG output, orthographic & explicit camera framing, 4-view/6-view/turntable/UV-atlas layouts, per-object inspection/filtering, depth-buffer SSAO, and 11 built-in Shader DSL v0.2 presets — without installing Blender, Mesa, or GPU drivers.
 
-> Status: **v1.1.0 (`x86_64-linux`) — all 7 crates + `crate_bench` AnTT-verified (113 unit tests, 0 axioms, 0 `unproved`)**, persistent `--serve-jsonl` daemon, parallel `--batch --jobs`, reusable GitHub Action ([`action.yml`](action.yml)), and standalone Bazel crates (`MODULE.bazel` `1.1.0`).
+> Status: **v1.1.0 (`x86_64-linux`) — all 7 crates + `crate_bench` AnTT-verified (113 unit tests, 11/11 live MCP tests, 308 `#[total]` functions, 0 axioms, 0 `unproved`)**, compiled to a **1.69 MiB (`1,772,496` B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`), persistent `--serve-jsonl` daemon, parallel `--batch --jobs`, reusable GitHub Action ([`action.yml`](action.yml)), and standalone Bazel crates (`MODULE.bazel` `1.1.0`).
 > See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for architecture diagrams, standalone crate benchmarks, and Shader DSL recipes. License: MIT.
-
-| `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
-| :---: | :---: |
-| ![DamagedHelmet 4-view PBR render](docs/images/damaged_helmet_4view.jpg) | ![DamagedHelmet PBR render](docs/images/damaged_helmet_pbr.jpg) |
-| `BoomBox` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) | `DamagedHelmet` (`.glb`, wireframe `1600×1200 --ssaa 2`) |
-| ![BoomBox PBR render](docs/images/boombox_pbr.jpg) | ![DamagedHelmet wireframe render](docs/images/damaged_helmet_wireframe.jpg) |
 
 ---
 
@@ -35,11 +39,17 @@ curl -fsSL https://raw.githubusercontent.com/ay27/ratshade/main/install.sh | sh
 ./ratshade mesh.obj -s wireframe --stats-json stats.json --out wire.png
 ```
 
+| `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
+| :---: | :---: |
+| ![DamagedHelmet 4-view PBR render](docs/images/damaged_helmet_4view.jpg) | ![DamagedHelmet PBR render](docs/images/damaged_helmet_pbr.jpg) |
+| `BoomBox` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) | `DamagedHelmet` (`.glb`, wireframe `1600×1200 --ssaa 2`) |
+| ![BoomBox PBR render](docs/images/boombox_pbr.jpg) | ![DamagedHelmet wireframe render](docs/images/damaged_helmet_wireframe.jpg) |
+
 ---
 
 ## Highlights
 
-- **Zero runtime dependencies**: Single static `x86_64-linux` PIE ELF (`v1.0.0` measured `1,404,928` B; **1,028× smaller** than headless Blender 3.6.23 at `1.3 GiB`, zero `DT_NEEDED`).
+- **Zero runtime dependencies**: Single static `x86_64-linux` PIE ELF (**1.69 MiB / `1,772,496` B**; **815× smaller** than headless Blender 3.6.23 at `1.3 GiB`, zero `DT_NEEDED`).
 - **7 mesh/scene formats**: `.obj`, `.ply` (ASCII/Binary LE), `.stl` (Binary/ASCII), `.glb`, unpacked `.gltf` (multi-buffer `.bin`, `data:;base64,`, external images), `.blend` (Blender 2.8–3.6, 4.5, 5.x with raw/Gzip/seekable Zstd, `LargeBHead8`, `AttributeStorage`, shader node graphs, `--use-blend-camera`, Collection Instances, packed + `//...` textures), and **Binary FBX 7.1–7.7 (`.fbx`)** (32/64-bit record headers, raw/zlib arrays via `img_dec::decompress_zlib`, `GlobalSettings` axis normalization to `+Y` up, `Model`/`Geometry`/`Material`/`Texture`/`Video` connections, embedded & external relative textures).
 - **5 texture formats**: PNG (CT 0/2/3/4/6, 1/2/4/8/16-bit), Baseline (`SOF0`) & Progressive (`SOF2`) JPEG, BMP, TGA (raw + RLE), and **Radiance `.hdr` (RGBE)** with flat & adaptive RLE decoding and Reinhard tone mapping.
 - **Diagnostic framing, transparency & scene inspection**: `--bg transparent` (RGBA8 PNG `color_type = 6` with linear Porter-Duff `ALPHA_BLEND` compositing and alpha-weighted SSAA 2×), `--ortho`, `--camera <ex,ey,ez:tx,ty,tz[:ux,uy,uz]>`, `--views <1|4|6|uv>`, `--turntable <2..=16>`, `--list-objects`, `--only-object <name>`, solid & vertical gradient backdrops (`--bg`/`--bg-gradient`), depth-buffer SSAO, and pixel-locked `ratshade diff`.
@@ -69,11 +79,12 @@ All 7 crates, all 7 test suites (**113 unit tests**), and `//bench:crate_bench` 
 
 ## Benchmarks vs Headless Blender 3.6.23
 
-> Note: The tables below are the previously verified `v0.1`–`v0.3` / `v1.0.0` baseline measurements on Linux `x86_64` (**AMD EPYC 7K62**, 32 vCPUs / 16 physical cores). `v1.1.0` benchmark refreshes and final static binary size will be updated after release verification.
+> Note: The Blender comparison tables below are the previously verified `v0.1`–`v0.3` baseline measurements on Linux `x86_64` (**AMD EPYC 7K62**, 32 vCPUs / 16 physical cores). Verified `v1.1.0` vs `v1.0.0` deltas are summarized right below and in [`docs/SHOWCASE.md`](docs/SHOWCASE.md).
 
 Cold-start wall-clock time (process launch to PNG written on disk), **1 warmup + 3 timed runs (median reported)**:
 
-- **Binary footprint** (historical verified baselines): `v1.0.0` proved `ratshade_o3` = **1.34 MiB** (`1,404,928` B, static PIE ELF); `v0.3.0` was **926.4 KiB** (`948,592` B) vs Blender (`/usr/blender`) = **1.3 GiB** (`1,444,908,738` B) — **1,523× smaller** (`v0.2` GLB: `677,832` B, **2,132×**; `v0.1` OBJ/PLY: `457,488` B, **3,158×**).
+- **Binary footprint** (verified static PIE ELFs vs Blender `/usr/blender` = `1.3 GiB` / `1,444,908,738` B): `v1.1.0` = **`1.69 MiB` (`1,772,496` B, 815× smaller)**; `v1.0.0` = `1.34 MiB` (`1,404,928` B, 1,028×); `v0.3.0` = `926.4 KiB` (`948,592` B, 1,523×); `v0.2` = `677,832` B (2,132×); `v0.1` = `457,488` B (3,158×).
+- **`v1.1.0` vs `v1.0.0` measured runtime & throughput (`1w+7i` median, AMD EPYC 7K62 32c)**: `DamagedHelmet.glb` PBR `1200×900` (`-t 1`): `3,179.92 → 2,809.52 ms` (**-11.6%, 1.13×**), (`-t 0`): `798.70 → 757.73 ms` (**-5.1%, 1.05×**); `stanford-bunny` clay `1200×900` (`-t 1`): `423.04 → 384.49 ms` (**-9.1%, 1.10×**); `DamagedHelmet_52_zst.blend` PBR (`-t 0`): `825.00 → 787.96 ms` (**-4.5%, 1.05×**); `--serve-jsonl` (20× `bunny` clay `800×600`): `106.20 ms` median vs `119.23 ms` cold subprocess (**-10.4%, 1.12×**); `--batch --jobs 4` vs `--jobs 1` (4 real meshes `800×600`): `778.74 ms` vs `1,072.23 ms` (**-27.4%, 1.38×**). Max pixel delta vs `v1.0.0` across all 8 renders is `1/255` (1-ULP edge-stepping rounding).
 - **Blender mode note**: `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, so headless Blender comparisons use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, 800x600 RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR GLB).
 - **OBJ/PLY clay models** (measured on v0.1 `ratshade_o3`): `stanford-bunny.obj`, `nefertiti.obj`, `armadillo.obj`, and `xyzrgb_dragon.obj` from `alecjacobson/common-3d-test-models`, plus synthetic `torus_500k.ply` generated via `bench/gen_mesh.py`.
 
