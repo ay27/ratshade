@@ -4,7 +4,8 @@ use mesh_io::{AlphaMode, Material, Mesh, MeshStats, Texture, Triangle, Vec2, Vec
 use shader_dsl::{Program, parse_and_compile};
 
 use crate::camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
-use crate::math::{f32_gt, f32_le, f32_lt, f32_sub, vec3_len, vec3_sub};
+use crate::diff::render_diff;
+use crate::math::{f32_add, f32_gt, f32_le, f32_lt, f32_sub, vec3_len, vec3_sub};
 use crate::tile::{Framebuffer, render, render_with_camera};
 
 const CLAY_RSL: &[u8] = b"\
@@ -872,4 +873,126 @@ fn ssao_darkens_concave_corner_and_preserves_background() {
     let corner = (39 * 64 + 32) * 3;
     assert!((fb_on.pixels[corner] as u32) + 20 < (fb_off.pixels[corner] as u32));
     assert!(max_darken > 30);
+}
+
+fn make_shifted_unit_cube(dx: f32, dy: f32, dz: f32) -> Mesh {
+    let mut positions: Vec<Vec3> = Vec::with_capacity(8);
+    positions.push(Vec3 { x: dx, y: dy, z: dz });
+    positions.push(Vec3 { x: f32_add(1.0, dx), y: dy, z: dz });
+    positions.push(Vec3 { x: f32_add(1.0, dx), y: f32_add(1.0, dy), z: dz });
+    positions.push(Vec3 { x: dx, y: f32_add(1.0, dy), z: dz });
+    positions.push(Vec3 { x: dx, y: dy, z: f32_add(1.0, dz) });
+    positions.push(Vec3 { x: f32_add(1.0, dx), y: dy, z: f32_add(1.0, dz) });
+    positions.push(Vec3 { x: f32_add(1.0, dx), y: f32_add(1.0, dy), z: f32_add(1.0, dz) });
+    positions.push(Vec3 { x: dx, y: f32_add(1.0, dy), z: f32_add(1.0, dz) });
+
+    let mut triangles: Vec<Triangle> = Vec::with_capacity(12);
+    push_quad(&mut triangles, 4, 5, 6, 7);
+    push_quad(&mut triangles, 1, 0, 3, 2);
+    push_quad(&mut triangles, 5, 1, 2, 6);
+    push_quad(&mut triangles, 0, 4, 7, 3);
+    push_quad(&mut triangles, 7, 6, 2, 3);
+    push_quad(&mut triangles, 0, 1, 5, 4);
+
+    Mesh {
+        positions,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
+    }
+}
+
+#[test]
+fn render_diff_identical_meshes_zero_metrics() {
+    let cube = make_unit_cube();
+    let stats = compute_stats(&cube);
+    let prog = compile_shader(CLAY_RSL);
+
+    let mut cfg = RenderConfig::default_single(146, 48);
+    cfg.ssaa = 2;
+    cfg.threads = 2;
+
+    let out = render_diff(&cube, &stats, &cube, &stats, &prog, &cfg);
+    assert!(out.fb.width == 146 && out.fb.height == 48);
+    assert!(out.fb.pixels.len() == 146 * 48 * 3);
+    // panel_w = (146 - 2) / 3 = 48 => total_pixels = 48 * 48 = 2304.
+    assert!(out.metrics.total_pixels == 48 * 48);
+    assert!(out.metrics.changed_pixels == 0);
+    assert!(out.metrics.silhouette_diff_pixels == 0);
+    assert!(out.metrics.mean_rgb_delta.is_finite() && out.metrics.mean_rgb_delta == 0.0);
+    assert!(out.metrics.max_rgb_delta.is_finite() && out.metrics.max_rgb_delta == 0.0);
+    assert!(out.metrics.mean_depth_delta.is_finite() && out.metrics.mean_depth_delta == 0.0);
+    assert!(out.metrics.max_depth_delta.is_finite() && out.metrics.max_depth_delta == 0.0);
+    assert!(out.metrics.changed_ratio.is_finite() && out.metrics.changed_ratio == 0.0);
+
+    // Dividers sit at x = 48 and x = 97.
+    let d1 = (10 * 146 + 48) * 3;
+    let d2 = (10 * 146 + 97) * 3;
+    assert!(out.fb.pixels[d1] == 12 && out.fb.pixels[d1 + 1] == 14 && out.fb.pixels[d1 + 2] == 18);
+    assert!(out.fb.pixels[d2] == 12 && out.fb.pixels[d2 + 1] == 14 && out.fb.pixels[d2 + 2] == 18);
+
+    // Width < 5 falls back cleanly to single-panel render of mesh_b with zeroed metrics.
+    let narrow_cfg = RenderConfig::default_single(4, 4);
+    let narrow = render_diff(&cube, &stats, &cube, &stats, &prog, &narrow_cfg);
+    assert!(narrow.fb.width == 4 && narrow.fb.height == 4);
+    assert!(narrow.fb.pixels.len() == 4 * 4 * 3);
+    assert!(narrow.metrics.total_pixels == 0 && narrow.metrics.changed_pixels == 0);
+}
+
+#[test]
+fn render_diff_shifted_mesh_detects_silhouette_depth_and_heatmap_colors() {
+    let cube_a = make_unit_cube();
+    let stats_a = compute_stats(&cube_a);
+    let cube_b = make_shifted_unit_cube(0.5, 0.0, 0.25);
+    let stats_b = compute_stats(&cube_b);
+    let prog = compile_shader(CLAY_RSL);
+
+    let mut cfg = RenderConfig::default_single(194, 64);
+    cfg.yaw_deg = 0.0;
+    cfg.pitch_deg = 0.0;
+    cfg.threads = 2;
+
+    let out = render_diff(&cube_a, &stats_a, &cube_b, &stats_b, &prog, &cfg);
+    assert!(out.fb.width == 194 && out.fb.height == 64);
+    assert!(out.fb.pixels.len() == 194 * 64 * 3);
+    // panel_w = (194 - 2) / 3 = 64.
+    assert!(out.metrics.total_pixels == 64 * 64);
+    assert!(out.metrics.changed_pixels > 0);
+    assert!(out.metrics.silhouette_diff_pixels > 0);
+    assert!(f32_gt(out.metrics.changed_ratio, 0.0));
+    assert!(f32_gt(out.metrics.mean_rgb_delta, 0.0));
+    assert!(f32_gt(out.metrics.max_rgb_delta, 0.0));
+    assert!(f32_gt(out.metrics.mean_depth_delta, 0.0));
+    assert!(f32_gt(out.metrics.max_depth_delta, 0.0));
+
+    // Heatmap panel starts at x = 2 * 64 + 2 = 130.
+    let mut found_added = false;
+    let mut found_removed = false;
+    let mut y: usize = 0;
+    while y < 64 {
+        let mut x: usize = 130;
+        while x < 194 {
+            if let Some(i) = y.checked_mul(194).and_then(|r| r.checked_add(x)).and_then(|p| p.checked_mul(3)) {
+                if let Some(end) = i.checked_add(2) {
+                    if end < out.fb.pixels.len() {
+                        let r = out.fb.pixels[i];
+                        let g = out.fb.pixels[i + 1];
+                        let b = out.fb.pixels[i + 2];
+                        if r == 255 && g == 64 && b == 180 {
+                            found_added = true;
+                        }
+                        if r == 48 && g == 200 && b == 255 {
+                            found_removed = true;
+                        }
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    assert!(found_added);
+    assert!(found_removed);
 }

@@ -3,8 +3,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rasterizer.specs use valid_fb
 from Rattle.rasterizer.crate.given use
-    ssao-apply_ssao-given, tile-blit_region-given, tile-blit_tile-given,
-    tile-fill_framebuffer-given, tile-rasterize_tile-given, tile-render_with_camera-given
+    diff-build_diff_heatmap-given, ssao-apply_ssao-given, tile-blit_region-given, tile-blit_tile-given,
+    tile-fill_framebuffer-given, tile-rasterize_tile-given, tile-render_with_camera_impl-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -58,7 +58,15 @@ ssao-apply_ssao = record {
     × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
 }
 
-abbrev pub tile-render_with_camera {𝓁} : tile-render_with_camera-given {𝓁, _}
-tile-render_with_camera = record {
+abbrev pub tile-render_with_camera_impl {𝓁} : tile-render_with_camera_impl-given {𝓁, _}
+tile-render_with_camera_impl = record {
   loop-i = λ now. valid_fb now.fb;
+}
+
+abbrev pub diff-build_diff_heatmap {𝓁} : diff-build_diff_heatmap-given {𝓁, _}
+diff-build_diff_heatmap = record {
+  loop-p = λ now.
+    (now.heatmap.old.width ≡ now.heatmap-initial.old.width)
+    × (now.heatmap.old.height ≡ now.heatmap-initial.old.height)
+    × (length now.heatmap.old.pixels ≡ length now.heatmap-initial.old.pixels);
 }

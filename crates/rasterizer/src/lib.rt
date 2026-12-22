@@ -6,6 +6,7 @@
 #![targets("x86_64-linux")]
 
 mod camera;
+mod diff;
 mod math;
 mod ssao;
 mod texture;
@@ -15,4 +16,5 @@ mod tile;
 mod tests;
 
 pub use camera::{Camera, RenderConfig, UpAxis, ViewLayout, auto_frame_camera, auto_frame_camera_with_up};
+pub use diff::{DiffMetrics, DiffOutput, render_diff};
 pub use tile::{Framebuffer, render, render_with_camera};

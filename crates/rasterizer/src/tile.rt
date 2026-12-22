@@ -19,9 +19,15 @@ use crate::texture::{
 
 const EDGE_EPS: f32 = -1.0e-6;
 const NEAR_CLIP_W_MIN: f32 = 1.0e-5;
-const DIVIDER_R: u8 = 12;
-const DIVIDER_G: u8 = 14;
-const DIVIDER_B: u8 = 18;
+pub(crate) const DIVIDER_R: u8 = 12;
+pub(crate) const DIVIDER_G: u8 = 14;
+pub(crate) const DIVIDER_B: u8 = 18;
+
+#[derive(Drop)]
+pub(crate) struct RenderedFrame {
+    pub fb: Framebuffer,
+    pub depths: Vec<f32>,
+}
 
 #[derive(Drop)]
 pub struct Framebuffer {
@@ -333,11 +339,11 @@ fn sample_material_albedo(
 }
 
 #[inline]
-fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
+pub(crate) fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
     width.checked_mul(height).and_then(|px| px.checked_mul(3))
 }
 
-fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8) -> Framebuffer
+pub(crate) fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8) -> Framebuffer
     ensures valid { specs.valid_fb result }
 {
     let pixel_count = match width.checked_mul(height) {
@@ -1095,6 +1101,7 @@ fn rasterize_tile(
     program: &Program,
     config: &RenderConfig,
     tile_idx: usize,
+    export_depths: bool,
 ) -> TileOutput {
     if scene.tiles_x == 0 || tile_idx >= scene.tile_bins.len() {
         return empty_tile_output();
@@ -1297,8 +1304,6 @@ fn rasterize_tile(
         zbuf.as_slice(),
     );
 
-    let export_depths = f32_gt(clamp_ssao_strength(config.ssao_strength), 0.0);
-
     if ssaa == 1 {
         return TileOutput {
             x0,
@@ -1432,6 +1437,7 @@ fn render_tile_range(
     start_tile: usize,
     end_tile: usize,
     workers: usize,
+    export_depths: bool,
 ) -> Vec<TileOutput>
     requires range_ok { start_tile ≤ end_tile }
 {
@@ -1440,7 +1446,7 @@ fn render_tile_range(
         let mut out: Vec<TileOutput> = Vec::with_capacity(count);
         let mut tid = start_tile;
         while tid < end_tile {
-            out.push(rasterize_tile(mesh, scene, program, config, tid));
+            out.push(rasterize_tile(mesh, scene, program, config, tid, export_depths));
             tid += 1;
         }
         return out;
@@ -1450,8 +1456,8 @@ fn render_tile_range(
     let left_workers = workers / 2;
     let right_workers = workers - left_workers;
     let (mut left_out, mut right_out) = thread::join(
-        move || render_tile_range(mesh, scene, program, config, start_tile, mid_tile, left_workers),
-        move || render_tile_range(mesh, scene, program, config, mid_tile, end_tile, right_workers),
+        move || render_tile_range(mesh, scene, program, config, start_tile, mid_tile, left_workers, export_depths),
+        move || render_tile_range(mesh, scene, program, config, mid_tile, end_tile, right_workers, export_depths),
     );
     left_out.append(&mut right_out);
     left_out
@@ -1488,7 +1494,7 @@ fn blit_tile(fb: &mut Framebuffer, tile: &TileOutput)
     }
 }
 
-fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: usize)
+pub(crate) fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: usize)
     requires valid_in { specs.valid_fb fb.old }
     ensures valid_out { (fb.new.width ≡ fb.old.width) × (fb.new.height ≡ fb.old.height) × (length fb.new.pixels ≡ length fb.old.pixels) }
 {
@@ -1519,26 +1525,33 @@ fn blit_region(fb: &mut Framebuffer, src: &Framebuffer, dst_x0: usize, dst_y0: u
     }
 }
 
-pub fn render_with_camera(
+fn render_with_camera_impl(
     mesh: &Mesh,
     program: &Program,
     camera: &Camera,
     config: &RenderConfig,
-) -> Framebuffer
-    ensures valid { specs.valid_fb result }
+    always_export_depths: bool,
+) -> RenderedFrame
+    ensures valid { specs.valid_fb result.fb }
 {
     if config.width == 0 || config.height == 0 {
-        return Framebuffer {
-            width: config.width,
-            height: config.height,
-            pixels: Vec::new(),
+        return RenderedFrame {
+            fb: Framebuffer {
+                width: config.width,
+                height: config.height,
+                pixels: Vec::new(),
+            },
+            depths: Vec::new(),
         };
     }
     if checked_rgb_len(config.width, config.height).is_none() {
-        return Framebuffer {
-            width: 0,
-            height: 0,
-            pixels: Vec::new(),
+        return RenderedFrame {
+            fb: Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            },
+            depths: Vec::new(),
         };
     }
 
@@ -1554,10 +1567,21 @@ pub fn render_with_camera(
         1
     };
 
-    let tiles = render_tile_range(mesh, &scene, program, config, 0, total_tiles, workers);
     let ssao_strength = clamp_ssao_strength(config.ssao_strength);
     let use_ssao = f32_gt(ssao_strength, 0.0);
-    let mut depth_buf: Vec<f32> = if use_ssao {
+    let need_depths = use_ssao || always_export_depths;
+
+    let tiles = render_tile_range(
+        mesh,
+        &scene,
+        program,
+        config,
+        0,
+        total_tiles,
+        workers,
+        need_depths,
+    );
+    let mut depth_buf: Vec<f32> = if need_depths {
         match config.width.checked_mul(config.height) {
             Some(px_count) => {
                 let mut v: Vec<f32> = Vec::with_capacity(px_count);
@@ -1574,7 +1598,7 @@ pub fn render_with_camera(
     let mut i: usize = 0;
     while i < tiles.len() {
         blit_tile(&mut fb, &tiles[i]);
-        if use_ssao {
+        if need_depths {
             blit_tile_depths(depth_buf.as_mut_slice(), config.width, config.height, &tiles[i]);
         }
         i += 1;
@@ -1598,7 +1622,32 @@ pub fn render_with_camera(
             ssao_workers,
         );
     }
-    fb
+    RenderedFrame {
+        fb,
+        depths: depth_buf,
+    }
+}
+
+pub(crate) fn render_with_camera_and_depth(
+    mesh: &Mesh,
+    program: &Program,
+    camera: &Camera,
+    config: &RenderConfig,
+) -> RenderedFrame
+    ensures valid { specs.valid_fb result.fb }
+{
+    render_with_camera_impl(mesh, program, camera, config, true)
+}
+
+pub fn render_with_camera(
+    mesh: &Mesh,
+    program: &Program,
+    camera: &Camera,
+    config: &RenderConfig,
+) -> Framebuffer
+    ensures valid { specs.valid_fb result }
+{
+    render_with_camera_impl(mesh, program, camera, config, false).fb
 }
 
 fn render_quadrant(

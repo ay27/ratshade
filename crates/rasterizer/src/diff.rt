@@ -1,0 +1,525 @@
+//! Visual triptych diff renderer (`[A | B | heatmap]`) with quantitative RGB,
+//! silhouette, and depth-delta metrics using one shared union-framed camera.
+
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
+use mesh_io::{Mesh, MeshStats, Vec3};
+use shader_dsl::Program;
+
+use crate::camera::{RenderConfig, ViewLayout, auto_frame_camera_with_up};
+use crate::math::{
+    f32_add, f32_ge, f32_le, f32_max, f32_min, f32_mul, f32_to_u8_color, safe_div, usize_to_f32,
+    vec3_is_finite, vec3_zero,
+};
+use crate::tile::{
+    DIVIDER_B, DIVIDER_G, DIVIDER_R, Framebuffer, blit_region, checked_rgb_len, fill_framebuffer,
+    render_with_camera, render_with_camera_and_depth,
+};
+
+const HEAT_BG_R: u8 = 18;
+const HEAT_BG_G: u8 = 20;
+const HEAT_BG_B: u8 = 26;
+const MAX_EXACT_F64_USIZE: usize = 0x001f_ffff_ffff_ffff;
+
+#[derive(Clone, Copy, Drop)]
+pub struct DiffMetrics {
+    pub total_pixels: usize,
+    pub changed_pixels: usize,
+    pub silhouette_diff_pixels: usize,
+    pub mean_rgb_delta: f32,
+    pub max_rgb_delta: f32,
+    pub mean_depth_delta: f32,
+    pub max_depth_delta: f32,
+    pub changed_ratio: f32,
+}
+
+#[derive(Drop)]
+pub struct DiffOutput {
+    pub fb: Framebuffer,
+    pub metrics: DiffMetrics,
+}
+
+#[inline]
+fn zero_metrics() -> DiffMetrics {
+    DiffMetrics {
+        total_pixels: 0,
+        changed_pixels: 0,
+        silhouette_diff_pixels: 0,
+        mean_rgb_delta: 0.0,
+        max_rgb_delta: 0.0,
+        mean_depth_delta: 0.0,
+        max_depth_delta: 0.0,
+        changed_ratio: 0.0,
+    }
+}
+
+#[inline]
+fn mn_to_f64(m: MaybeNan<f64>) -> f64 {
+    if m.is_nan() {
+        f64::NAN
+    } else {
+        f64::from_bits(m.to_bits())
+    }
+}
+
+#[inline]
+fn f64_add(a: f64, b: f64) -> f64 {
+    mn_to_f64(MaybeNan::<f64>::new(a) + MaybeNan::<f64>::new(b))
+}
+
+#[inline]
+fn f64_sub(a: f64, b: f64) -> f64 {
+    mn_to_f64(MaybeNan::<f64>::new(a) - MaybeNan::<f64>::new(b))
+}
+
+#[inline]
+fn f64_mul(a: f64, b: f64) -> f64 {
+    mn_to_f64(MaybeNan::<f64>::new(a) * MaybeNan::<f64>::new(b))
+}
+
+#[inline]
+fn f64_abs(a: f64) -> f64 {
+    mn_to_f64(MaybeNan::<f64>::new(a).abs())
+}
+
+#[inline]
+fn f64_min(a: f64, b: f64) -> f64 {
+    mn_to_f64(MaybeNan::<f64>::new(a).min(MaybeNan::<f64>::new(b)))
+}
+
+#[inline]
+fn f64_max(a: f64, b: f64) -> f64 {
+    mn_to_f64(MaybeNan::<f64>::new(a).max(MaybeNan::<f64>::new(b)))
+}
+
+#[inline]
+fn f64_gt(a: f64, b: f64) -> bool {
+    MaybeNan::<f64>::new(a) > MaybeNan::<f64>::new(b)
+}
+
+#[inline]
+fn f64_le(a: f64, b: f64) -> bool {
+    MaybeNan::<f64>::new(a) <= MaybeNan::<f64>::new(b)
+}
+
+#[inline]
+fn f64_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if !lo.is_finite() || !hi.is_finite() {
+        0.0
+    } else if f64_gt(lo, hi) {
+        hi
+    } else if !x.is_finite() {
+        lo
+    } else {
+        f64_min(f64_max(x, lo), hi)
+    }
+}
+
+#[inline]
+fn f64_safe_div(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() || b == 0.0 {
+        0.0
+    } else {
+        let out = mn_to_f64(MaybeNan::<f64>::new(a) / MaybeNan::<f64>::new(b));
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+fn f32_to_f64(v: f32) -> f64 {
+    FloatCast::cast(v)
+}
+
+#[inline]
+fn f64_to_f32(v: f64) -> f32 {
+    if !v.is_finite() {
+        0.0
+    } else {
+        let out: f32 = FloatCast::cast(v);
+        if out.is_finite() { out } else { 0.0 }
+    }
+}
+
+#[inline]
+fn usize_to_f64(v: usize) -> f64 {
+    if v <= MAX_EXACT_F64_USIZE {
+        v as f64
+    } else {
+        let hi = v >> 32;
+        let lo = v & 0xffff_ffff;
+        let hi_f = if hi <= MAX_EXACT_F64_USIZE { hi as f64 } else { 0.0 };
+        let lo_f = if lo <= MAX_EXACT_F64_USIZE { lo as f64 } else { 0.0 };
+        f64_add(f64_mul(hi_f, 4294967296.0), lo_f)
+    }
+}
+
+#[inline]
+fn is_valid_depth(d: f32) -> bool {
+    d.is_finite() && f32_ge(d, 0.0) && f32_le(d, 1.0)
+}
+
+#[inline]
+fn abs_u8_diff(a: u8, b: u8) -> u8 {
+    if a >= b { a - b } else { b - a }
+}
+
+#[inline]
+fn lerp_u8_f64(a: f64, b: f64, t: f64) -> u8 {
+    let val = f64_add(a, f64_mul(f64_sub(b, a), t));
+    f32_to_u8_color(f64_to_f32(f64_safe_div(val, 255.0)))
+}
+
+#[inline]
+fn heat_ramp_rgb(heat: f64) -> (u8, u8, u8) {
+    if f64_le(heat, 0.5) {
+        let t = f64_clamp(f64_mul(heat, 2.0), 0.0, 1.0);
+        (
+            lerp_u8_f64(40.0, 255.0, t),
+            lerp_u8_f64(110.0, 220.0, t),
+            lerp_u8_f64(255.0, 40.0, t),
+        )
+    } else {
+        let t = f64_clamp(f64_mul(f64_sub(heat, 0.5), 2.0), 0.0, 1.0);
+        (
+            255,
+            lerp_u8_f64(220.0, 32.0, t),
+            lerp_u8_f64(40.0, 32.0, t),
+        )
+    }
+}
+
+#[inline]
+fn is_valid_stats(s: &MeshStats) -> bool {
+    s.vertex_count > 0
+        && vec3_is_finite(s.bbox_min)
+        && vec3_is_finite(s.bbox_max)
+        && f32_le(s.bbox_min.x, s.bbox_max.x)
+        && f32_le(s.bbox_min.y, s.bbox_max.y)
+        && f32_le(s.bbox_min.z, s.bbox_max.z)
+}
+
+fn union_mesh_stats(stats_a: &MeshStats, stats_b: &MeshStats) -> MeshStats {
+    let valid_a = is_valid_stats(stats_a);
+    let valid_b = is_valid_stats(stats_b);
+    if valid_a && valid_b {
+        MeshStats {
+            vertex_count: stats_a.vertex_count.saturating_add(stats_b.vertex_count),
+            triangle_count: stats_a.triangle_count.saturating_add(stats_b.triangle_count),
+            degenerate_triangles: stats_a
+                .degenerate_triangles
+                .saturating_add(stats_b.degenerate_triangles),
+            boundary_edges: stats_a.boundary_edges.saturating_add(stats_b.boundary_edges),
+            non_manifold_edges: stats_a
+                .non_manifold_edges
+                .saturating_add(stats_b.non_manifold_edges),
+            bbox_min: Vec3 {
+                x: f32_min(stats_a.bbox_min.x, stats_b.bbox_min.x),
+                y: f32_min(stats_a.bbox_min.y, stats_b.bbox_min.y),
+                z: f32_min(stats_a.bbox_min.z, stats_b.bbox_min.z),
+            },
+            bbox_max: Vec3 {
+                x: f32_max(stats_a.bbox_max.x, stats_b.bbox_max.x),
+                y: f32_max(stats_a.bbox_max.y, stats_b.bbox_max.y),
+                z: f32_max(stats_a.bbox_max.z, stats_b.bbox_max.z),
+            },
+        }
+    } else if valid_a {
+        *stats_a
+    } else if valid_b {
+        *stats_b
+    } else {
+        MeshStats {
+            vertex_count: 0,
+            triangle_count: 0,
+            degenerate_triangles: 0,
+            boundary_edges: 0,
+            non_manifold_edges: 0,
+            bbox_min: vec3_zero(),
+            bbox_max: vec3_zero(),
+        }
+    }
+}
+
+fn build_diff_heatmap(
+    heatmap: &mut Framebuffer,
+    fb_a: &Framebuffer,
+    depths_a: &[f32],
+    fb_b: &Framebuffer,
+    depths_b: &[f32],
+    panel_w: usize,
+    height: usize,
+    bg_r: u8,
+    bg_g: u8,
+    bg_b: u8,
+) -> DiffMetrics
+    requires valid_in { specs.valid_fb heatmap.old }
+    ensures valid_out { (heatmap.new.width ≡ heatmap.old.width) × (heatmap.new.height ≡ heatmap.old.height) × (length heatmap.new.pixels ≡ length heatmap.old.pixels) }
+{
+    let pixel_count = match panel_w.checked_mul(height) {
+        Some(n) => n,
+        None => return zero_metrics(),
+    };
+
+    let mut sum_rgb: f64 = 0.0;
+    let mut max_rgb: f64 = 0.0;
+    let mut sum_depth: f64 = 0.0;
+    let mut max_depth: f64 = 0.0;
+    let mut both_hit_count: usize = 0;
+    let mut changed_pixels: usize = 0;
+    let mut silhouette_diff_pixels: usize = 0;
+
+    let mut p: usize = 0;
+    while p < pixel_count {
+        let base_opt = p.checked_mul(3);
+        let (ra, ga, ba) = match base_opt {
+            Some(base) => match base.checked_add(2) {
+                Some(end) if end < fb_a.pixels.len() => (
+                    fb_a.pixels[base],
+                    fb_a.pixels[base + 1],
+                    fb_a.pixels[base + 2],
+                ),
+                _ => (bg_r, bg_g, bg_b),
+            },
+            None => (bg_r, bg_g, bg_b),
+        };
+        let (rb, gb, bb) = match base_opt {
+            Some(base) => match base.checked_add(2) {
+                Some(end) if end < fb_b.pixels.len() => (
+                    fb_b.pixels[base],
+                    fb_b.pixels[base + 1],
+                    fb_b.pixels[base + 2],
+                ),
+                _ => (bg_r, bg_g, bg_b),
+            },
+            None => (bg_r, bg_g, bg_b),
+        };
+
+        let dr = abs_u8_diff(ra, rb);
+        let dg = abs_u8_diff(ga, gb);
+        let db_ch = abs_u8_diff(ba, bb);
+        let max_ch = if dr >= dg {
+            if dr >= db_ch { dr } else { db_ch }
+        } else if dg >= db_ch {
+            dg
+        } else {
+            db_ch
+        };
+        let d_rgb = f64_safe_div(max_ch as f64, 255.0);
+
+        let da = if p < depths_a.len() { depths_a[p] } else { 2.0 };
+        let db = if p < depths_b.len() { depths_b[p] } else { 2.0 };
+        let hit_a = is_valid_depth(da);
+        let hit_b = is_valid_depth(db);
+        let sil = hit_a != hit_b;
+        let d_z = if hit_a && hit_b {
+            f64_abs(f64_sub(f32_to_f64(da), f32_to_f64(db)))
+        } else {
+            0.0
+        };
+
+        sum_rgb = f64_add(sum_rgb, d_rgb);
+        if f64_gt(d_rgb, max_rgb) {
+            max_rgb = d_rgb;
+        }
+        if hit_a && hit_b {
+            both_hit_count = both_hit_count.saturating_add(1);
+            sum_depth = f64_add(sum_depth, d_z);
+            if f64_gt(d_z, max_depth) {
+                max_depth = d_z;
+            }
+        }
+
+        if f64_gt(d_rgb, 0.02) || sil || f64_gt(d_z, 0.002) {
+            changed_pixels = changed_pixels.saturating_add(1);
+        }
+        if sil {
+            silhouette_diff_pixels = silhouette_diff_pixels.saturating_add(1);
+        }
+
+        let (hr, hg, hb) = if hit_b && !hit_a {
+            (255, 64, 180)
+        } else if hit_a && !hit_b {
+            (48, 200, 255)
+        } else {
+            let heat = f64_clamp(f64_max(f64_mul(d_rgb, 2.0), f64_mul(d_z, 25.0)), 0.0, 1.0);
+            if f64_gt(heat, 0.02) {
+                heat_ramp_rgb(heat)
+            } else if hit_b {
+                let rb_f = usize_to_f32(rb as usize);
+                let gb_f = usize_to_f32(gb as usize);
+                let bb_f = usize_to_f32(bb as usize);
+                let lum = f32_add(
+                    f32_add(f32_mul(0.299, rb_f), f32_mul(0.587, gb_f)),
+                    f32_mul(0.114, bb_f),
+                );
+                let g = f32_to_u8_color(f32_mul(0.30, safe_div(lum, 255.0)));
+                (g, g, g)
+            } else {
+                (HEAT_BG_R, HEAT_BG_G, HEAT_BG_B)
+            }
+        };
+
+        if let Some(base) = base_opt {
+            if let Some(end) = base.checked_add(2) {
+                if end < heatmap.pixels.len() {
+                    heatmap.pixels[base] = hr;
+                    heatmap.pixels[base + 1] = hg;
+                    heatmap.pixels[base + 2] = hb;
+                }
+            }
+        }
+        p += 1;
+    }
+
+    let mean_rgb_delta = if pixel_count > 0 {
+        f64_to_f32(f64_safe_div(sum_rgb, usize_to_f64(pixel_count)))
+    } else {
+        0.0
+    };
+    let mean_depth_delta = if both_hit_count > 0 {
+        f64_to_f32(f64_safe_div(sum_depth, usize_to_f64(both_hit_count)))
+    } else {
+        0.0
+    };
+    let changed_ratio = if pixel_count > 0 {
+        f64_to_f32(f64_safe_div(usize_to_f64(changed_pixels), usize_to_f64(pixel_count)))
+    } else {
+        0.0
+    };
+
+    DiffMetrics {
+        total_pixels: pixel_count,
+        changed_pixels,
+        silhouette_diff_pixels,
+        mean_rgb_delta,
+        max_rgb_delta: f64_to_f32(max_rgb),
+        mean_depth_delta,
+        max_depth_delta: f64_to_f32(max_depth),
+        changed_ratio,
+    }
+}
+
+pub fn render_diff(
+    mesh_a: &Mesh,
+    stats_a: &MeshStats,
+    mesh_b: &Mesh,
+    stats_b: &MeshStats,
+    program: &Program,
+    config: &RenderConfig,
+) -> DiffOutput
+    ensures valid { specs.valid_fb result.fb }
+{
+    if config.width == 0 || config.height == 0 {
+        return DiffOutput {
+            fb: Framebuffer {
+                width: config.width,
+                height: config.height,
+                pixels: Vec::new(),
+            },
+            metrics: zero_metrics(),
+        };
+    }
+    if checked_rgb_len(config.width, config.height).is_none() {
+        return DiffOutput {
+            fb: Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            },
+            metrics: zero_metrics(),
+        };
+    }
+
+    if config.width < 5 {
+        let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
+        let cam = auto_frame_camera_with_up(
+            stats_b,
+            aspect,
+            config.yaw_deg,
+            config.pitch_deg,
+            config.fov_y_deg,
+            config.up_axis,
+        );
+        let mut single_cfg = *config;
+        single_cfg.layout = ViewLayout::Single;
+        let fb = render_with_camera(mesh_b, program, &cam, &single_cfg);
+        return DiffOutput {
+            fb,
+            metrics: zero_metrics(),
+        };
+    }
+
+    let panel_w = (config.width - 2) / 3;
+    if panel_w == 0 {
+        let aspect = safe_div(usize_to_f32(config.width), usize_to_f32(config.height));
+        let cam = auto_frame_camera_with_up(
+            stats_b,
+            aspect,
+            config.yaw_deg,
+            config.pitch_deg,
+            config.fov_y_deg,
+            config.up_axis,
+        );
+        let mut single_cfg = *config;
+        single_cfg.layout = ViewLayout::Single;
+        let fb = render_with_camera(mesh_b, program, &cam, &single_cfg);
+        return DiffOutput {
+            fb,
+            metrics: zero_metrics(),
+        };
+    }
+
+    let union_stats = union_mesh_stats(stats_a, stats_b);
+    let panel_aspect = safe_div(usize_to_f32(panel_w), usize_to_f32(config.height));
+    let cam = auto_frame_camera_with_up(
+        &union_stats,
+        panel_aspect,
+        config.yaw_deg,
+        config.pitch_deg,
+        config.fov_y_deg,
+        config.up_axis,
+    );
+
+    let sub_cfg = RenderConfig {
+        width: panel_w,
+        height: config.height,
+        tile_size: config.tile_size,
+        ssaa: config.ssaa,
+        threads: config.threads,
+        yaw_deg: config.yaw_deg,
+        pitch_deg: config.pitch_deg,
+        fov_y_deg: config.fov_y_deg,
+        layout: ViewLayout::Single,
+        up_axis: config.up_axis,
+        bg_r: config.bg_r,
+        bg_g: config.bg_g,
+        bg_b: config.bg_b,
+        ssao_strength: config.ssao_strength,
+    };
+
+    let frame_a = render_with_camera_and_depth(mesh_a, program, &cam, &sub_cfg);
+    let frame_b = render_with_camera_and_depth(mesh_b, program, &cam, &sub_cfg);
+
+    let mut heatmap = fill_framebuffer(panel_w, config.height, HEAT_BG_R, HEAT_BG_G, HEAT_BG_B);
+    let metrics = build_diff_heatmap(
+        &mut heatmap,
+        &frame_a.fb,
+        frame_a.depths.as_slice(),
+        &frame_b.fb,
+        frame_b.depths.as_slice(),
+        panel_w,
+        config.height,
+        config.bg_r,
+        config.bg_g,
+        config.bg_b,
+    );
+
+    let mut out = fill_framebuffer(config.width, config.height, DIVIDER_R, DIVIDER_G, DIVIDER_B);
+    let x_b = panel_w.saturating_add(1);
+    let x_h = panel_w.saturating_mul(2).saturating_add(2);
+    blit_region(&mut out, &frame_a.fb, 0, 0);
+    blit_region(&mut out, &frame_b.fb, x_b, 0);
+    blit_region(&mut out, &heatmap, x_h, 0);
+
+    DiffOutput { fb: out, metrics }
+}
