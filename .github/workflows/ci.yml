@@ -1,0 +1,226 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    name: Hygiene, Presets, Installer & MCP Stubs
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Proof hygiene check
+        run: |
+          if git grep -En 'proved\s*=\s*False|\.unproved|\baxioms\s*=' -- '*BUILD.bazel' 'crates/' 'bench/'; then
+            echo "::error::Found forbidden unproved/axiom marker"
+            exit 1
+          fi
+          echo "Proof hygiene OK"
+
+      - name: Verify shader presets match presets.rt byte-for-byte
+        run: |
+          python3 - <<'PY'
+          import ast, pathlib, re
+
+          presets_src = pathlib.Path("crates/cli/src/presets.rt").read_text(encoding="utf-8")
+          mapping = {
+              "CLAY_RSL": "clay.rsl",
+              "WIREFRAME_RSL": "wireframe.rsl",
+              "BACKFACE_RSL": "backface.rsl",
+              "NORMAL_RSL": "normal.rsl",
+              "UV_CHECKER_RSL": "uv_checker.rsl",
+              "DEPTH_RSL": "depth.rsl",
+              "PBR_RSL": "pbr.rsl",
+              "ALBEDO_RSL": "albedo.rsl",
+          }
+          for const_name, rsl_file in mapping.items():
+              m = re.search(rf"pub const {const_name}: &\[u8\] = (b\"(?:\\.|[^\"\\])*\");", presets_src)
+              if not m:
+                  raise SystemExit(f"Missing constant {const_name} in presets.rt")
+              embedded = ast.literal_eval(m.group(1))
+              expected = (pathlib.Path("shaders") / rsl_file).read_bytes()
+              if embedded != expected:
+                  raise SystemExit(f"Preset mismatch for {rsl_file}: embedded={len(embedded)}B expected={len(expected)}B")
+          print(f"All {len(mapping)} shader presets match presets.rt byte-for-byte.")
+          PY
+
+      - name: Shell syntax & installer tests
+        run: |
+          sh -n install.sh bench/fetch_models.sh scripts/sync_remote.sh scripts/remote_build.sh
+          sh install.sh --help >/dev/null
+          python3 - <<'PY'
+          import hashlib, os, stat, subprocess, tempfile
+          from pathlib import Path
+
+          with tempfile.TemporaryDirectory() as td:
+              root = Path(td)
+              mock_bin = root / "bin"
+              dest = root / "dest"
+              mock_bin.mkdir()
+              dest.mkdir()
+              payload = b"#!/bin/sh\necho mock-ratshade\n"
+              good_sha = hashlib.sha256(payload).hexdigest()
+              bad_sha = "0" * 64
+              (root / "ratshade-linux-x86_64").write_bytes(payload)
+              (root / "SHA256SUMS.txt").write_text(f"{good_sha}  ratshade-linux-x86_64\n")
+
+              curl_mock = mock_bin / "curl"
+              curl_mock.write_text(f"""#!/bin/sh
+          out=""
+          url=""
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              -o) out="$2"; shift 2 ;;
+              http*) url="$1"; shift ;;
+              *) shift ;;
+            esac
+          done
+          case "$url" in
+            *SHA256SUMS.txt) cp "{root}/SHA256SUMS.txt" "$out" ;;
+            *ratshade-linux-x86_64) cp "{root}/ratshade-linux-x86_64" "$out" ;;
+            *) exit 1 ;;
+          esac
+          """)
+              curl_mock.chmod(curl_mock.stat().st_mode | stat.S_IXUSR)
+
+              uname_mock = mock_bin / "uname"
+              uname_mock.write_text("""#!/bin/sh
+          case "$1" in
+            -s) echo Linux ;;
+            -m) echo x86_64 ;;
+          esac
+          """)
+              uname_mock.chmod(uname_mock.stat().st_mode | stat.S_IXUSR)
+
+              env = dict(os.environ)
+              env["PATH"] = f"{mock_bin}:{env['PATH']}"
+
+              r_ok = subprocess.run(
+                  ["sh", "install.sh", "--version", "v1.0.0", "--dir", str(dest)],
+                  env=env, capture_output=True, text=True,
+              )
+              assert r_ok.returncode == 0, f"expected install success: {r_ok.stderr}"
+              installed = dest / "ratshade"
+              assert installed.read_bytes() == payload
+
+              (root / "SHA256SUMS.txt").write_text(f"{bad_sha}  ratshade-linux-x86_64\n")
+              r_bad = subprocess.run(
+                  ["sh", "install.sh", "--version", "v1.0.0", "--dir", str(dest)],
+                  env=env, capture_output=True, text=True,
+              )
+              assert r_bad.returncode != 0, "expected checksum mismatch failure"
+              assert installed.read_bytes() == payload, "existing binary should stay intact"
+          print("Installer mock tests passed.")
+          PY
+
+      - name: Python compile, MCP stub tests & mesh generator smoke test
+        run: |
+          python3 -m py_compile \
+            integrations/mcp/ratshade_mcp.py \
+            integrations/mcp/test_mcp.py \
+            bench/gen_mesh.py \
+            bench/bench_compare.py \
+            bench/bench_crates.py
+          python3 integrations/mcp/test_mcp.py
+          mkdir -p /tmp/ratshade-gen
+          python3 bench/gen_mesh.py --shape torus --format obj --triangles 200 --out /tmp/ratshade-gen/torus.obj
+          python3 bench/gen_mesh.py --shape torus --format ply-bin --triangles 200 --out /tmp/ratshade-gen/torus.ply
+          python3 bench/gen_mesh.py --malformed --out /tmp/ratshade-gen/bad.obj
+          test -s /tmp/ratshade-gen/torus.obj
+          test -s /tmp/ratshade-gen/torus.ply
+          test -s /tmp/ratshade-gen/bad.obj
+
+  release-smoke:
+    name: Release Binary & Live MCP Smoke Test
+    needs: checks
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release' || github.event_name == 'workflow_dispatch' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Check for published release
+        id: rel
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" "https://api.github.com/repos/${GITHUB_REPOSITORY}/releases/latest" >/dev/null 2>&1; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "No published release found for ${GITHUB_REPOSITORY}; skipping smoke test."
+          fi
+
+      - name: Install release binary via install.sh
+        if: steps.rel.outputs.exists == 'true'
+        run: |
+          sh install.sh --repo "${GITHUB_REPOSITORY}" --version latest --dir /tmp/ratshade-bin
+          /tmp/ratshade-bin/ratshade --version
+          /tmp/ratshade-bin/ratshade --list-presets
+          /tmp/ratshade-bin/ratshade --list-params -s clay
+          /tmp/ratshade-bin/ratshade --list-params -s wireframe
+
+      - name: Verify zero dynamic dependencies
+        if: steps.rel.outputs.exists == 'true'
+        run: |
+          if readelf -d /tmp/ratshade-bin/ratshade | grep NEEDED; then
+            echo "::error::Expected zero DT_NEEDED entries"
+            exit 1
+          fi
+          echo "Static PIE check OK (0 DT_NEEDED)"
+
+      - name: Smoke-test render, diff, CI gates, and batch mode
+        if: steps.rel.outputs.exists == 'true'
+        run: |
+          mkdir -p /tmp/ratshade-smoke
+          python3 bench/gen_mesh.py --shape torus --format obj --triangles 400 --out /tmp/ratshade-smoke/a.obj
+          python3 bench/gen_mesh.py --shape torus --format ply-bin --triangles 400 --out /tmp/ratshade-smoke/b.ply
+          /tmp/ratshade-bin/ratshade /tmp/ratshade-smoke/a.obj --size 320x240 --bg studio --out /tmp/ratshade-smoke/studio.png
+          /tmp/ratshade-bin/ratshade /tmp/ratshade-smoke/a.obj --size 320x240 -s wireframe --bg light --param wire_color=#c82828 --param wire_width=1.5 --out /tmp/ratshade-smoke/wire.png
+          /tmp/ratshade-bin/ratshade /tmp/ratshade-smoke/a.obj --stats-only --stats-json /tmp/ratshade-smoke/stats.json --fail-on non-manifold,degenerate
+          /tmp/ratshade-bin/ratshade diff /tmp/ratshade-smoke/a.obj /tmp/ratshade-smoke/b.ply --size 480x160 --out /tmp/ratshade-smoke/diff.png --diff-json /tmp/ratshade-smoke/diff.json
+          cat <<'EOF' > /tmp/ratshade-smoke/batch.json
+          {
+            "defaults": {"size": "240x180", "bg": "studio", "params": {"exposure": 1.1}},
+            "jobs": [
+              {"id": "clay", "input": "/tmp/ratshade-smoke/a.obj", "shader": "clay", "out": "/tmp/ratshade-smoke/b_clay.png"},
+              {"id": "wire", "input": "/tmp/ratshade-smoke/b.ply", "shader": "wireframe", "out": "/tmp/ratshade-smoke/b_wire.png", "params": {"wire_color": "#c82828"}}
+            ]
+          }
+          EOF
+          /tmp/ratshade-bin/ratshade --batch /tmp/ratshade-smoke/batch.json
+          test -s /tmp/ratshade-smoke/studio.png
+          test -s /tmp/ratshade-smoke/wire.png
+          test -s /tmp/ratshade-smoke/stats.json
+          test -s /tmp/ratshade-smoke/diff.png
+          test -s /tmp/ratshade-smoke/diff.json
+          test -s /tmp/ratshade-smoke/b_clay.png
+          test -s /tmp/ratshade-smoke/b_wire.png
+
+      - name: Run live MCP test suite
+        if: steps.rel.outputs.exists == 'true'
+        run: python3 integrations/mcp/test_mcp.py --ratshade-bin /tmp/ratshade-bin/ratshade

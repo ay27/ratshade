@@ -1,0 +1,46 @@
+name: Rattle Formal Verification (Self-Hosted)
+
+# Upstream anthropics/rattle currently requires a 4-6h / 32 GiB RAM bootstrap
+# from source and publishes no prebuilt toolchain binaries. Run this workflow
+# on a self-hosted x86_64-linux runner that has Bazel 9.3.1 and a bootstrapped
+# rattle checkout at ../rattle/rattle relative to the workspace.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: AnTT Proofs, Build & Tests
+    runs-on: [self-hosted, linux, x64]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify bootstrapped Rattle workspace
+        run: |
+          test -d ../rattle/rattle
+          bazel --version
+
+      - name: Build proved binaries
+        run: bazel build //:ratshade //:ratshade_o3 //bench:crate_bench
+
+      - name: Run all proved crate test suites
+        run: bazel test --nocache_test_results --test_output=errors //crates/...
+
+      - name: Verify zero custom axioms and zero DT_NEEDED
+        run: |
+          if find bazel-bin/ -name "*.verdict.axioms" -size +0c | grep -q .; then
+            echo "::error::Non-empty verdict axioms detected"
+            exit 1
+          fi
+          if readelf -d bazel-bin/crates/cli/ratshade_o3 | grep NEEDED; then
+            echo "::error::Expected zero DT_NEEDED entries"
+            exit 1
+          fi
+          stat -c "ratshade_o3 size: %s bytes" bazel-bin/crates/cli/ratshade_o3
+          sha256sum bazel-bin/crates/cli/ratshade_o3
+
+      - name: Run live MCP tests
+        run: python3 integrations/mcp/test_mcp.py --ratshade-bin bazel-bin/crates/cli/ratshade_o3
