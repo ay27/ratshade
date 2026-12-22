@@ -15,7 +15,7 @@ use std::fs;
 use std::thread;
 
 use crate::blend_sdna::{
-    BHeadBlock, BlendFile, CODE_IM, CODE_MA, CODE_ME, CODE_OB, CODE_SC, decompress_blend,
+    BHeadBlock, BlendFile, CODE_IM, CODE_MA, CODE_ME, CODE_NT, CODE_OB, CODE_SC, decompress_blend,
     parse_blend_file, read_cstr_slice, slice_eq,
 };
 use crate::types::{
@@ -1037,15 +1037,84 @@ fn register_image_ptr(img_ptrs: &mut Vec<u64>, ptr: u64) -> usize {
     id
 }
 
-fn trace_tex_input<'a>(
+fn parse_nodetree_graph<'a>(
+    bf: &BlendFile<'a>,
+    owner_idx: usize,
+    nt_blk: BHeadBlock,
+) -> (Vec<BNodeInfo<'a>>, Vec<BLinkInfo<'a>>) {
+    let mut nodes: Vec<BNodeInfo<'a>> = Vec::new();
+    let mut links: Vec<BLinkInfo<'a>> = Vec::new();
+    let bn_s = match bf.find_struct(b"bNode") { Some(s) => s, None => return (nodes, links) };
+    let bl_s = match bf.find_struct(b"bNodeLink") { Some(s) => s, None => return (nodes, links) };
+    let bs_s = match bf.find_struct(b"bNodeSocket") { Some(s) => s, None => return (nodes, links) };
+
+    let ntb = bf.block_bytes(nt_blk);
+    let nts = nt_blk.sdna_nr;
+
+    let mut np = bf.field_listbase_first(ntb, 0, nts, b"nodes").unwrap_or(0);
+    let mut guard: usize = 0;
+    while np != 0 && guard < 1024 {
+        guard += 1;
+        let nb = match bf.find_data_block_scoped(owner_idx, np) { Some(v) => v, None => break };
+        let nbytes = bf.block_bytes(nb);
+        let ns = if nb.sdna_nr > 0 { nb.sdna_nr } else { bn_s };
+        let idname = bf.field_cstr(nbytes, 0, ns, b"idname");
+        let img_ptr = bf.field_ptr(nbytes, 0, ns, b"id").unwrap_or(0);
+        let inputs_first = bf.field_listbase_first(nbytes, 0, ns, b"inputs").unwrap_or(0);
+        nodes.push(BNodeInfo {
+            ptr: np,
+            idname,
+            img_ptr,
+            inputs_first,
+            blk_idx: owner_idx,
+        });
+        np = bf.field_ptr(nbytes, 0, ns, b"next").unwrap_or(0);
+    }
+
+    let mut lp = bf.field_listbase_first(ntb, 0, nts, b"links").unwrap_or(0);
+    guard = 0;
+    while lp != 0 && guard < 4096 {
+        guard += 1;
+        let lb = match bf.find_data_block_scoped(owner_idx, lp) { Some(v) => v, None => break };
+        let lbytes = bf.block_bytes(lb);
+        let ls = if lb.sdna_nr > 0 { lb.sdna_nr } else { bl_s };
+        let lflag = bf.field_i64(lbytes, 0, ls, b"flag").unwrap_or(0);
+        if (lflag & LINK_MUTED) == 0 {
+            let from_node = bf.field_ptr(lbytes, 0, ls, b"fromnode").unwrap_or(0);
+            let to_node = bf.field_ptr(lbytes, 0, ls, b"tonode").unwrap_or(0);
+            let from_sock_p = bf.field_ptr(lbytes, 0, ls, b"fromsock").unwrap_or(0);
+            let to_sock_p = bf.field_ptr(lbytes, 0, ls, b"tosock").unwrap_or(0);
+            let from_sock_id: &[u8] = match bf.find_data_block_scoped(owner_idx, from_sock_p) {
+                Some(sb) => bf.field_cstr(bf.block_bytes(sb), 0, if sb.sdna_nr > 0 { sb.sdna_nr } else { bs_s }, b"identifier"),
+                None => &[],
+            };
+            let (to_sock_id, to_sock_name): (&[u8], &[u8]) = match bf.find_data_block_scoped(owner_idx, to_sock_p) {
+                Some(sb) => {
+                    let sbytes = bf.block_bytes(sb);
+                    let ss = if sb.sdna_nr > 0 { sb.sdna_nr } else { bs_s };
+                    (bf.field_cstr(sbytes, 0, ss, b"identifier"), bf.field_cstr(sbytes, 0, ss, b"name"))
+                }
+                None => (&[], &[]),
+            };
+            links.push(BLinkInfo { from_node, to_node, from_sock_id, to_sock_id, to_sock_name });
+        }
+        lp = bf.field_ptr(lbytes, 0, ls, b"next").unwrap_or(0);
+    }
+
+    (nodes, links)
+}
+
+fn trace_tex_input_inner<'a>(
+    bf: &BlendFile<'a>,
     nodes: &[BNodeInfo<'a>],
     links: &[BLinkInfo<'a>],
     from_node_ptr: u64,
     from_sock_id: &[u8],
+    outer: Option<(&[BNodeInfo<'a>], &[BLinkInfo<'a>], u64)>,
     img_ptrs: &mut Vec<u64>,
     depth: usize,
 ) -> Option<TexBind> {
-    if depth > 8 || from_node_ptr == 0 {
+    if depth > 16 || from_node_ptr == 0 {
         return None;
     }
     let node = find_node(nodes, from_node_ptr)?;
@@ -1054,6 +1123,49 @@ fn trace_tex_input<'a>(
             let id = register_image_ptr(img_ptrs, node.img_ptr);
             let ch: u8 = if slice_eq(from_sock_id, b"Alpha") { 3 } else { 4 };
             return Some(TexBind { img_id: id, channel: ch });
+        }
+        return None;
+    }
+    if slice_eq(node.idname, b"NodeGroupInput") {
+        if let Some((o_nodes, o_links, g_ptr)) = outer {
+            let in_lk = find_link_to(o_links, g_ptr, from_sock_id)?;
+            return trace_tex_input_inner(
+                bf,
+                o_nodes,
+                o_links,
+                in_lk.from_node,
+                in_lk.from_sock_id,
+                None,
+                img_ptrs,
+                depth + 1,
+            );
+        }
+        return None;
+    }
+    if slice_eq(node.idname, b"ShaderNodeGroup") {
+        let nt_idx = bf.find_id_block_idx(node.img_ptr, CODE_NT)?;
+        let nt_blk = bf.block_at(nt_idx)?;
+        let (g_nodes, g_links) = parse_nodetree_graph(bf, nt_idx, nt_blk);
+        let mut gi: usize = 0;
+        while gi < g_nodes.len() {
+            let gnd = g_nodes[gi];
+            if slice_eq(gnd.idname, b"NodeGroupOutput") {
+                if let Some(olk) = find_link_to(g_links.as_slice(), gnd.ptr, from_sock_id) {
+                    if let Some(tb) = trace_tex_input_inner(
+                        bf,
+                        g_nodes.as_slice(),
+                        g_links.as_slice(),
+                        olk.from_node,
+                        olk.from_sock_id,
+                        Some((nodes, links, node.ptr)),
+                        img_ptrs,
+                        depth + 1,
+                    ) {
+                        return Some(tb);
+                    }
+                }
+            }
+            gi += 1;
         }
         return None;
     }
@@ -1069,22 +1181,59 @@ fn trace_tex_input<'a>(
         };
         let in_lk = find_link_to(links, node.ptr, b"Color")
             .or_else(|| find_link_to(links, node.ptr, b"Image"))?;
-        let base = trace_tex_input(nodes, links, in_lk.from_node, in_lk.from_sock_id, img_ptrs, depth + 1)?;
+        let base = trace_tex_input_inner(bf, nodes, links, in_lk.from_node, in_lk.from_sock_id, outer, img_ptrs, depth + 1)?;
         return Some(TexBind { img_id: base.img_id, channel: ch });
+    }
+    if slice_eq(node.idname, b"ShaderNodeCombineColor") || slice_eq(node.idname, b"ShaderNodeCombineRGB") {
+        let in_lk = find_link_to(links, node.ptr, b"Red")
+            .or_else(|| find_link_to(links, node.ptr, b"R"))
+            .or_else(|| find_link_to(links, node.ptr, b"Green"))
+            .or_else(|| find_link_to(links, node.ptr, b"G"))
+            .or_else(|| find_link_to(links, node.ptr, b"Blue"))
+            .or_else(|| find_link_to(links, node.ptr, b"B"))?;
+        let base = trace_tex_input_inner(bf, nodes, links, in_lk.from_node, in_lk.from_sock_id, outer, img_ptrs, depth + 1)?;
+        return Some(TexBind { img_id: base.img_id, channel: 4 });
+    }
+    if slice_eq(node.idname, b"ShaderNodeNormalMap") {
+        if let Some(lk) = find_link_to(links, node.ptr, b"Color") {
+            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
+        }
     }
     if slice_eq(node.idname, b"ShaderNodeMix") || slice_eq(node.idname, b"ShaderNodeMixRGB") {
         let a_lk = find_link_to(links, node.ptr, b"A_Color")
             .or_else(|| find_link_to(links, node.ptr, b"Color1"));
         if let Some(lk) = a_lk {
-            return trace_tex_input(nodes, links, lk.from_node, lk.from_sock_id, img_ptrs, depth + 1);
+            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
+        }
+    }
+    if slice_eq(node.idname, b"ShaderNodeVectorMath") {
+        if let Some(lk) = find_link_to(links, node.ptr, b"Vector")
+            .or_else(|| find_link_to(links, node.ptr, b"Vector_001"))
+        {
+            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
         }
     }
     if slice_eq(node.idname, b"ShaderNodeMath") || slice_eq(node.idname, b"ShaderNodeInvert") {
-        if let Some(lk) = find_link_to(links, node.ptr, b"Value").or_else(|| find_link_to(links, node.ptr, b"Color")) {
-            return trace_tex_input(nodes, links, lk.from_node, lk.from_sock_id, img_ptrs, depth + 1);
+        if let Some(lk) = find_link_to(links, node.ptr, b"Value")
+            .or_else(|| find_link_to(links, node.ptr, b"Value_001"))
+            .or_else(|| find_link_to(links, node.ptr, b"Color"))
+        {
+            return trace_tex_input_inner(bf, nodes, links, lk.from_node, lk.from_sock_id, outer, img_ptrs, depth + 1);
         }
     }
     None
+}
+
+fn trace_tex_input<'a>(
+    bf: &BlendFile<'a>,
+    nodes: &[BNodeInfo<'a>],
+    links: &[BLinkInfo<'a>],
+    from_node_ptr: u64,
+    from_sock_id: &[u8],
+    img_ptrs: &mut Vec<u64>,
+    depth: usize,
+) -> Option<TexBind> {
+    trace_tex_input_inner(bf, nodes, links, from_node_ptr, from_sock_id, None, img_ptrs, depth)
 }
 
 fn parse_material_desc<'a>(
@@ -1119,64 +1268,7 @@ fn parse_material_desc<'a>(
         Some(blk) => blk,
         None => return desc,
     };
-    let ntb = bf.block_bytes(nt_blk);
-    let nts = nt_blk.sdna_nr;
-
-    let bn_s = match bf.find_struct(b"bNode") { Some(s) => s, None => return desc };
-    let bl_s = match bf.find_struct(b"bNodeLink") { Some(s) => s, None => return desc };
-    let bs_s = match bf.find_struct(b"bNodeSocket") { Some(s) => s, None => return desc };
-
-    let mut nodes: Vec<BNodeInfo<'a>> = Vec::new();
-    let mut np = bf.field_listbase_first(ntb, 0, nts, b"nodes").unwrap_or(0);
-    let mut guard: usize = 0;
-    while np != 0 && guard < 1024 {
-        guard += 1;
-        let nb = match bf.find_data_block_scoped(ma_idx, np) { Some(v) => v, None => break };
-        let nbytes = bf.block_bytes(nb);
-        let ns = if nb.sdna_nr > 0 { nb.sdna_nr } else { bn_s };
-        let idname = bf.field_cstr(nbytes, 0, ns, b"idname");
-        let img_ptr = bf.field_ptr(nbytes, 0, ns, b"id").unwrap_or(0);
-        let inputs_first = bf.field_listbase_first(nbytes, 0, ns, b"inputs").unwrap_or(0);
-        nodes.push(BNodeInfo {
-            ptr: np,
-            idname,
-            img_ptr,
-            inputs_first,
-            blk_idx: ma_idx,
-        });
-        np = bf.field_ptr(nbytes, 0, ns, b"next").unwrap_or(0);
-    }
-
-    let mut links: Vec<BLinkInfo<'a>> = Vec::new();
-    let mut lp = bf.field_listbase_first(ntb, 0, nts, b"links").unwrap_or(0);
-    guard = 0;
-    while lp != 0 && guard < 4096 {
-        guard += 1;
-        let lb = match bf.find_data_block_scoped(ma_idx, lp) { Some(v) => v, None => break };
-        let lbytes = bf.block_bytes(lb);
-        let ls = if lb.sdna_nr > 0 { lb.sdna_nr } else { bl_s };
-        let lflag = bf.field_i64(lbytes, 0, ls, b"flag").unwrap_or(0);
-        if (lflag & LINK_MUTED) == 0 {
-            let from_node = bf.field_ptr(lbytes, 0, ls, b"fromnode").unwrap_or(0);
-            let to_node = bf.field_ptr(lbytes, 0, ls, b"tonode").unwrap_or(0);
-            let from_sock_p = bf.field_ptr(lbytes, 0, ls, b"fromsock").unwrap_or(0);
-            let to_sock_p = bf.field_ptr(lbytes, 0, ls, b"tosock").unwrap_or(0);
-            let from_sock_id: &[u8] = match bf.find_data_block_scoped(ma_idx, from_sock_p) {
-                Some(sb) => bf.field_cstr(bf.block_bytes(sb), 0, if sb.sdna_nr > 0 { sb.sdna_nr } else { bs_s }, b"identifier"),
-                None => &[],
-            };
-            let (to_sock_id, to_sock_name): (&[u8], &[u8]) = match bf.find_data_block_scoped(ma_idx, to_sock_p) {
-                Some(sb) => {
-                    let sbytes = bf.block_bytes(sb);
-                    let ss = if sb.sdna_nr > 0 { sb.sdna_nr } else { bs_s };
-                    (bf.field_cstr(sbytes, 0, ss, b"identifier"), bf.field_cstr(sbytes, 0, ss, b"name"))
-                }
-                None => (&[], &[]),
-            };
-            links.push(BLinkInfo { from_node, to_node, from_sock_id, to_sock_id, to_sock_name });
-        }
-        lp = bf.field_ptr(lbytes, 0, ls, b"next").unwrap_or(0);
-    }
+    let (nodes, links) = parse_nodetree_graph(bf, ma_idx, nt_blk);
 
     // Find glTF Material Output / Group node Occlusion socket if present.
     let mut ni: usize = 0;
@@ -1184,7 +1276,7 @@ fn parse_material_desc<'a>(
         let nd = nodes[ni];
         if slice_eq(nd.idname, b"ShaderNodeGroup") {
             if let Some(lk) = find_link_to(links.as_slice(), nd.ptr, b"Occlusion") {
-                desc.occlusion_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+                desc.occlusion_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
             }
         }
         ni += 1;
@@ -1250,7 +1342,7 @@ fn parse_material_desc<'a>(
             z: f64_to_finite_f32(f64_mul(FloatCast::cast(col.z), FloatCast::cast(strength))).unwrap_or(0.0),
         };
         if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Color") {
-            desc.emissive_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+            desc.emissive_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
             if desc.emissive_bind.is_some() {
                 desc.emissive_factor = Vec3 { x: strength, y: strength, z: strength };
             }
@@ -1289,12 +1381,12 @@ fn parse_material_desc<'a>(
                     .or_else(|| find_link_to(links.as_slice(), mix_nd.ptr, b"Color2"))
                 {
                     if desc.occlusion_bind.is_none() {
-                        desc.occlusion_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), b_lk.from_node, b_lk.from_sock_id, img_ptrs, 0);
+                        desc.occlusion_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), b_lk.from_node, b_lk.from_sock_id, img_ptrs, 0);
                     }
                 }
             }
         }
-        desc.base_color_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        desc.base_color_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
         if desc.base_color_bind.is_some() {
             desc.base_color_factor.x = 1.0;
             desc.base_color_factor.y = 1.0;
@@ -1303,19 +1395,19 @@ fn parse_material_desc<'a>(
     }
 
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Metallic") {
-        desc.metallic_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        desc.metallic_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
         if desc.metallic_bind.is_some() {
             desc.metallic_factor = 1.0;
         }
     }
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Roughness") {
-        desc.roughness_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        desc.roughness_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
         if desc.roughness_bind.is_some() {
             desc.roughness_factor = 1.0;
         }
     }
 
-    // Normal -> ShaderNodeNormalMap -> Color -> TexImage
+    // Normal -> ShaderNodeNormalMap -> Color -> TexImage (or ShaderNodeGroup wrapping NormalMap)
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Normal") {
         if let Some(nm_nd) = find_node(nodes.as_slice(), lk.from_node) {
             if slice_eq(nm_nd.idname, b"ShaderNodeNormalMap") {
@@ -1323,10 +1415,10 @@ fn parse_material_desc<'a>(
                     desc.normal_scale = str_v;
                 }
                 if let Some(clk) = find_link_to(links.as_slice(), nm_nd.ptr, b"Color") {
-                    desc.normal_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), clk.from_node, clk.from_sock_id, img_ptrs, 0);
+                    desc.normal_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), clk.from_node, clk.from_sock_id, img_ptrs, 0);
                 }
             } else {
-                desc.normal_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+                desc.normal_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
             }
         }
     }
@@ -1335,7 +1427,7 @@ fn parse_material_desc<'a>(
     if let Some(lk) = find_link_to(links.as_slice(), sn.ptr, b"Emission Color")
         .or_else(|| find_link_to(links.as_slice(), sn.ptr, b"Emission"))
     {
-        desc.emissive_bind = trace_tex_input(nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
+        desc.emissive_bind = trace_tex_input(bf, nodes.as_slice(), links.as_slice(), lk.from_node, lk.from_sock_id, img_ptrs, 0);
         if desc.emissive_bind.is_some() {
             let s = if em_str > 0.0 { em_str } else { 1.0 };
             desc.emissive_factor = Vec3 { x: s, y: s, z: s };
@@ -1575,6 +1667,71 @@ fn pack_orm_texture(
     })
 }
 
+fn u8_from_f64_unit_norm(v: f64) -> u8 {
+    let target = f64_add(f64_mul(v, 127.5), 127.5);
+    if !(target > 0.0) {
+        return 0;
+    }
+    if target >= 254.5 {
+        return 255;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = 255;
+    let mut step: usize = 0;
+    while step < 8 && lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if mid > 255 {
+            break;
+        }
+        let mf: f64 = f64_add((mid as u8) as f64, 0.5);
+        if target >= mf {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+        step += 1;
+    }
+    if lo > 255 { 255 } else { lo as u8 }
+}
+
+/// Reconstructs tangent-space normal Z from RG-Normal + B-Roughness packed textures.
+fn reconstruct_rg_normal_texture(img: &Image) -> Option<Texture> {
+    let w = img.width;
+    let h = img.height;
+    let total = w.checked_mul(h)?.checked_mul(4)?;
+    if img.pixels.len() < total {
+        return None;
+    }
+    let mut pixels: Vec<u8> = Vec::with_capacity(total);
+    let mut i: usize = 0;
+    while i < total && total - i >= 4 {
+        let r = img.pixels[i];
+        let g = img.pixels[i + 1];
+        let nx = f64_sub(f64_div(r as f64, 127.5), 1.0);
+        let ny = f64_sub(f64_div(g as f64, 127.5), 1.0);
+        let nxy2 = f64_add(f64_mul(nx, nx), f64_mul(ny, ny));
+        let z2 = f64_sub(1.0, nxy2);
+        let nz = if z2 > 0.0 {
+            let s = f64_sqrt(z2);
+            if s > 1.0 { 1.0 } else { s }
+        } else {
+            0.0
+        };
+        pixels.push(r);
+        pixels.push(g);
+        pixels.push(u8_from_f64_unit_norm(nz));
+        pixels.push(255);
+        i = i.saturating_add(4);
+    }
+    Some(Texture {
+        width: w,
+        height: h,
+        pixels,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    })
+}
+
 fn ensure_raw_texture(
     img_id: usize,
     decoded: &mut [Option<Image>],
@@ -1627,7 +1784,21 @@ fn finalize_materials(
             mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
         }
         if let Some(b) = d.normal_bind {
-            mat.normal_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            let rg_packed = match d.roughness_bind {
+                Some(rb) => rb.img_id == b.img_id && rb.channel == 2,
+                None => false,
+            };
+            if rg_packed && b.img_id < decoded.len() {
+                if let Some(ref im) = decoded[b.img_id] {
+                    if let Some(nt) = reconstruct_rg_normal_texture(im) {
+                        let tid = textures.len();
+                        textures.push(nt);
+                        mat.normal_tex = Some(tid);
+                    }
+                }
+            } else {
+                mat.normal_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+            }
         }
         if let Some(b) = d.emissive_bind {
             mat.emissive_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
