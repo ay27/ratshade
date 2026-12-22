@@ -1,8 +1,10 @@
-//! Pure Rattle zero-dependency RGB8 PNG encoder (stored DEFLATE + CRC32 + Adler32).
+//! Pure Rattle zero-dependency RGB8 PNG encoder (adaptive filtering + LZ77/Fixed-Huffman DEFLATE + stored fallback).
 
 #![targets("x86_64-linux")]
 
 mod checksum;
+mod deflate;
+mod filter;
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +15,6 @@ const PNG_SIGNATURE: [u8; 8] = [137, 80, 78, 71, 13, 10, 26, 10];
 const PNG_MAX_U31: u32 = 0x7FFF_FFFF;
 const PNG_MAX_CHUNK_LEN: usize = 0x7FFF_FFFF;
 const IHDR_DATA_LEN: usize = 13;
-const MAX_STORED_BLOCK: usize = 65535;
 const ZLIB_HEADER: [u8; 2] = [0x78, 0x01];
 const IEND_CHUNK: [u8; 12] = [
     0, 0, 0, 0, b'I', b'E', b'N', b'D', 0xAE, 0x42, 0x60, 0x82,
@@ -58,91 +59,17 @@ fn write_ihdr(out: &mut Vec<u8>, width: u32, height: u32)
 }
 
 #[total]
-fn write_idat(
-    out: &mut Vec<u8>,
-    height: usize,
-    row_bytes: usize,
-    stride: usize,
-    raw_len: usize,
-    idat_len: u32,
-    rgb: &[u8],
-)
-    requires h_pos { 1 ≤ height }
-    requires rb_pos { 3 ≤ row_bytes }
-    requires stride_eq { stride ≡ row_bytes + 1 }
-    requires raw_eq { raw_len ≡ stride * height }
-    requires rgb_len { length rgb.now ≡ row_bytes * height }
-    requires rgb_bound { row_bytes * height ≤ 0x7FFF_FFFF }
-    requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
+fn write_idat(out: &mut Vec<u8>, deflated: &[u8], adler_val: u32, idat_len: u32)
     ensures ext { specs.extends out.old out.new }
     ensures min_len { length out.old + 12 ≤ length out.new }
 {
     out.extend_from_slice(&idat_len.to_be_bytes());
 
     let mut crc = Crc32::new();
-    let mut adler = Adler32::new();
-
     push_with_crc(out, &mut crc, b"IDAT");
     push_with_crc(out, &mut crc, &ZLIB_HEADER);
-
-    let mut remaining_total = raw_len;
-    let mut row: usize = 0;
-    // col == 0 emits the scanline filter byte (0); col in 1..=row_bytes emits RGB data.
-    let mut col: usize = 0;
-
-    'blocks: while remaining_total > 0 {
-        let block_len = if remaining_total < MAX_STORED_BLOCK {
-            remaining_total
-        } else {
-            MAX_STORED_BLOCK
-        };
-        let is_last = remaining_total == block_len;
-        let bfinal: u8 = if is_last { 0x01 } else { 0x00 };
-        let len_u16 = block_len as u16;
-        let nlen_u16 = !len_u16;
-        let len_bytes = len_u16.to_le_bytes();
-        let nlen_bytes = nlen_u16.to_le_bytes();
-        let block_header = [
-            bfinal,
-            len_bytes[0],
-            len_bytes[1],
-            nlen_bytes[0],
-            nlen_bytes[1],
-        ];
-        push_with_crc(out, &mut crc, &block_header);
-
-        let mut block_rem = block_len;
-        'scan: while block_rem > 0 && row < height {
-            if col == 0 {
-                let filter_byte: u8 = 0;
-                out.push(filter_byte);
-                crc.update_byte(filter_byte);
-                adler.update_byte(filter_byte);
-                col = 1;
-                block_rem -= 1;
-            } else {
-                let rgb_col = col - 1;
-                let row_rem = row_bytes - rgb_col;
-                let take = if block_rem < row_rem { block_rem } else { row_rem };
-                let start = row * row_bytes + rgb_col;
-                let end = start + take;
-                let slice = &rgb[start..end];
-                out.extend_from_slice(slice);
-                crc.update(slice);
-                adler.update(slice);
-                col += take;
-                block_rem -= take;
-                if col == stride {
-                    col = 0;
-                    row += 1;
-                }
-            }
-        }
-        remaining_total -= block_len;
-    }
-
-    let adler_bytes = adler.finish().to_be_bytes();
-    push_with_crc(out, &mut crc, &adler_bytes);
+    push_with_crc(out, &mut crc, deflated);
+    push_with_crc(out, &mut crc, &adler_val.to_be_bytes());
     out.extend_from_slice(&crc.finish().to_be_bytes());
 }
 
@@ -170,33 +97,37 @@ pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, En
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
-    let expected = match row_bytes.checked_mul(h) {
+    let expected = match h.checked_mul(row_bytes) {
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
     if rgb.len() != expected {
         return Err(EncodeError::BufferSizeMismatch);
     }
+    if expected > PNG_MAX_CHUNK_LEN {
+        return Err(EncodeError::InvalidDimensions);
+    }
 
     let stride = match row_bytes.checked_add(1) {
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
-    let raw_len = match stride.checked_mul(h) {
+    let raw_len = match h.checked_mul(stride) {
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
-    let block_count = (raw_len - 1) / MAX_STORED_BLOCK + 1;
-    let block_overhead = match block_count.checked_mul(5) {
-        Some(v) => v,
-        None => return Err(EncodeError::InvalidDimensions),
-    };
-    let with_overhead = match raw_len.checked_add(block_overhead) {
-        Some(v) => v,
-        None => return Err(EncodeError::InvalidDimensions),
-    };
+    if raw_len > PNG_MAX_CHUNK_LEN {
+        return Err(EncodeError::InvalidDimensions);
+    }
+
+    let filtered = filter::filter_rgb_scanlines(rgb, h, row_bytes, raw_len);
+    if filtered.len() == 0 || filtered.len() > PNG_MAX_CHUNK_LEN {
+        return Err(EncodeError::InvalidDimensions);
+    }
+
+    let deflated = deflate::deflate_best(&filtered);
     // 2-byte zlib header + 4-byte Adler-32
-    let idat_len_usize = match with_overhead.checked_add(6) {
+    let idat_len_usize = match deflated.len().checked_add(6) {
         Some(v) => v,
         None => return Err(EncodeError::InvalidDimensions),
     };
@@ -210,18 +141,14 @@ pub fn encode_rgb_png(width: u32, height: u32, rgb: &[u8]) -> Result<Vec<u8>, En
         None => return Err(EncodeError::InvalidDimensions),
     };
 
+    let mut adler = Adler32::new();
+    adler.update(&filtered);
+    let adler_val = adler.finish();
+
     let mut out = Vec::with_capacity(total_len);
     out.extend_from_slice(&PNG_SIGNATURE);
     write_ihdr(&mut out, width, height);
-    write_idat(
-        &mut out,
-        h,
-        row_bytes,
-        stride,
-        raw_len,
-        idat_len_usize as u32,
-        rgb,
-    );
+    write_idat(&mut out, &deflated, adler_val, idat_len_usize as u32);
     write_iend(&mut out);
     Ok(out)
 }

@@ -2,8 +2,20 @@ from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.png_out.crate.given use
-    checksum-impl-Adler32-update-given, checksum-impl-Crc32-update-given, write_idat-given
-from Rattle.png_out.specs use extends
+    checksum-impl-Adler32-update-given,
+    checksum-impl-Crc32-update-given,
+    deflate-find_best_match-given,
+    deflate-find_dist_idx-given,
+    deflate-find_len_idx-given,
+    deflate-insert_match_hashes-given,
+    deflate-lz77_deflate_fixed-given,
+    deflate-make_zero_vec-given,
+    deflate-match_length-given,
+    deflate-reverse_bits-given,
+    deflate-write_stored_deflate-given,
+    filter-choose_row_filter-given,
+    filter-emit_filtered_row-given,
+    filter-filter_rgb_scanlines-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -24,18 +36,87 @@ checksum-impl-Adler32-update = record {
   inner-measure = λ now. now.end - now.pos;
 }
 
-abbrev pub write_idat {𝓁} : write_idat-given {𝓁, _}
-write_idat = record {
-  blocks = λ now.
-    (now.col < now.stride)
-    × (now.row ≤ now.height)
-    × (extends now.args.out.old now.out.old)
-    × (length now.args.out.old + 10 ≤ length now.out.old);
-  blocks-measure = λ now. now.remaining_total;
-  scan = λ now.
-    (now.col < now.stride)
-    × (now.row ≤ now.height)
-    × (extends now.args.out.old now.out.old)
-    × (length now.args.out.old + 10 ≤ length now.out.old);
-  scan-measure = λ now. now.block_rem;
+abbrev pub filter-choose_row_filter {𝓁} : filter-choose_row_filter-given {𝓁, _}
+filter-choose_row_filter = record {
+  score_col = λ now. now.x ≤ now.row_bytes;
+  score_col-measure = λ now. now.row_bytes - now.x;
+}
+
+abbrev pub filter-emit_filtered_row {𝓁} : filter-emit_filtered_row-given {𝓁, _}
+filter-emit_filtered_row = record {
+  emit_col = λ now. now.x ≤ now.row_bytes;
+  emit_col-measure = λ now. now.row_bytes - now.x;
+}
+
+abbrev pub filter-filter_rgb_scanlines {𝓁} : filter-filter_rgb_scanlines-given {𝓁, _}
+filter-filter_rgb_scanlines = record {
+  rows = λ now.
+    (now.y ≤ now.height)
+    × (now.row_start ≡ now.y * now.row_bytes)
+    × (now.prev_start ≤ now.row_start);
+  rows-measure = λ now. now.height - now.y;
+}
+
+abbrev pub deflate-make_zero_vec {𝓁} : deflate-make_zero_vec-given {𝓁, _}
+deflate-make_zero_vec = record {
+  fill = λ now. (now.i ≤ now.n) × (length now.v ≡ now.i);
+  fill-measure = λ now. now.n - now.i;
+}
+
+abbrev pub deflate-reverse_bits {𝓁} : deflate-reverse_bits-given {𝓁, _}
+deflate-reverse_bits = record {
+  rev = λ now. now.i ≤ now.nbits;
+  rev-measure = λ now. now.nbits - now.i;
+}
+
+abbrev pub deflate-find_len_idx {𝓁} : deflate-find_len_idx-given {𝓁, _}
+deflate-find_len_idx = record {
+  len_search = λ now. now.idx ≤ 27;
+  len_search-measure = λ now. 27 - now.idx;
+}
+
+abbrev pub deflate-find_dist_idx {𝓁} : deflate-find_dist_idx-given {𝓁, _}
+deflate-find_dist_idx = record {
+  dist_search = λ now. now.idx ≤ 29;
+  dist_search-measure = λ now. 29 - now.idx;
+}
+
+abbrev pub deflate-match_length {𝓁} : deflate-match_length-given {𝓁, _}
+deflate-match_length = record {
+  match_ext = λ now. now.mlen ≤ now.max_len;
+  match_ext-measure = λ now. now.max_len - now.mlen;
+}
+
+abbrev pub deflate-find_best_match {𝓁} : deflate-find_best_match-given {𝓁, _}
+deflate-find_best_match = record {
+  chain_loop = λ now.
+    (now.chain ≤ 4)
+    × (now.best_len ≤ 258)
+    × (now.best_dist ≤ 32768);
+  chain_loop-measure = λ now. 4 - now.chain;
+}
+
+abbrev pub deflate-insert_match_hashes {𝓁} : deflate-insert_match_hashes-given {𝓁, _}
+deflate-insert_match_hashes = record {
+  insert_match = λ now.
+    (now.skip ≤ now.match_len)
+    × (length now.head.old ≡ 16384)
+    × (length now.prev.old ≡ 32768);
+  insert_match-measure = λ now. now.match_len - now.skip;
+}
+
+abbrev pub deflate-lz77_deflate_fixed {𝓁} : deflate-lz77_deflate_fixed-given {𝓁, _}
+deflate-lz77_deflate_fixed = record {
+  lz_loop = λ now.
+    (now.pos ≤ now.raw_len)
+    × (length now.head ≡ 16384)
+    × (length now.prev ≡ 32768)
+    × (now.bit_count ≤ 7);
+  lz_loop-measure = λ now. now.raw_len - now.pos;
+}
+
+abbrev pub deflate-write_stored_deflate {𝓁} : deflate-write_stored_deflate-given {𝓁, _}
+deflate-write_stored_deflate = record {
+  stored_blocks = λ now. now.pos ≤ now.raw_len;
+  stored_blocks-measure = λ now. now.raw_len - now.pos;
 }

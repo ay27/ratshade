@@ -1,0 +1,429 @@
+//! Pure Rattle RFC 1951 DEFLATE encoder: LZ77 + Fixed Huffman with stored-block fallback.
+
+const MAX_STORED_BLOCK: usize = 65535;
+const WINDOW_SIZE: usize = 32768;
+const MAX_DIST: usize = 32768;
+const HASH_SIZE: usize = 16384;
+const MAX_CHAIN: usize = 4;
+const MIN_MATCH: usize = 3;
+const MAX_MATCH: usize = 258;
+
+const LEN_BASE: [u16; 29] = [
+    3, 4, 5, 6, 7, 8, 9, 10,
+    11, 13, 15, 17, 19, 23, 27, 31,
+    35, 43, 51, 59, 67, 83, 99, 115,
+    131, 163, 195, 227, 258,
+];
+
+const LEN_EXTRA: [u8; 29] = [
+    0, 0, 0, 0, 0, 0, 0, 0,
+    1, 1, 1, 1, 2, 2, 2, 2,
+    3, 3, 3, 3, 4, 4, 4, 4,
+    5, 5, 5, 5, 0,
+];
+
+const DIST_BASE: [u16; 30] = [
+    1, 2, 3, 4, 5, 7, 9, 13,
+    17, 25, 33, 49, 65, 97, 129, 193,
+    257, 385, 513, 769, 1025, 1537, 2049, 3073,
+    4097, 6145, 8193, 12289, 16385, 24577,
+];
+
+const DIST_EXTRA: [u8; 30] = [
+    0, 0, 0, 0, 1, 1, 2, 2,
+    3, 3, 4, 4, 5, 5, 6, 6,
+    7, 7, 8, 8, 9, 9, 10, 10,
+    11, 11, 12, 12, 13, 13,
+];
+
+#[derive(Clone, Copy, Drop)]
+struct MatchResult {
+    len: usize,
+    dist: usize,
+}
+
+#[total]
+fn make_zero_vec(n: usize) -> Vec<u32>
+    ensures len_eq { length result ≡ n }
+{
+    let mut v: Vec<u32> = Vec::with_capacity(n);
+    let mut i: usize = 0;
+    'fill: while i < n {
+        v.push(0);
+        i += 1;
+    }
+    v
+}
+
+#[total]
+fn hash3(raw: &[u8], pos: usize) -> usize
+    requires ok { pos + 3 ≤ length raw.now }
+    ensures bound { result < 16384 }
+{
+    let a = raw[pos] as u32;
+    let b = raw[pos + 1] as u32;
+    let c = raw[pos + 2] as u32;
+    let h = (a << 10) ^ (b << 5) ^ c ^ (b << 11) ^ (c << 7) ^ (a >> 2);
+    (h as usize) % HASH_SIZE
+}
+
+#[total]
+fn reverse_bits(code: u32, nbits: u32) -> u32
+    requires nb_ok { nbits ≤ 9 }
+{
+    let mut res: u32 = 0;
+    let mut c = code;
+    let mut i: u32 = 0;
+    'rev: while i < nbits {
+        res = ((res & 0x1FF) << 1) | (c & 1);
+        c = c >> 1;
+        i += 1;
+    }
+    res
+}
+
+#[total]
+fn bw_put(out: &mut Vec<u8>, bit_buf: &mut u64, bit_count: &mut u32, code: u32, nbits: u32)
+    requires nbits_ok { nbits ≤ 16 }
+    requires bc_ok { bit_count.old ≤ 7 }
+    ensures bc_out { bit_count.new ≤ 7 }
+{
+    if nbits == 0 {
+        return;
+    }
+    let mask = (1_u32 << nbits).wrapping_sub(1);
+    let masked = (code & mask) as u64;
+    *bit_buf = *bit_buf | (masked << *bit_count);
+    *bit_count += nbits;
+    if *bit_count >= 8 {
+        out.push((*bit_buf & 0xFF) as u8);
+        *bit_buf = *bit_buf >> 8;
+        *bit_count -= 8;
+    }
+    if *bit_count >= 8 {
+        out.push((*bit_buf & 0xFF) as u8);
+        *bit_buf = *bit_buf >> 8;
+        *bit_count -= 8;
+    }
+}
+
+#[total]
+fn bw_flush(out: &mut Vec<u8>, bit_buf: &mut u64, bit_count: &mut u32)
+    requires bc_ok { bit_count.old ≤ 7 }
+    ensures bc_out { bit_count.new ≤ 7 }
+{
+    if *bit_count > 0 {
+        out.push((*bit_buf & 0xFF) as u8);
+        *bit_buf = 0;
+        *bit_count = 0;
+    }
+}
+
+#[total]
+fn find_len_idx(match_len: usize) -> usize
+    requires len_ok { (3 ≤ match_len) × (match_len ≤ 258) }
+    ensures idx_ok { result < 29 }
+{
+    if match_len == 258 {
+        return 28;
+    }
+    let mut idx: usize = 0;
+    'len_search: while idx < 27 {
+        if (LEN_BASE[idx + 1] as usize) > match_len {
+            return idx;
+        }
+        idx += 1;
+    }
+    27
+}
+
+#[total]
+fn find_dist_idx(dist: usize) -> usize
+    requires d_ok { (1 ≤ dist) × (dist ≤ 32768) }
+    ensures idx_ok { result < 30 }
+{
+    let mut idx: usize = 0;
+    'dist_search: while idx < 29 {
+        if (DIST_BASE[idx + 1] as usize) > dist {
+            return idx;
+        }
+        idx += 1;
+    }
+    29
+}
+
+#[total]
+fn emit_literal(out: &mut Vec<u8>, bit_buf: &mut u64, bit_count: &mut u32, byte: u8)
+    requires bc_ok { bit_count.old ≤ 7 }
+    ensures bc_out { bit_count.new ≤ 7 }
+{
+    let sym = byte as u32;
+    if sym <= 143 {
+        let code = reverse_bits(48 + sym, 8);
+        bw_put(out, bit_buf, bit_count, code, 8);
+    } else {
+        let code = reverse_bits(400 + (sym - 144), 9);
+        bw_put(out, bit_buf, bit_count, code, 9);
+    }
+}
+
+#[total]
+fn emit_eob(out: &mut Vec<u8>, bit_buf: &mut u64, bit_count: &mut u32)
+    requires bc_ok { bit_count.old ≤ 7 }
+    ensures bc_out { bit_count.new ≤ 7 }
+{
+    bw_put(out, bit_buf, bit_count, 0, 7);
+}
+
+#[total]
+fn emit_match(
+    out: &mut Vec<u8>,
+    bit_buf: &mut u64,
+    bit_count: &mut u32,
+    match_len: usize,
+    dist: usize,
+)
+    requires len_ok { (3 ≤ match_len) × (match_len ≤ 258) }
+    requires dist_ok { (1 ≤ dist) × (dist ≤ 32768) }
+    requires bc_ok { bit_count.old ≤ 7 }
+    ensures bc_out { bit_count.new ≤ 7 }
+{
+    let lidx = find_len_idx(match_len);
+    let lsym = 257 + (lidx as u32);
+    if lsym <= 279 {
+        let code = reverse_bits(lsym - 256, 7);
+        bw_put(out, bit_buf, bit_count, code, 7);
+    } else {
+        let code = reverse_bits(192 + (lsym - 280), 8);
+        bw_put(out, bit_buf, bit_count, code, 8);
+    }
+    let lextra_bits = LEN_EXTRA[lidx] as u32;
+    if lextra_bits > 0 && lextra_bits <= 5 {
+        let lextra_val = match_len.saturating_sub(LEN_BASE[lidx] as usize) as u32;
+        bw_put(out, bit_buf, bit_count, lextra_val, lextra_bits);
+    }
+
+    let didx = find_dist_idx(dist);
+    let dcode = reverse_bits(didx as u32, 5);
+    bw_put(out, bit_buf, bit_count, dcode, 5);
+    let dextra_bits = DIST_EXTRA[didx] as u32;
+    if dextra_bits > 0 && dextra_bits <= 13 {
+        let dextra_val = dist.saturating_sub(DIST_BASE[didx] as usize) as u32;
+        bw_put(out, bit_buf, bit_count, dextra_val, dextra_bits);
+    }
+}
+
+#[total]
+fn match_length(raw: &[u8], cand: usize, pos: usize, max_len: usize) -> usize
+    requires cand_lt { cand < pos }
+    requires end_ok { pos + max_len ≤ length raw.now }
+    requires max_ok { max_len ≤ 258 }
+    ensures bound { result ≤ max_len }
+{
+    if max_len < MIN_MATCH {
+        return 0;
+    }
+    let mut mlen: usize = MIN_MATCH;
+    'match_ext: while mlen < max_len {
+        if raw[cand + mlen] != raw[pos + mlen] {
+            return mlen;
+        }
+        mlen += 1;
+    }
+    mlen
+}
+
+#[total]
+fn find_best_match(
+    raw: &[u8],
+    pos: usize,
+    raw_len: usize,
+    head_pos_p1: u32,
+    prev: &[u32],
+) -> MatchResult
+    requires raw_eq { raw_len ≡ length raw.now }
+    requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
+    requires prev_eq { length prev.now ≡ 32768 }
+    requires pos_ok { pos + 3 ≤ raw_len }
+    ensures len_bound { result.len ≤ 258 }
+    ensures dist_bound { result.dist ≤ 32768 }
+{
+    let rem = raw_len - pos;
+    let max_len = if rem < MAX_MATCH { rem } else { MAX_MATCH };
+    let mut best_len: usize = 0;
+    let mut best_dist: usize = 0;
+    let mut cand_p1 = head_pos_p1;
+    let mut chain: usize = 0;
+    'chain_loop: while chain < MAX_CHAIN && cand_p1 > 0 {
+        let cand = (cand_p1 - 1) as usize;
+        if cand >= pos {
+            break;
+        }
+        let dist = pos - cand;
+        if dist > MAX_DIST {
+            break;
+        }
+        if raw[cand] == raw[pos]
+            && raw[cand + 1] == raw[pos + 1]
+            && raw[cand + 2] == raw[pos + 2]
+        {
+            let mlen = match_length(raw, cand, pos, max_len);
+            if mlen > best_len {
+                best_len = mlen;
+                best_dist = dist;
+                if best_len == max_len {
+                    break;
+                }
+            }
+        }
+        let next_p1 = prev[cand % WINDOW_SIZE];
+        if next_p1 >= cand_p1 {
+            break;
+        }
+        cand_p1 = next_p1;
+        chain += 1;
+    }
+    MatchResult { len: best_len, dist: best_dist }
+}
+
+#[total]
+fn insert_match_hashes(
+    raw: &[u8],
+    pos: usize,
+    raw_len: usize,
+    match_len: usize,
+    head: &mut Vec<u32>,
+    prev: &mut Vec<u32>,
+)
+    requires raw_eq { raw_len ≡ length raw.now }
+    requires raw_bound { raw_len ≤ 0x7FFF_FFFF }
+    requires len_pos { 1 ≤ match_len }
+    requires range_ok { pos + match_len ≤ raw_len }
+    requires head_len_in { length head.old ≡ 16384 }
+    requires prev_len_in { length prev.old ≡ 32768 }
+    ensures head_len_out { length head.new ≡ 16384 }
+    ensures prev_len_out { length prev.new ≡ 32768 }
+{
+    let mut skip: usize = 1;
+    'insert_match: while skip < match_len {
+        let p = pos + skip;
+        if p + 3 <= raw_len {
+            let hp = hash3(raw, p);
+            let old_head = head[hp];
+            prev[p % WINDOW_SIZE] = old_head;
+            head[hp] = (p + 1) as u32;
+        }
+        skip += 1;
+    }
+}
+
+#[total]
+fn lz77_deflate_fixed(raw: &[u8]) -> Vec<u8>
+    requires raw_bound { length raw.now ≤ 0x7FFF_FFFF }
+{
+    let raw_len = raw.len();
+    let init_cap = if raw_len < 65536 { raw_len + 16 } else { raw_len };
+    let mut out: Vec<u8> = Vec::with_capacity(init_cap);
+    let mut bit_buf: u64 = 0;
+    let mut bit_count: u32 = 0;
+
+    // Emit RFC 1951 block header: BFINAL=1 (bit 0), BTYPE=01 fixed Huffman (bits 1..2).
+    bw_put(&mut out, &mut bit_buf, &mut bit_count, 3, 3);
+
+    let mut head = make_zero_vec(HASH_SIZE);
+    let mut prev = make_zero_vec(WINDOW_SIZE);
+    let mut pos: usize = 0;
+
+    'lz_loop: while pos < raw_len {
+        if pos + 3 <= raw_len {
+            let h = hash3(raw, pos);
+            let head_p1 = head[h];
+            let m = find_best_match(raw, pos, raw_len, head_p1, &prev);
+            prev[pos % WINDOW_SIZE] = head_p1;
+            head[h] = (pos + 1) as u32;
+            let rem = raw_len - pos;
+            if m.len >= MIN_MATCH && m.len <= rem && m.dist >= 1 {
+                emit_match(&mut out, &mut bit_buf, &mut bit_count, m.len, m.dist);
+                insert_match_hashes(raw, pos, raw_len, m.len, &mut head, &mut prev);
+                pos += m.len;
+            } else {
+                emit_literal(&mut out, &mut bit_buf, &mut bit_count, raw[pos]);
+                pos += 1;
+            }
+        } else {
+            emit_literal(&mut out, &mut bit_buf, &mut bit_count, raw[pos]);
+            pos += 1;
+        }
+    }
+
+    emit_eob(&mut out, &mut bit_buf, &mut bit_count);
+    bw_flush(&mut out, &mut bit_buf, &mut bit_count);
+    out
+}
+
+#[total]
+pub(crate) fn stored_deflate_len(raw_len: usize) -> Option<usize>
+    requires pos { 1 ≤ raw_len }
+{
+    let block_count = (raw_len - 1) / MAX_STORED_BLOCK + 1;
+    let overhead = match block_count.checked_mul(5) {
+        Some(v) => v,
+        None => return None,
+    };
+    raw_len.checked_add(overhead)
+}
+
+#[total]
+fn write_stored_deflate(raw: &[u8]) -> Vec<u8>
+    requires raw_pos { 1 ≤ length raw.now }
+    requires raw_bound { length raw.now ≤ 0x7FFF_FFFF }
+{
+    let raw_len = raw.len();
+    let cap = match stored_deflate_len(raw_len) {
+        Some(v) => v,
+        None => raw_len,
+    };
+    let mut out: Vec<u8> = Vec::with_capacity(cap);
+    let mut pos: usize = 0;
+
+    'stored_blocks: while pos < raw_len {
+        let rem = raw_len - pos;
+        let block_len = if rem < MAX_STORED_BLOCK { rem } else { MAX_STORED_BLOCK };
+        let bfinal: u8 = if rem == block_len { 0x01 } else { 0x00 };
+        let len_u16 = block_len as u16;
+        let nlen_u16 = !len_u16;
+        let len_bytes = len_u16.to_le_bytes();
+        let nlen_bytes = nlen_u16.to_le_bytes();
+        let hdr = [
+            bfinal,
+            len_bytes[0],
+            len_bytes[1],
+            nlen_bytes[0],
+            nlen_bytes[1],
+        ];
+        out.extend_from_slice(&hdr);
+        let end = pos + block_len;
+        out.extend_from_slice(&raw[pos..end]);
+        pos = end;
+    }
+    out
+}
+
+/// Compresses filtered scanlines with LZ77 + Fixed Huffman, falling back to stored DEFLATE
+/// whenever the compressed payload is not strictly smaller than stored output.
+#[total]
+pub(crate) fn deflate_best(raw: &[u8]) -> Vec<u8>
+    requires raw_pos { 1 ≤ length raw.now }
+    requires raw_bound { length raw.now ≤ 0x7FFF_FFFF }
+{
+    let compressed = lz77_deflate_fixed(raw);
+    let stored_len = match stored_deflate_len(raw.len()) {
+        Some(v) => v,
+        None => return compressed,
+    };
+    if compressed.len() < stored_len {
+        compressed
+    } else {
+        write_stored_deflate(raw)
+    }
+}
