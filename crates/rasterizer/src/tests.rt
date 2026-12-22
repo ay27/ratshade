@@ -41,6 +41,7 @@ const DEPTH_COLOR_RSL: &[u8] = b"\
 if pos.z > -0.5 { vec3(1.0, 0.0, 0.0) } else { vec3(0.0, 0.0, 1.0) }\n";
 
 const ALBEDO_RAW_RSL: &[u8] = b"clamp(albedo, 0.0, 1.0)\n";
+const CONST_GRAY_RSL: &[u8] = b"vec3(0.8, 0.8, 0.8)\n";
 
 fn compile_shader(src: &[u8]) -> Program {
     match parse_and_compile(src) {
@@ -583,4 +584,292 @@ fn textured_quad_alpha_mask_and_normal_map() {
     let center = (32 * 64 + 32) * 3;
     // Perturbed world normal X > 0.5 maps to R > 190 (unperturbed would be ~128).
     assert!(fb_norm.pixels[center] > 190);
+}
+
+fn make_solid_mat(r: f32, g: f32, b: f32, a: f32, alpha_mode: AlphaMode) -> Material {
+    Material {
+        base_color_factor: Vec4 { x: r, y: g, z: b, w: a },
+        base_color_tex: None,
+        metallic_factor: 0.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode,
+        alpha_cutoff: 0.5,
+        double_sided: true,
+    }
+}
+
+fn push_z_quad(tris: &mut Vec<Triangle>, base_v: usize, material_id: usize) {
+    let uv = Vec2 { u: 0.0, v: 0.0 };
+    tris.push(Triangle {
+        i0: base_v,
+        i1: base_v.saturating_add(1),
+        i2: base_v.saturating_add(2),
+        uv0: uv,
+        uv1: uv,
+        uv2: uv,
+        material_id,
+    });
+    tris.push(Triangle {
+        i0: base_v,
+        i1: base_v.saturating_add(2),
+        i2: base_v.saturating_add(3),
+        uv0: uv,
+        uv1: uv,
+        uv2: uv,
+        material_id,
+    });
+}
+
+fn push_quad_verts(positions: &mut Vec<Vec3>, z: f32) {
+    positions.push(Vec3 { x: -1.0, y: -1.0, z });
+    positions.push(Vec3 { x: 1.0, y: -1.0, z });
+    positions.push(Vec3 { x: 1.0, y: 1.0, z });
+    positions.push(Vec3 { x: -1.0, y: 1.0, z });
+}
+
+#[test]
+fn alpha_blend_over_opaque_blends_linearly() {
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let mut cfg = RenderConfig::default_single(64, 64);
+    cfg.bg_r = 0;
+    cfg.bg_g = 0;
+    cfg.bg_b = 0;
+
+    let mut positions: Vec<Vec3> = Vec::new();
+    push_quad_verts(&mut positions, -0.5); // opaque green back
+    push_quad_verts(&mut positions, 0.0); // blend red front
+    let mut triangles: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut triangles, 0, 0);
+    push_z_quad(&mut triangles, 4, 1);
+    let mut materials: Vec<Material> = Vec::new();
+    materials.push(make_solid_mat(0.0, 1.0, 0.0, 1.0, AlphaMode::Opaque));
+    materials.push(make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend));
+
+    let mesh = Mesh {
+        positions,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles,
+        materials,
+        textures: Vec::new(),
+    };
+    let prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb = render_with_camera(&mesh, &prog, &cam, &cfg);
+    assert!(fb.pixels.len() == 64 * 64 * 3);
+    let c = (32 * 64 + 32) * 3;
+    // Linear 0.5 red + 0.5 green -> ~188 sRGB (sRGB blend would be ~128).
+    assert!(fb.pixels[c] >= 175 && fb.pixels[c] <= 200);
+    assert!(fb.pixels[c + 1] >= 175 && fb.pixels[c + 1] <= 200);
+    assert!(fb.pixels[c + 2] < 5);
+}
+
+#[test]
+fn alpha_blend_depth_sort_is_order_independent() {
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let mut cfg = RenderConfig::default_single(64, 64);
+    cfg.bg_r = 0;
+    cfg.bg_g = 0;
+    cfg.bg_b = 0;
+
+    let mut pos_fb: Vec<Vec3> = Vec::new();
+    push_quad_verts(&mut pos_fb, 0.0); // near red
+    push_quad_verts(&mut pos_fb, -0.5); // far blue
+    let mut tris_fb: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut tris_fb, 0, 0);
+    push_z_quad(&mut tris_fb, 4, 1);
+    let mut mats_fb: Vec<Material> = Vec::new();
+    mats_fb.push(make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend));
+    mats_fb.push(make_solid_mat(0.0, 0.0, 1.0, 0.5, AlphaMode::Blend));
+    let mesh_front_first = Mesh {
+        positions: pos_fb,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris_fb,
+        materials: mats_fb,
+        textures: Vec::new(),
+    };
+
+    let mut pos_bf: Vec<Vec3> = Vec::new();
+    push_quad_verts(&mut pos_bf, -0.5); // far blue
+    push_quad_verts(&mut pos_bf, 0.0); // near red
+    let mut tris_bf: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut tris_bf, 0, 0);
+    push_z_quad(&mut tris_bf, 4, 1);
+    let mut mats_bf: Vec<Material> = Vec::new();
+    mats_bf.push(make_solid_mat(0.0, 0.0, 1.0, 0.5, AlphaMode::Blend));
+    mats_bf.push(make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend));
+    let mesh_back_first = Mesh {
+        positions: pos_bf,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: tris_bf,
+        materials: mats_bf,
+        textures: Vec::new(),
+    };
+
+    let prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb1 = render_with_camera(&mesh_front_first, &prog, &cam, &cfg);
+    let fb2 = render_with_camera(&mesh_back_first, &prog, &cam, &cfg);
+    assert!(fb1.pixels.len() == 64 * 64 * 3);
+    assert!(fb2.pixels.len() == 64 * 64 * 3);
+    let c = (32 * 64 + 32) * 3;
+    assert!(fb1.pixels[c] == fb2.pixels[c]);
+    assert!(fb1.pixels[c + 1] == fb2.pixels[c + 1]);
+    assert!(fb1.pixels[c + 2] == fb2.pixels[c + 2]);
+    // Near red over far blue over black => linear (0.5, 0.0, 0.25) => R > B.
+    assert!(fb1.pixels[c] > fb1.pixels[c + 2]);
+    assert!(fb1.pixels[c] >= 175 && fb1.pixels[c + 2] >= 120);
+}
+
+#[test]
+fn alpha_blend_does_not_write_depth() {
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 3.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let mut cfg = RenderConfig::default_single(64, 64);
+    cfg.bg_r = 0;
+    cfg.bg_g = 0;
+    cfg.bg_b = 0;
+
+    // Order intentionally puts translucent front quad FIRST, opaque green back quad
+    // and translucent middle blue quad AFTER it. Neither behind it may be Z-culled.
+    let mut positions: Vec<Vec3> = Vec::new();
+    push_quad_verts(&mut positions, 0.2); // front blend red
+    push_quad_verts(&mut positions, -0.2); // middle blend blue
+    push_quad_verts(&mut positions, -0.6); // back opaque green
+    let mut triangles: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut triangles, 0, 0);
+    push_z_quad(&mut triangles, 4, 1);
+    push_z_quad(&mut triangles, 8, 2);
+    let mut materials: Vec<Material> = Vec::new();
+    materials.push(make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend));
+    materials.push(make_solid_mat(0.0, 0.0, 1.0, 0.5, AlphaMode::Blend));
+    materials.push(make_solid_mat(0.0, 1.0, 0.0, 1.0, AlphaMode::Opaque));
+
+    let mesh = Mesh {
+        positions,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles,
+        materials,
+        textures: Vec::new(),
+    };
+    let prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb = render_with_camera(&mesh, &prog, &cam, &cfg);
+    assert!(fb.pixels.len() == 64 * 64 * 3);
+    let c = (32 * 64 + 32) * 3;
+    // Linear result: red 0.5, green 0.25, blue 0.25 => all three channels strongly > 100.
+    assert!(fb.pixels[c] >= 175 && fb.pixels[c + 1] >= 120 && fb.pixels[c + 2] >= 120);
+}
+
+#[test]
+fn ssao_darkens_concave_corner_and_preserves_background() {
+    let mut positions: Vec<Vec3> = Vec::new();
+    // Floor: y = 0, x in [0, 1.5], z in [0, 1.5]
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.5, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.5, y: 0.0, z: 1.5 });
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 1.5 });
+    // Back wall: z = 0, x in [0, 1.5], y in [0, 1.4]
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 1.4, z: 0.0 });
+    positions.push(Vec3 { x: 1.5, y: 1.4, z: 0.0 });
+    positions.push(Vec3 { x: 1.5, y: 0.0, z: 0.0 });
+    // Side wall: x = 0, y in [0, 1.4], z in [0, 1.5]
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 1.5 });
+    positions.push(Vec3 { x: 0.0, y: 1.4, z: 1.5 });
+    positions.push(Vec3 { x: 0.0, y: 1.4, z: 0.0 });
+
+    let mut triangles: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut triangles, 0, 0);
+    push_z_quad(&mut triangles, 4, 0);
+    push_z_quad(&mut triangles, 8, 0);
+
+    let mesh = Mesh {
+        positions,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
+    };
+    let cam = Camera {
+        eye: Vec3 { x: 2.2, y: 1.8, z: 2.2 },
+        target: Vec3 { x: 0.0, y: 0.4, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 45.0,
+        near: 0.5,
+        far: 8.0,
+    };
+    let prog = compile_shader(CONST_GRAY_RSL);
+
+    let mut cfg_off = RenderConfig::default_single(64, 64);
+    cfg_off.bg_r = 10;
+    cfg_off.bg_g = 20;
+    cfg_off.bg_b = 30;
+    cfg_off.ssao_strength = 0.0;
+
+    let mut cfg_on = cfg_off;
+    cfg_on.ssao_strength = 0.6;
+    cfg_on.threads = 2;
+
+    let fb_off = render_with_camera(&mesh, &prog, &cam, &cfg_off);
+    let fb_on = render_with_camera(&mesh, &prog, &cam, &cfg_on);
+    assert!(fb_off.pixels.len() == 64 * 64 * 3);
+    assert!(fb_on.pixels.len() == 64 * 64 * 3);
+
+    // Every background pixel must remain byte-for-byte identical.
+    let mut bg_checked: usize = 0;
+    let mut max_darken: usize = 0;
+    let mut i: usize = 0;
+    while i < 64 * 64 {
+        let base = i * 3;
+        if fb_off.pixels[base] == 10
+            && fb_off.pixels[base + 1] == 20
+            && fb_off.pixels[base + 2] == 30
+        {
+            assert!(fb_on.pixels[base] == 10);
+            assert!(fb_on.pixels[base + 1] == 20);
+            assert!(fb_on.pixels[base + 2] == 30);
+            bg_checked = bg_checked.saturating_add(1);
+        } else if fb_on.pixels[base] < fb_off.pixels[base] {
+            let diff = (fb_off.pixels[base] - fb_on.pixels[base]) as usize;
+            if diff > max_darken {
+                max_darken = diff;
+            }
+        }
+        i += 1;
+    }
+    assert!(bg_checked > 100);
+    // Inner corner near (32, 39) should darken substantially.
+    let corner = (39 * 64 + 32) * 3;
+    assert!((fb_on.pixels[corner] as u32) + 20 < (fb_off.pixels[corner] as u32));
+    assert!(max_darken > 30);
 }

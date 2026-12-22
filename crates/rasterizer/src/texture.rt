@@ -3,7 +3,10 @@
 
 use mesh_io::{Texture, WrapMode};
 
-use crate::math::{f32_add, f32_clamp, f32_gt, f32_mul, f32_sub, f32_to_usize_sat, safe_floor, usize_to_f32};
+use crate::math::{
+    f32_add, f32_clamp, f32_ge, f32_gt, f32_le, f32_mul, f32_sub, f32_to_usize_sat, safe_floor,
+    usize_to_f32,
+};
 
 const SRGB_TO_LINEAR: [f32; 256] = [
     0.0000000, 0.0003035, 0.0006071, 0.0009106, 0.0012141, 0.0015176, 0.0018212, 0.0021247,
@@ -43,6 +46,53 @@ const SRGB_TO_LINEAR: [f32; 256] = [
 #[inline]
 pub(crate) fn srgb_u8_to_linear(v: u8) -> f32 {
     SRGB_TO_LINEAR[v as usize]
+}
+
+/// Converts an sRGB float channel in `[0.0, 1.0]` to linear light via piecewise
+/// linear interpolation over `SRGB_TO_LINEAR` (no `powf`).
+#[inline]
+pub(crate) fn srgb_f32_to_linear(c: f32) -> f32 {
+    let cc = f32_clamp(c, 0.0, 1.0);
+    let scaled = f32_mul(cc, 255.0);
+    let fl = safe_floor(scaled);
+    let frac = f32_clamp(f32_sub(scaled, fl), 0.0, 1.0);
+    let raw_i = f32_to_usize_sat(fl);
+    let i0 = if raw_i < 255 { raw_i } else { 255 };
+    let i1 = if i0 < 255 { i0 + 1 } else { 255 };
+    let v0 = SRGB_TO_LINEAR[i0];
+    let v1 = SRGB_TO_LINEAR[i1];
+    f32_add(f32_mul(v0, f32_sub(1.0, frac)), f32_mul(v1, frac))
+}
+
+/// Converts a linear light channel in `[0.0, 1.0]` to sRGB `u8` via bounded
+/// binary search over `SRGB_TO_LINEAR` (no `powf`).
+pub(crate) fn linear_to_srgb_u8(c: f32) -> u8 {
+    if !c.is_finite() || f32_le(c, 0.0) {
+        return 0;
+    }
+    if f32_ge(c, 1.0) {
+        return 255;
+    }
+    let mut lo: usize = 0;
+    let mut hi: usize = 255;
+    let mut step: usize = 0;
+    while step < 8 && lo.saturating_add(1) < hi {
+        let mid = lo.saturating_add(hi.saturating_sub(lo) / 2);
+        if mid < 256 {
+            if f32_le(SRGB_TO_LINEAR[mid], c) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        step += 1;
+    }
+    let v_lo = if lo < 256 { SRGB_TO_LINEAR[lo] } else { 0.0 };
+    let v_hi = if hi < 256 { SRGB_TO_LINEAR[hi] } else { 1.0 };
+    let d_lo = f32_sub(c, v_lo);
+    let d_hi = f32_sub(v_hi, c);
+    let best = if f32_le(d_hi, d_lo) { hi } else { lo };
+    if best > 255 { 255 } else { best as u8 }
 }
 
 #[inline]

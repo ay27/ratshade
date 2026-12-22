@@ -3,8 +3,8 @@ mod invariants ⦃this_target : ThisTarget⦄ where
 
 from Rattle.rasterizer.specs use valid_fb
 from Rattle.rasterizer.crate.given use
-    tile-blit_region-given, tile-blit_tile-given, tile-fill_framebuffer-given,
-    tile-rasterize_tile-given, tile-render_with_camera-given
+    ssao-apply_ssao-given, tile-blit_region-given, tile-blit_tile-given,
+    tile-fill_framebuffer-given, tile-rasterize_tile-given, tile-render_with_camera-given
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
@@ -45,6 +45,14 @@ tile-blit_region = record {
     × (now.fb.old.height ≡ now.fb-initial.old.height)
     × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
   loop-sx = λ now.
+    (now.fb.old.width ≡ now.fb-initial.old.width)
+    × (now.fb.old.height ≡ now.fb-initial.old.height)
+    × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);
+}
+
+abbrev pub ssao-apply_ssao {𝓁} : ssao-apply_ssao-given {𝓁, _}
+ssao-apply_ssao = record {
+  loop-p = λ now.
     (now.fb.old.width ≡ now.fb-initial.old.width)
     × (now.fb.old.height ≡ now.fb-initial.old.height)
     × (length now.fb.old.pixels ≡ length now.fb-initial.old.pixels);

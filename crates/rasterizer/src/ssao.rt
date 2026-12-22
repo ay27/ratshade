@@ -1,0 +1,395 @@
+//! Screen-space ambient occlusion (SSAO) over the linear camera-space depth buffer.
+//!
+//! Uses 12 taps arranged as 6 rotated antipodal pairs so flat planes (under
+//! perspective projection, `1 / w` is linear so `w` is convex) never falsely
+//! self-occlude, while concave corners and crevices darken cleanly. A 3x3
+//! depth-aware bilateral blur smooths sampling noise without bleeding across
+//! depth discontinuities.
+
+use std::thread;
+
+use crate::math::{
+    f32_abs, f32_add, f32_clamp, f32_ge, f32_gt, f32_le, f32_lt, f32_max, f32_mul, f32_sub,
+    f32_to_usize_sat, safe_div, safe_floor, usize_to_f32,
+};
+use crate::texture::{linear_to_srgb_u8, srgb_u8_to_linear};
+use crate::tile::Framebuffer;
+
+const ROT_COS: [f32; 16] = [
+    1.0000000, 0.9807853, 0.9238795, 0.8314696, 0.7071068, 0.5555702, 0.3826834, 0.1950903,
+    0.0000000, -0.1950903, -0.3826834, -0.5555702, -0.7071068, -0.8314696, -0.9238795, -0.9807853,
+];
+
+const ROT_SIN: [f32; 16] = [
+    0.0000000, 0.1950903, 0.3826834, 0.5555702, 0.7071068, 0.8314696, 0.9238795, 0.9807853,
+    1.0000000, 0.9807853, 0.9238795, 0.8314696, 0.7071068, 0.5555702, 0.3826834, 0.1950903,
+];
+
+const BASE_COS: [f32; 6] = [
+    1.0000000, 0.8660254, 0.5000000, 0.0000000, -0.5000000, -0.8660254,
+];
+
+const BASE_SIN: [f32; 6] = [
+    0.0000000, 0.5000000, 0.8660254, 1.0000000, 0.8660254, 0.5000000,
+];
+
+#[inline]
+pub(crate) fn clamp_ssao_strength(raw: f32) -> f32 {
+    if !raw.is_finite() || f32_le(raw, 0.0) {
+        0.0
+    } else {
+        f32_clamp(raw, 0.0, 1.0)
+    }
+}
+
+#[inline]
+fn is_valid_depth(d: f32) -> bool {
+    d.is_finite() && f32_ge(d, 0.0) && f32_le(d, 1.0)
+}
+
+#[inline]
+fn sample_depth(depth_buf: &[f32], width: usize, height: usize, xf: f32, yf: f32) -> f32 {
+    if !xf.is_finite() || !yf.is_finite() || f32_lt(xf, 0.0) || f32_lt(yf, 0.0) {
+        return 2.0;
+    }
+    let sx = f32_to_usize_sat(safe_floor(f32_add(xf, 0.5)));
+    let sy = f32_to_usize_sat(safe_floor(f32_add(yf, 0.5)));
+    if sx >= width || sy >= height {
+        return 2.0;
+    }
+    if let Some(idx) = sy.checked_mul(width).and_then(|r| r.checked_add(sx)) {
+        if idx < depth_buf.len() {
+            return depth_buf[idx];
+        }
+    }
+    2.0
+}
+
+fn compute_ao_pixel(
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    span: f32,
+    z_range: f32,
+    bias: f32,
+    radius_f: f32,
+) -> f32 {
+    let idx = match y.checked_mul(width).and_then(|r| r.checked_add(x)) {
+        Some(v) => v,
+        None => return 1.0,
+    };
+    if idx >= depth_buf.len() {
+        return 1.0;
+    }
+    let dc = depth_buf[idx];
+    if !is_valid_depth(dc) {
+        return 1.0;
+    }
+
+    let ri = ((x % 97).saturating_mul(37).saturating_add((y % 97).saturating_mul(73))) % 16;
+    let rc = ROT_COS[ri];
+    let rs = ROT_SIN[ri];
+    let x_f = usize_to_f32(x);
+    let y_f = usize_to_f32(y);
+    let term_denom = f32_max(f32_mul(z_range, 0.20), 1.0e-4);
+
+    let mut occ_sum: f32 = 0.0;
+    let mut k: usize = 0;
+    while k < 6 {
+        let rad = if k % 2 == 0 {
+            radius_f
+        } else {
+            f32_mul(radius_f, 0.55)
+        };
+        let bc = BASE_COS[k];
+        let bs = BASE_SIN[k];
+        let dx = f32_mul(f32_sub(f32_mul(rc, bc), f32_mul(rs, bs)), rad);
+        let dy = f32_mul(f32_add(f32_mul(rs, bc), f32_mul(rc, bs)), rad);
+
+        let d1 = sample_depth(depth_buf, width, height, f32_add(x_f, dx), f32_add(y_f, dy));
+        let d2 = sample_depth(depth_buf, width, height, f32_sub(x_f, dx), f32_sub(y_f, dy));
+        if is_valid_depth(d1) && is_valid_depth(d2) {
+            let dz1 = f32_mul(f32_sub(dc, d1), span);
+            let dz2 = f32_mul(f32_sub(dc, d2), span);
+            let abs1 = f32_abs(dz1);
+            let abs2 = f32_abs(dz2);
+            if f32_lt(abs1, z_range) && f32_lt(abs2, z_range) {
+                let sum = f32_add(dz1, dz2);
+                if f32_gt(sum, bias) {
+                    let max_abs = f32_max(abs1, abs2);
+                    let range_w = f32_clamp(f32_sub(1.0, safe_div(max_abs, z_range)), 0.0, 1.0);
+                    let term = f32_clamp(safe_div(f32_sub(sum, bias), term_denom), 0.0, 1.0);
+                    occ_sum = f32_add(occ_sum, f32_mul(term, range_w));
+                }
+            }
+        }
+        k += 1;
+    }
+
+    let occ_avg = safe_div(occ_sum, 6.0);
+    f32_clamp(f32_sub(1.0, f32_mul(occ_avg, 1.6)), 0.0, 1.0)
+}
+
+fn compute_ao_strip_range(
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    span: f32,
+    z_range: f32,
+    bias: f32,
+    radius_f: f32,
+    start_y: usize,
+    end_y: usize,
+    workers: usize,
+) -> Vec<f32>
+    requires range_ok { start_y ≤ end_y }
+{
+    let rows = end_y.saturating_sub(start_y);
+    if workers <= 1 || rows <= 1 {
+        let cap = rows.saturating_mul(width);
+        let mut out: Vec<f32> = Vec::with_capacity(cap);
+        let mut y = start_y;
+        while y < end_y {
+            let mut x: usize = 0;
+            while x < width {
+                out.push(compute_ao_pixel(
+                    depth_buf, width, height, x, y, span, z_range, bias, radius_f,
+                ));
+                x += 1;
+            }
+            y += 1;
+        }
+        return out;
+    }
+
+    let mid_y = start_y + rows / 2;
+    let left_workers = workers / 2;
+    let right_workers = workers - left_workers;
+    let (mut left_out, mut right_out) = thread::join(
+        move || {
+            compute_ao_strip_range(
+                depth_buf, width, height, span, z_range, bias, radius_f, start_y, mid_y,
+                left_workers,
+            )
+        },
+        move || {
+            compute_ao_strip_range(
+                depth_buf, width, height, span, z_range, bias, radius_f, mid_y, end_y,
+                right_workers,
+            )
+        },
+    );
+    left_out.append(&mut right_out);
+    left_out
+}
+
+fn blur_ao_pixel(
+    raw_ao: &[f32],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    span: f32,
+    z_range: f32,
+) -> f32 {
+    let center_idx = match y.checked_mul(width).and_then(|r| r.checked_add(x)) {
+        Some(v) => v,
+        None => return 1.0,
+    };
+    if center_idx >= depth_buf.len() || center_idx >= raw_ao.len() {
+        return 1.0;
+    }
+    let dc = depth_buf[center_idx];
+    if !is_valid_depth(dc) {
+        return 1.0;
+    }
+
+    let mut sum: f32 = 0.0;
+    let mut wsum: f32 = 0.0;
+    let mut ky: usize = 0;
+    while ky < 3 {
+        let y_off = y.saturating_add(ky);
+        if y_off >= 1 {
+            let ny = y_off.saturating_sub(1);
+            if ny < height {
+                let wy: f32 = if ky == 1 { 2.0 } else { 1.0 };
+                let mut kx: usize = 0;
+                while kx < 3 {
+                    let x_off = x.saturating_add(kx);
+                    if x_off >= 1 {
+                        let nx = x_off.saturating_sub(1);
+                        if nx < width {
+                            if let Some(n_idx) = ny.checked_mul(width).and_then(|r| r.checked_add(nx)) {
+                                if n_idx < depth_buf.len() && n_idx < raw_ao.len() {
+                                    let dn = depth_buf[n_idx];
+                                    if is_valid_depth(dn) {
+                                        let abs_diff = f32_abs(f32_mul(f32_sub(dc, dn), span));
+                                        if f32_lt(abs_diff, z_range) {
+                                            let wx: f32 = if kx == 1 { 2.0 } else { 1.0 };
+                                            let dw = f32_clamp(
+                                                f32_sub(1.0, safe_div(abs_diff, z_range)),
+                                                0.0,
+                                                1.0,
+                                            );
+                                            let w = f32_mul(f32_mul(wx, wy), f32_mul(dw, dw));
+                                            sum = f32_add(sum, f32_mul(raw_ao[n_idx], w));
+                                            wsum = f32_add(wsum, w);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    kx += 1;
+                }
+            }
+        }
+        ky += 1;
+    }
+
+    if f32_gt(wsum, 1.0e-6) {
+        f32_clamp(safe_div(sum, wsum), 0.0, 1.0)
+    } else {
+        f32_clamp(raw_ao[center_idx], 0.0, 1.0)
+    }
+}
+
+fn blur_ao_strip_range(
+    raw_ao: &[f32],
+    depth_buf: &[f32],
+    width: usize,
+    height: usize,
+    span: f32,
+    z_range: f32,
+    start_y: usize,
+    end_y: usize,
+    workers: usize,
+) -> Vec<f32>
+    requires range_ok { start_y ≤ end_y }
+{
+    let rows = end_y.saturating_sub(start_y);
+    if workers <= 1 || rows <= 1 {
+        let cap = rows.saturating_mul(width);
+        let mut out: Vec<f32> = Vec::with_capacity(cap);
+        let mut y = start_y;
+        while y < end_y {
+            let mut x: usize = 0;
+            while x < width {
+                out.push(blur_ao_pixel(raw_ao, depth_buf, width, height, x, y, span, z_range));
+                x += 1;
+            }
+            y += 1;
+        }
+        return out;
+    }
+
+    let mid_y = start_y + rows / 2;
+    let left_workers = workers / 2;
+    let right_workers = workers - left_workers;
+    let (mut left_out, mut right_out) = thread::join(
+        move || {
+            blur_ao_strip_range(
+                raw_ao, depth_buf, width, height, span, z_range, start_y, mid_y, left_workers,
+            )
+        },
+        move || {
+            blur_ao_strip_range(
+                raw_ao, depth_buf, width, height, span, z_range, mid_y, end_y, right_workers,
+            )
+        },
+    );
+    left_out.append(&mut right_out);
+    left_out
+}
+
+/// Applies full-frame depth-buffer SSAO in-place to `fb` in linear light.
+///
+/// Leaves background pixels (`d > 1.0` or `d < 0.0`) byte-for-byte unchanged
+/// and preserves `fb.width`, `fb.height`, and `fb.pixels.len()`.
+pub(crate) fn apply_ssao(
+    fb: &mut Framebuffer,
+    depth_buf: &[f32],
+    near: f32,
+    far: f32,
+    strength: f32,
+    workers: usize,
+)
+    requires valid_in { specs.valid_fb fb.old }
+    ensures valid_out { (fb.new.width ≡ fb.old.width) × (fb.new.height ≡ fb.old.height) × (length fb.new.pixels ≡ length fb.old.pixels) }
+{
+    let s = clamp_ssao_strength(strength);
+    if f32_le(s, 0.0) {
+        return;
+    }
+    let width = fb.width;
+    let height = fb.height;
+    let pixel_count = match width.checked_mul(height) {
+        Some(n) => n,
+        None => return,
+    };
+    if width == 0 || height == 0 || depth_buf.len() < pixel_count {
+        return;
+    }
+
+    let safe_near = f32_max(if near.is_finite() { near } else { 0.01 }, 1.0e-4);
+    let safe_far = f32_max(
+        if far.is_finite() { far } else { 100.0 },
+        f32_add(safe_near, 1.0e-3),
+    );
+    let span = f32_max(f32_sub(safe_far, safe_near), 1.0e-4);
+    let z_range = f32_max(f32_mul(span, 0.05), 1.0e-3);
+    let bias = f32_mul(span, 0.002);
+
+    let min_dim = if width < height { width } else { height };
+    let raw_radius = min_dim / 55;
+    let radius_px = if raw_radius < 4 {
+        4
+    } else if raw_radius > 14 {
+        14
+    } else {
+        raw_radius
+    };
+    let radius_f = usize_to_f32(radius_px);
+
+    let eff_workers = if workers > 1 && height > 1 {
+        if workers < height { workers } else { height }
+    } else {
+        1
+    };
+
+    let raw_ao = compute_ao_strip_range(
+        depth_buf, width, height, span, z_range, bias, radius_f, 0, height, eff_workers,
+    );
+    let smooth_ao = blur_ao_strip_range(
+        raw_ao.as_slice(), depth_buf, width, height, span, z_range, 0, height, eff_workers,
+    );
+
+    let mut p: usize = 0;
+    while p < pixel_count {
+        if p < depth_buf.len() && p < smooth_ao.len() {
+            let d = depth_buf[p];
+            if is_valid_depth(d) {
+                let ao = f32_clamp(smooth_ao[p], 0.0, 1.0);
+                let eff_ao = f32_clamp(f32_sub(1.0, f32_mul(s, f32_sub(1.0, ao))), 0.0, 1.0);
+                if f32_lt(eff_ao, 0.9999) {
+                    if let Some(base) = p.checked_mul(3) {
+                        if let Some(end) = base.checked_add(2) {
+                            if end < fb.pixels.len() {
+                                let r_lin = f32_mul(srgb_u8_to_linear(fb.pixels[base]), eff_ao);
+                                let g_lin = f32_mul(srgb_u8_to_linear(fb.pixels[base + 1]), eff_ao);
+                                let b_lin = f32_mul(srgb_u8_to_linear(fb.pixels[base + 2]), eff_ao);
+                                fb.pixels[base] = linear_to_srgb_u8(r_lin);
+                                fb.pixels[base + 1] = linear_to_srgb_u8(g_lin);
+                                fb.pixels[base + 2] = linear_to_srgb_u8(b_lin);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        p += 1;
+    }
+}
