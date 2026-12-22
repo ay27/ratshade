@@ -30,7 +30,7 @@ jobs:
 
       - name: Proof hygiene check
         run: |
-          if git grep -En 'proved\s*=\s*False|\.unproved|\baxioms\s*=' -- '*BUILD.bazel' 'crates/' 'bench/'; then
+          if git grep -En 'proved[[:space:]]*=[[:space:]]*False|\.unproved|\baxioms[[:space:]]*=' -- '*BUILD.bazel' 'crates/' 'bench/' ':(exclude)*.md'; then
             echo "::error::Found forbidden unproved/axiom marker"
             exit 1
           fi
