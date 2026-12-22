@@ -188,7 +188,12 @@ python3 bench/gen_mesh.py --malformed --out bench/fixtures/bad.obj
 - [x] **Phase 3 (Diagnostics UX)**: Camera-relative lighting (`view_normal` / `view_face_normal`) across all lit presets and `--up <axis>` model up-axis override.
 - [x] **v0.2 (GLB + Textures + PBR)**: Pure-Rattle `img_dec` (PNG + Baseline `SOF0` & Progressive `SOF2` JPEG), JSON + glTF 2.0 `.glb` loader with parallel texture decoding (`parse_glb_with_threads`), tight AABB-projected auto-framing, pre-sampled PBR `FragCtx` inputs, `pbr`/`albedo` presets, bilinear sRGB/linear texturing, TBN normal mapping, and `ALPHA_MASK` (`677,832` B proved static ELF, validated on Khronos `BoxTextured`, `DamagedHelmet`, `Avocado`, `BoomBox`).
 - [x] **v0.3.0 (Blender `.blend` + Release)**: Pure-Rattle RFC 8878 `zstd_dec` (multi-frame + seekable parallel), Gzip in `img_dec`, `.blend` SDNA + Blender 5.x `LargeBHead8` / `AttributeStorage` (with scoped `DATA` pointer lookup) + 3.4–4.5 `CustomData` + legacy `MVert`/`MPoly`, `obmat` & recursive TRS/`parentinv`, Principled/Emission/MixShader/`ShaderNodeGroup`/`VectorMath`/`CombineColor`/NormalMap/SeparateColor/Mix/glTF-AO shader graphs + RG-Normal/B-Roughness reconstruction, packed + external `//...` textures, auto `--up z` & `--shader pbr`, prebuilt static-PIE Release binary (`948,592` B, zero `DT_NEEDED`).
-- [ ] **v0.4 (Follow-up)**: `ALPHA_BLEND` sorting, formal AnTT proof of `shader_dsl` AST≡VM equivalence, Agent Skill / MCP wrapper, published GitHub Release binary, screen-space AO.
+- [ ] **v0.4 (In Progress)**: Adaptive PNG filtering + LZ77/Fixed-Huffman DEFLATE (`png_out`), `ALPHA_BLEND` depth-sorted pass + depth-buffer SSAO (`rasterizer`), TGA/BMP decoding (`img_dec`), `.stl` & unpacked `.gltf` + `.blend` `--use-blend-camera` / Collection Instances / `Mapping` & color-adjustment nodes (`mesh_io`).
+- [ ] **v0.5**: Enhanced `--stats-json` + `--fail-on` CI gate, `ratshade diff`, `--batch manifest.json`, MCP/Agent Skill wrapper.
+- [ ] **v0.6**: AnTT proof of `shader_dsl` AST≡VM equivalence, `#[total]` `compute_stats`, standalone crate docs for `zstd_dec`/`img_dec`/`png_out`.
+- [ ] **v1.0**: Multi-platform (`aarch64-linux` / Apple Silicon macOS) binaries and Shader DSL v0.2 (`--param key=val`).
+
+See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone breakdown.
 
 ---
 
