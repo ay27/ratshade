@@ -10,7 +10,7 @@
 
 use core::num::MaybeNan;
 use core::num::casts::FloatCast;
-use img_dec::{Image, decode_image};
+use img_dec::{DecodeError, Image, MAX_IMAGE_DIM, decode_image};
 use std::fs;
 use std::thread;
 
@@ -2609,31 +2609,40 @@ fn read_external_image_bytes(raw_name: &[u8], base_dir: &str) -> Option<Vec<u8>>
     fs::read(fallback.as_str()).ok()
 }
 
+fn decode_error_msg(err: DecodeError) -> &'static str {
+    match err {
+        DecodeError::InvalidFormat => "unrecognized image format (expected PNG, JPEG, BMP, or TGA)",
+        DecodeError::UnsupportedFormat => "unsupported image format or encoding",
+        DecodeError::CorruptData => "corrupt or truncated image data",
+        DecodeError::ImageTooLarge => "image dimensions exceed MAX_IMAGE_DIM",
+    }
+}
+
 fn decode_blend_image_range(
     jobs: &[Option<Vec<u8>>],
     start: usize,
     end: usize,
     workers: usize,
-) -> Vec<Option<Image>>
+) -> Vec<Result<Option<Image>, DecodeError>>
     requires range_ok { start ≤ end }
 {
     let count = end.saturating_sub(start);
     if workers <= 1 || count <= 1 {
-        let mut out: Vec<Option<Image>> = Vec::with_capacity(count);
+        let mut out: Vec<Result<Option<Image>, DecodeError>> = Vec::with_capacity(count);
         let mut i = start;
         while i < end {
             if i < jobs.len() {
                 match jobs[i] {
                     Some(ref bytes) => {
                         match decode_image(bytes.as_slice()) {
-                            Ok(img) => out.push(Some(img)),
-                            Err(_) => out.push(None),
+                            Ok(img) => out.push(Ok(Some(img))),
+                            Err(err) => out.push(Err(err)),
                         }
                     }
-                    None => out.push(None),
+                    None => out.push(Ok(None)),
                 }
             } else {
-                out.push(None);
+                out.push(Ok(None));
             }
             i += 1;
         }
@@ -3625,20 +3634,17 @@ fn extract_scene_refs(
     )
 }
 
-fn decode_and_finalize(
-    mat_descs: &[BlendMatDesc],
-    img_jobs: Vec<Option<Vec<u8>>>,
-    color_bands: &[ColorBandData],
+fn decode_blend_images(
+    img_jobs: &[Option<Vec<u8>>],
     threads: usize,
-) -> (Vec<Material>, Vec<Texture>) {
-    let mut decoded = if img_jobs.is_empty() {
+) -> Vec<Result<Option<Image>, DecodeError>> {
+    if img_jobs.is_empty() {
         Vec::new()
     } else {
         let req_w = if threads < 1 { 1 } else { threads };
         let workers = if req_w < img_jobs.len() { req_w } else { img_jobs.len() };
-        decode_blend_image_range(img_jobs.as_slice(), 0, img_jobs.len(), workers)
-    };
-    finalize_materials(mat_descs, decoded.as_mut_slice(), color_bands)
+        decode_blend_image_range(img_jobs, 0, img_jobs.len(), workers)
+    }
 }
 
 fn finish_blend_scene(
@@ -3678,8 +3684,18 @@ pub fn parse_blend(bytes: &[u8]) -> Result<Mesh, ParseError>
         img_jobs.push(job);
         ii += 1;
     }
+    let mut results = decode_blend_images(img_jobs.as_slice(), 1);
+    let mut decoded: Vec<Option<Image>> = Vec::with_capacity(results.len());
+    let mut ri: usize = 0;
+    while ri < results.len() {
+        match &mut results[ri] {
+            Ok(slot) => decoded.push(slot.take()),
+            Err(_) => decoded.push(None),
+        }
+        ri += 1;
+    }
     let (materials, textures) =
-        decode_and_finalize(mat_descs.as_slice(), img_jobs, color_bands.as_slice(), 1);
+        finalize_materials(mat_descs.as_slice(), decoded.as_mut_slice(), color_bands.as_slice());
     finish_blend_mesh(positions, normals, tangents, triangles, materials, textures)
 }
 
@@ -3700,26 +3716,73 @@ pub fn parse_blend_scene_with_options(
         extract_scene_refs(&bf);
     let camera = extract_scene_camera(&bf, chosen_scene, aspect);
     let mut img_jobs: Vec<Option<Vec<u8>>> = Vec::with_capacity(img_ptrs.len());
+    let mut img_labels: Vec<String> = Vec::with_capacity(img_ptrs.len());
     let mut ii: usize = 0;
     while ii < img_ptrs.len() {
         let mut job: Option<Vec<u8>> = None;
+        let mut label = format!("image #{ii}");
         if let Some(im_idx) = bf.find_id_block_idx(img_ptrs[ii], CODE_IM) {
-            if let Some(packed) = extract_packed_image_bytes(&bf, im_idx) {
-                let mut owned: Vec<u8> = Vec::with_capacity(packed.len());
-                owned.extend_from_slice(packed);
-                job = Some(owned);
-            } else if let Some(bdir) = base_dir {
-                if let Some(im_blk) = bf.block_at(im_idx) {
-                    let raw_name = bf.field_cstr(bf.block_bytes(im_blk), 0, im_blk.sdna_nr, b"name");
+            if let Some(im_blk) = bf.block_at(im_idx) {
+                let raw_name = bf.field_cstr(bf.block_bytes(im_blk), 0, im_blk.sdna_nr, b"name");
+                let norm = normalize_blend_path(raw_name);
+                if !norm.is_empty() {
+                    label = norm;
+                }
+                if let Some(packed) = extract_packed_image_bytes(&bf, im_idx) {
+                    let mut owned: Vec<u8> = Vec::with_capacity(packed.len());
+                    owned.extend_from_slice(packed);
+                    job = Some(owned);
+                } else if let Some(bdir) = base_dir {
                     job = read_external_image_bytes(raw_name, bdir);
+                    if job.is_none() {
+                        eprintln!(
+                            "ratshade: warning: failed to load external texture '{}' in .blend (not packed and file not found)",
+                            label
+                        );
+                    }
+                } else {
+                    eprintln!(
+                        "ratshade: warning: texture '{}' in .blend is not packed and no base directory was provided",
+                        label
+                    );
                 }
             }
         }
         img_jobs.push(job);
+        img_labels.push(label);
         ii += 1;
     }
+    let mut results = decode_blend_images(img_jobs.as_slice(), threads);
+    let mut decoded: Vec<Option<Image>> = Vec::with_capacity(results.len());
+    let mut ri: usize = 0;
+    while ri < results.len() {
+        let label = if ri < img_labels.len() {
+            img_labels[ri].as_str()
+        } else {
+            "unknown"
+        };
+        match &mut results[ri] {
+            Ok(slot) => decoded.push(slot.take()),
+            Err(err) => {
+                if *err == DecodeError::ImageTooLarge {
+                    eprintln!(
+                        "ratshade: warning: failed to decode texture '{}' in .blend: image exceeds MAX_IMAGE_DIM ({})",
+                        label, MAX_IMAGE_DIM
+                    );
+                } else {
+                    eprintln!(
+                        "ratshade: warning: failed to decode texture '{}' in .blend: {}",
+                        label,
+                        decode_error_msg(*err)
+                    );
+                }
+                decoded.push(None);
+            }
+        }
+        ri += 1;
+    }
     let (materials, textures) =
-        decode_and_finalize(mat_descs.as_slice(), img_jobs, color_bands.as_slice(), threads);
+        finalize_materials(mat_descs.as_slice(), decoded.as_mut_slice(), color_bands.as_slice());
     finish_blend_scene(
         positions,
         normals,

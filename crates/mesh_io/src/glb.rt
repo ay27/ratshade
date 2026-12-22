@@ -7,7 +7,7 @@
 //! and `OPAQUE`/`MASK`/`BLEND` material metadata.
 
 use core::num::MaybeNan;
-use img_dec::decode_image;
+use img_dec::{DecodeError, MAX_IMAGE_DIM, decode_image};
 use std::fs;
 use std::thread;
 
@@ -788,17 +788,54 @@ fn wrap_owned_buffers<'a>(owned: &'a [Vec<u8>]) -> Vec<BufferSlice<'a>> {
     out
 }
 
+fn decode_error_msg(err: DecodeError) -> &'static str {
+    match err {
+        DecodeError::InvalidFormat => "unrecognized image format (expected PNG, JPEG, BMP, or TGA)",
+        DecodeError::UnsupportedFormat => "unsupported image format or encoding",
+        DecodeError::CorruptData => "corrupt or truncated image data",
+        DecodeError::ImageTooLarge => "image dimensions exceed MAX_IMAGE_DIM",
+    }
+}
+
+fn format_gltf_image_label(
+    doc: &JsonDoc<'_>,
+    img_id: usize,
+    uri_opt: Option<&[u8]>,
+    ii: usize,
+) -> String {
+    if let Some(uri_bytes) = uri_opt {
+        if !uri_bytes.starts_with(b"data:") {
+            if let Ok(s) = core::str::from_utf8(uri_bytes) {
+                if !s.is_empty() {
+                    return String::from(s);
+                }
+            }
+        }
+    }
+    if let Some(name_id) = doc.obj_get(img_id, b"name") {
+        if let Some(name_bytes) = doc.as_str_unescaped(name_id) {
+            if let Ok(s) = core::str::from_utf8(name_bytes.as_slice()) {
+                if !s.is_empty() {
+                    return String::from(s);
+                }
+            }
+        }
+    }
+    format!("image #{ii}")
+}
+
 #[unconfined]
 fn load_gltf_images(
     doc: &JsonDoc<'_>,
     bvs: &[BufferView],
     buffers: &[BufferSlice<'_>],
     base_dir: Option<&str>,
-) -> Result<Vec<Option<Vec<u8>>>, ParseError> {
+) -> Result<(Vec<Option<Vec<u8>>>, Vec<String>), ParseError> {
     let mut jobs: Vec<Option<Vec<u8>>> = Vec::new();
+    let mut labels: Vec<String> = Vec::new();
     let img_arr = match doc.obj_get(doc.root, b"images") {
         Some(id) => id,
-        None => return Ok(jobs),
+        None => return Ok((jobs, labels)),
     };
     let imn = doc.arr_len(img_arr);
     let mut ii: usize = 0;
@@ -821,18 +858,25 @@ fn load_gltf_images(
                 return Err(ParseError::MalformedData);
             }
             jobs.push(Some(clone_u8_vec(&bin[bv.offset..(bv.offset + bv.length)])));
+            labels.push(format_gltf_image_label(doc, img_id, None, ii));
         } else if let Some(uri_id) = doc.obj_get(img_id, b"uri") {
             let uri_bytes = doc.as_str_unescaped(uri_id).ok_or(ParseError::InvalidHeader)?;
+            let label = format_gltf_image_label(doc, img_id, Some(uri_bytes.as_slice()), ii);
             match load_uri_bytes(uri_bytes.as_slice(), base_dir) {
                 Ok(raw) => jobs.push(Some(raw)),
-                Err(_) => jobs.push(None),
+                Err(_) => {
+                    eprintln!("ratshade: warning: failed to load texture '{}' in .gltf", label);
+                    jobs.push(None);
+                }
             }
+            labels.push(label);
         } else {
             jobs.push(None);
+            labels.push(format_gltf_image_label(doc, img_id, None, ii));
         }
         ii += 1;
     }
-    Ok(jobs)
+    Ok((jobs, labels))
 }
 
 fn decode_owned_image_range(
@@ -840,26 +884,26 @@ fn decode_owned_image_range(
     start: usize,
     end: usize,
     workers: usize,
-) -> Result<Vec<Option<img_dec::Image>>, ParseError>
+) -> Result<Vec<Result<Option<img_dec::Image>, DecodeError>>, ParseError>
     requires range_ok { start ≤ end }
 {
     let count = end.saturating_sub(start);
     if workers <= 1 || count <= 1 {
-        let mut out: Vec<Option<img_dec::Image>> = Vec::with_capacity(count);
+        let mut out: Vec<Result<Option<img_dec::Image>, DecodeError>> = Vec::with_capacity(count);
         let mut i = start;
         while i < end {
             if i < jobs.len() {
                 match jobs[i] {
                     Some(ref raw) => {
                         match decode_image(raw.as_slice()) {
-                            Ok(img) => out.push(Some(img)),
-                            Err(_) => out.push(None),
+                            Ok(img) => out.push(Ok(Some(img))),
+                            Err(err) => out.push(Err(err)),
                         }
                     }
-                    None => out.push(None),
+                    None => out.push(Ok(None)),
                 }
             } else {
-                out.push(None);
+                out.push(Ok(None));
             }
             i += 1;
         }
@@ -988,17 +1032,48 @@ fn build_textures_from_decoded(
     textures
 }
 
+#[unconfined]
 fn decode_and_build_textures(
     doc: &JsonDoc<'_>,
     jobs: Vec<Option<Vec<u8>>>,
+    labels: &[String],
     threads: usize,
 ) -> Result<Vec<Texture>, ParseError> {
-    let decoded_images = if jobs.len() == 0 {
+    let decoded_images: Vec<Option<img_dec::Image>> = if jobs.len() == 0 {
         Vec::new()
     } else {
         let req_workers = if threads < 1 { 1 } else { threads };
         let workers = if req_workers < jobs.len() { req_workers } else { jobs.len() };
-        decode_owned_image_range(jobs.as_slice(), 0, jobs.len(), workers)?
+        let mut results = decode_owned_image_range(jobs.as_slice(), 0, jobs.len(), workers)?;
+        let mut out: Vec<Option<img_dec::Image>> = Vec::with_capacity(results.len());
+        let mut ri: usize = 0;
+        while ri < results.len() {
+            let label = if ri < labels.len() {
+                labels[ri].as_str()
+            } else {
+                "unknown"
+            };
+            match &mut results[ri] {
+                Ok(slot) => out.push(slot.take()),
+                Err(err) => {
+                    if *err == DecodeError::ImageTooLarge {
+                        eprintln!(
+                            "ratshade: warning: failed to decode texture '{}' in .gltf: image exceeds MAX_IMAGE_DIM ({})",
+                            label, MAX_IMAGE_DIM
+                        );
+                    } else {
+                        eprintln!(
+                            "ratshade: warning: failed to decode texture '{}' in .gltf: {}",
+                            label,
+                            decode_error_msg(*err)
+                        );
+                    }
+                    out.push(None);
+                }
+            }
+            ri += 1;
+        }
+        out
     };
     Ok(build_textures_from_decoded(doc, decoded_images))
 }
@@ -1720,8 +1795,8 @@ pub fn parse_gltf_with_options(
     let buffers = wrap_owned_buffers(owned_buffers.as_slice());
     let bvs = parse_buffer_views(&doc, buffers.as_slice())?;
     let accessors = parse_accessors(&doc)?;
-    let img_jobs = load_gltf_images(&doc, bvs.as_slice(), buffers.as_slice(), base_dir)?;
-    let textures = decode_and_build_textures(&doc, img_jobs, threads)?;
+    let (img_jobs, img_labels) = load_gltf_images(&doc, bvs.as_slice(), buffers.as_slice(), base_dir)?;
+    let textures = decode_and_build_textures(&doc, img_jobs, img_labels.as_slice(), threads)?;
     let (positions, normals, tangents, triangles, materials) =
         extract_gltf_geometry(&doc, bvs.as_slice(), accessors.as_slice(), buffers.as_slice())?;
     finish_gltf_mesh(positions, normals, tangents, triangles, materials, textures)
