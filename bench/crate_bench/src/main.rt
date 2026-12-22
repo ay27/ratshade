@@ -1,0 +1,658 @@
+//! Standalone benchmark driver for `zstd_dec`, `img_dec`, and `png_out`.
+
+#![dialect(Rust)]
+
+use std::time::Instant;
+
+const DEFAULT_WARMUP: usize = 1;
+const DEFAULT_ITERS: usize = 5;
+const DEFAULT_MAX_OUT: usize = 512 * 1024 * 1024;
+const MAX_AUTO_THREADS: usize = 64;
+const HEX_LOWER: &[u8] = b"0123456789abcdef";
+
+fn usize_to_f64(v: usize) -> f64 {
+    let hi = ((v >> 32) & 0xffff_ffff) as u32;
+    let lo = (v & 0xffff_ffff) as u32;
+    (hi as f64) * 4294967296.0 + (lo as f64)
+}
+
+fn json_escape_str(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c if c < 0x20 => {
+                let hi = ((c >> 4) & 0x0f) as usize;
+                let lo = (c & 0x0f) as usize;
+                out.extend_from_slice(b"\\u00");
+                out.push(HEX_LOWER[hi]);
+                out.push(HEX_LOWER[lo]);
+            }
+            other => out.push(other),
+        }
+        i += 1;
+    }
+    match std::str::from_utf8(out.as_slice()) {
+        Ok(t) => String::from(t),
+        Err(_) => String::from(""),
+    }
+}
+
+fn format_samples_ms(samples: &[f64]) -> String {
+    let mut out = String::from("[");
+    let mut i: usize = 0;
+    while i < samples.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(format!("{:.4}", samples[i]).as_str());
+        i += 1;
+    }
+    out.push(']');
+    out
+}
+
+fn sort_f64_asc(vals: &mut [f64]) {
+    let n = vals.len();
+    let mut i: usize = 1;
+    while i < n {
+        let key = vals[i];
+        let mut j = i;
+        while j > 0 && vals[j - 1] > key {
+            vals[j] = vals[j - 1];
+            j -= 1;
+        }
+        vals[j] = key;
+        i += 1;
+    }
+}
+
+fn stats_ms(samples: &[f64]) -> (f64, f64, f64) {
+    if samples.is_empty() {
+        return (0.0, 0.0, 0.0);
+    }
+    let mut sorted: Vec<f64> = Vec::with_capacity(samples.len());
+    let mut i: usize = 0;
+    while i < samples.len() {
+        sorted.push(samples[i]);
+        i += 1;
+    }
+    sort_f64_asc(sorted.as_mut_slice());
+    let n = sorted.len();
+    let median = if (n & 1) == 1 {
+        sorted[n / 2]
+    } else {
+        (sorted[n / 2 - 1] + sorted[n / 2]) * 0.5
+    };
+    (median, sorted[0], sorted[n - 1])
+}
+
+fn mib_per_sec(bytes: usize, median_ms: f64) -> f64 {
+    if median_ms <= 0.0 {
+        return 0.0;
+    }
+    let mib = usize_to_f64(bytes) / 1048576.0;
+    mib / (median_ms / 1000.0)
+}
+
+fn mpx_per_sec(width: usize, height: usize, median_ms: f64) -> f64 {
+    if median_ms <= 0.0 {
+        return 0.0;
+    }
+    let mpx = (usize_to_f64(width) * usize_to_f64(height)) / 1000000.0;
+    mpx / (median_ms / 1000.0)
+}
+
+fn collect_args() -> Result<Vec<String>, String> {
+    let mut iter = std::env::args();
+    let _ = iter.next_bytes();
+    let mut out: Vec<String> = Vec::new();
+    while let Some(raw) = iter.next_bytes() {
+        match std::str::from_utf8(raw) {
+            Ok(s) => out.push(String::from(s)),
+            Err(_) => return Err(String::from("command-line argument is not valid UTF-8")),
+        }
+    }
+    Ok(out)
+}
+
+fn is_ascii_digits(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] < b'0' || bytes[i] > b'9' {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+fn parse_strict_usize(s: &str, flag: &str) -> Result<usize, String> {
+    if !is_ascii_digits(s) {
+        return Err(format!("invalid integer for {flag}: '{s}'"));
+    }
+    match s.parse::<usize>() {
+        Ok(v) => Ok(v),
+        Err(_) => Err(format!("integer out of range for {flag}: '{s}'")),
+    }
+}
+
+fn resolve_threads(requested: usize) -> usize {
+    if requested >= 1 {
+        return requested;
+    }
+    match std::thread::available_parallelism() {
+        Ok(n) => {
+            let count = n.get();
+            if count < 1 {
+                1
+            } else if count > MAX_AUTO_THREADS {
+                MAX_AUTO_THREADS
+            } else {
+                count
+            }
+        }
+        Err(_) => 1,
+    }
+}
+
+fn zstd_err_msg(err: zstd_dec::ZstdError) -> &'static str {
+    match err {
+        zstd_dec::ZstdError::InvalidMagic => "invalid magic",
+        zstd_dec::ZstdError::UnsupportedDictionary => "unsupported dictionary",
+        zstd_dec::ZstdError::UnsupportedFeature => "unsupported feature",
+        zstd_dec::ZstdError::CorruptData => "corrupt data",
+        zstd_dec::ZstdError::OutputTooLarge => "output too large",
+    }
+}
+
+fn img_err_msg(err: img_dec::DecodeError) -> &'static str {
+    match err {
+        img_dec::DecodeError::InvalidFormat => "invalid format",
+        img_dec::DecodeError::UnsupportedFormat => "unsupported format",
+        img_dec::DecodeError::CorruptData => "corrupt data",
+        img_dec::DecodeError::ImageTooLarge => "image too large",
+    }
+}
+
+fn png_err_msg(err: png_out::EncodeError) -> &'static str {
+    match err {
+        png_out::EncodeError::InvalidDimensions => "invalid dimensions",
+        png_out::EncodeError::BufferSizeMismatch => "buffer size mismatch",
+    }
+}
+
+fn run_zstd_once(input: &[u8], max_out: usize, threads: usize) -> Result<Vec<u8>, String> {
+    let res = if threads <= 1 {
+        zstd_dec::decompress_zstd(input, max_out)
+    } else {
+        zstd_dec::decompress_zstd_with_threads(input, max_out, threads)
+    };
+    match res {
+        Ok(b) => Ok(b),
+        Err(e) => Err(format!("zstd decode failed: {}", zstd_err_msg(e))),
+    }
+}
+
+fn cmd_zstd(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: crate_bench zstd <path> [--threads <n>] [--iters <n>] [--warmup <n>] [--max-out <bytes>]",
+        ));
+    }
+    let path = args[0].as_str();
+    let mut requested_threads: usize = 1;
+    let mut iters: usize = DEFAULT_ITERS;
+    let mut warmup: usize = DEFAULT_WARMUP;
+    let mut max_out: usize = DEFAULT_MAX_OUT;
+
+    let mut i: usize = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        let val = args[i + 1].as_str();
+        if flag == "--threads" {
+            requested_threads = parse_strict_usize(val, flag)?;
+        } else if flag == "--iters" {
+            iters = parse_strict_usize(val, flag)?;
+        } else if flag == "--warmup" {
+            warmup = parse_strict_usize(val, flag)?;
+        } else if flag == "--max-out" {
+            max_out = parse_strict_usize(val, flag)?;
+        } else {
+            return Err(format!("unknown flag for zstd: {flag}"));
+        }
+        i += 2;
+    }
+    if iters == 0 {
+        return Err(String::from("--iters must be >= 1"));
+    }
+
+    let threads = resolve_threads(requested_threads);
+    let data = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("failed to read '{path}': {e}")),
+    };
+    let input_bytes = data.len();
+
+    let mut out_bytes: usize = 0;
+    let mut w: usize = 0;
+    while w < warmup {
+        let dec = run_zstd_once(data.as_slice(), max_out, threads)?;
+        out_bytes = dec.len();
+        w += 1;
+    }
+
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    let mut k: usize = 0;
+    while k < iters {
+        let t0 = Instant::now();
+        let dec = run_zstd_once(data.as_slice(), max_out, threads)?;
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let len = dec.len();
+        if k == 0 && warmup == 0 {
+            out_bytes = len;
+        } else if len != out_bytes {
+            return Err(String::from("non-deterministic zstd output size across iterations"));
+        }
+        samples.push(ms);
+        k += 1;
+    }
+
+    let (median_ms, min_ms, max_ms) = stats_ms(samples.as_slice());
+    let mib_s = mib_per_sec(out_bytes, median_ms);
+    let esc_path = json_escape_str(path);
+    println!(
+        "{{\"op\":\"zstd\",\"path\":\"{esc_path}\",\"requested_threads\":{requested_threads},\"threads\":{threads},\"input_bytes\":{input_bytes},\"output_bytes\":{out_bytes},\"warmup\":{warmup},\"iters\":{iters},\"median_ms\":{median_ms:.4},\"min_ms\":{min_ms:.4},\"max_ms\":{max_ms:.4},\"mib_s\":{mib_s:.2},\"samples_ms\":{}}}",
+        format_samples_ms(samples.as_slice()),
+    );
+    Ok(())
+}
+
+fn cmd_img(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: crate_bench img <path> [--iters <n>] [--warmup <n>]",
+        ));
+    }
+    let path = args[0].as_str();
+    let mut iters: usize = DEFAULT_ITERS;
+    let mut warmup: usize = DEFAULT_WARMUP;
+
+    let mut i: usize = 1;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        let val = args[i + 1].as_str();
+        if flag == "--iters" {
+            iters = parse_strict_usize(val, flag)?;
+        } else if flag == "--warmup" {
+            warmup = parse_strict_usize(val, flag)?;
+        } else {
+            return Err(format!("unknown flag for img: {flag}"));
+        }
+        i += 2;
+    }
+    if iters == 0 {
+        return Err(String::from("--iters must be >= 1"));
+    }
+
+    let data = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => return Err(format!("failed to read '{path}': {e}")),
+    };
+    let input_bytes = data.len();
+
+    let mut width: usize = 0;
+    let mut height: usize = 0;
+    let mut out_bytes: usize = 0;
+
+    let mut w: usize = 0;
+    while w < warmup {
+        let img = match img_dec::decode_image(data.as_slice()) {
+            Ok(v) => v,
+            Err(e) => return Err(format!("img decode failed: {}", img_err_msg(e))),
+        };
+        width = img.width;
+        height = img.height;
+        out_bytes = img.pixels.len();
+        w += 1;
+    }
+
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    let mut k: usize = 0;
+    while k < iters {
+        let t0 = Instant::now();
+        let img = match img_dec::decode_image(data.as_slice()) {
+            Ok(v) => v,
+            Err(e) => return Err(format!("img decode failed: {}", img_err_msg(e))),
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let len = img.pixels.len();
+        if k == 0 && warmup == 0 {
+            width = img.width;
+            height = img.height;
+            out_bytes = len;
+        } else if img.width != width || img.height != height || len != out_bytes {
+            return Err(String::from("non-deterministic img output across iterations"));
+        }
+        samples.push(ms);
+        k += 1;
+    }
+
+    let (median_ms, min_ms, max_ms) = stats_ms(samples.as_slice());
+    let mpx_s = mpx_per_sec(width, height, median_ms);
+    let mib_s = mib_per_sec(out_bytes, median_ms);
+    let esc_path = json_escape_str(path);
+    println!(
+        "{{\"op\":\"img\",\"path\":\"{esc_path}\",\"width\":{width},\"height\":{height},\"input_bytes\":{input_bytes},\"output_bytes\":{out_bytes},\"warmup\":{warmup},\"iters\":{iters},\"median_ms\":{median_ms:.4},\"min_ms\":{min_ms:.4},\"max_ms\":{max_ms:.4},\"mpx_s\":{mpx_s:.2},\"mib_s\":{mib_s:.2},\"samples_ms\":{}}}",
+        format_samples_ms(samples.as_slice()),
+    );
+    Ok(())
+}
+
+fn synth_gradient_rgb(width: usize, height: usize, total_bytes: usize) -> Vec<u8> {
+    let mut rgb: Vec<u8> = Vec::with_capacity(total_bytes);
+    let mut state: u32 = 0x9e37_79b9;
+    let mut y: usize = 0;
+    while y < height {
+        let yg = if height > 1 {
+            (y.saturating_mul(255) / (height - 1)) as u32
+        } else {
+            0
+        };
+        let mut x: usize = 0;
+        while x < width {
+            let xg = if width > 1 {
+                (x.saturating_mul(255) / (width - 1)) as u32
+            } else {
+                0
+            };
+            // Smooth gradient + subtle checkerboard + deterministic low-amplitude grain.
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            let checker = if ((x >> 4) ^ (y >> 4)) & 1 == 0 { 0_u32 } else { 20_u32 };
+            let grain = state & 0x07;
+            let r = (xg.saturating_add(checker).saturating_add(grain)) & 0xff;
+            let g = (yg.saturating_add(grain)) & 0xff;
+            let b = ((xg ^ yg).saturating_add(checker)) & 0xff;
+            rgb.push(r as u8);
+            rgb.push(g as u8);
+            rgb.push(b as u8);
+            x += 1;
+        }
+        y += 1;
+    }
+    rgb
+}
+
+fn synth_noise_rgb(total_bytes: usize) -> Vec<u8> {
+    let mut rgb: Vec<u8> = Vec::with_capacity(total_bytes);
+    let mut state: u32 = 0x243f_6a88;
+    let mut i: usize = 0;
+    while i < total_bytes {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        rgb.push((state & 0xff) as u8);
+        i += 1;
+    }
+    rgb
+}
+
+fn is_ppm_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\r' || b == b'\n'
+}
+
+fn next_ppm_token<'a>(data: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    while *pos < data.len() {
+        let b = data[*pos];
+        if is_ppm_ws(b) {
+            *pos += 1;
+        } else if b == b'#' {
+            while *pos < data.len() && data[*pos] != b'\n' {
+                *pos += 1;
+            }
+        } else {
+            break;
+        }
+    }
+    if *pos >= data.len() {
+        return None;
+    }
+    let start = *pos;
+    while *pos < data.len() && !is_ppm_ws(data[*pos]) && data[*pos] != b'#' {
+        *pos += 1;
+    }
+    Some(&data[start..*pos])
+}
+
+fn parse_ppm_p6(data: &[u8]) -> Result<(usize, usize, Vec<u8>), String> {
+    let mut pos: usize = 0;
+    let magic = match next_ppm_token(data, &mut pos) {
+        Some(t) => t,
+        None => return Err(String::from("empty PPM file")),
+    };
+    if magic != b"P6" {
+        return Err(String::from("unsupported PPM magic (expected P6)"));
+    }
+    let w_tok = match next_ppm_token(data, &mut pos) {
+        Some(t) => t,
+        None => return Err(String::from("missing PPM width")),
+    };
+    let h_tok = match next_ppm_token(data, &mut pos) {
+        Some(t) => t,
+        None => return Err(String::from("missing PPM height")),
+    };
+    let m_tok = match next_ppm_token(data, &mut pos) {
+        Some(t) => t,
+        None => return Err(String::from("missing PPM maxval")),
+    };
+    let w_str = match std::str::from_utf8(w_tok) {
+        Ok(s) => s,
+        Err(_) => return Err(String::from("invalid PPM width")),
+    };
+    let h_str = match std::str::from_utf8(h_tok) {
+        Ok(s) => s,
+        Err(_) => return Err(String::from("invalid PPM height")),
+    };
+    let m_str = match std::str::from_utf8(m_tok) {
+        Ok(s) => s,
+        Err(_) => return Err(String::from("invalid PPM maxval")),
+    };
+    let w = parse_strict_usize(w_str, "ppm width")?;
+    let h = parse_strict_usize(h_str, "ppm height")?;
+    let maxval = parse_strict_usize(m_str, "ppm maxval")?;
+    if maxval != 255 {
+        return Err(String::from("unsupported PPM maxval (expected 255)"));
+    }
+    if pos >= data.len() || !is_ppm_ws(data[pos]) {
+        return Err(String::from("missing whitespace before PPM pixel data"));
+    }
+    pos += 1;
+    let expected = w
+        .checked_mul(h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| String::from("PPM dimensions overflow"))?;
+    if pos > data.len() || data.len() - pos != expected {
+        return Err(format!(
+            "PPM pixel byte count mismatch: got {}, expected {expected}",
+            data.len().saturating_sub(pos)
+        ));
+    }
+    let mut rgb: Vec<u8> = Vec::with_capacity(expected);
+    rgb.extend_from_slice(&data[pos..]);
+    Ok((w, h, rgb))
+}
+
+fn cmd_png(args: &[String]) -> Result<(), String> {
+    if args.len() < 3 {
+        return Err(String::from(
+            "usage: crate_bench png <raw_rgb_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]",
+        ));
+    }
+    let source = args[0].as_str();
+    let req_w = parse_strict_usize(args[1].as_str(), "width")?;
+    let req_h = parse_strict_usize(args[2].as_str(), "height")?;
+    let mut iters: usize = DEFAULT_ITERS;
+    let mut warmup: usize = DEFAULT_WARMUP;
+
+    let mut i: usize = 3;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        if i + 1 >= args.len() {
+            return Err(format!("missing value for {flag}"));
+        }
+        let val = args[i + 1].as_str();
+        if flag == "--iters" {
+            iters = parse_strict_usize(val, flag)?;
+        } else if flag == "--warmup" {
+            warmup = parse_strict_usize(val, flag)?;
+        } else {
+            return Err(format!("unknown flag for png: {flag}"));
+        }
+        i += 2;
+    }
+    if iters == 0 {
+        return Err(String::from("--iters must be >= 1"));
+    }
+    if req_w == 0 || req_h == 0 || req_w > (u32::MAX as usize) || req_h > (u32::MAX as usize) {
+        return Err(format!("invalid dimensions: {req_w}x{req_h}"));
+    }
+
+    let expected = req_w
+        .checked_mul(req_h)
+        .and_then(|px| px.checked_mul(3))
+        .ok_or_else(|| String::from("RGB buffer size overflow"))?;
+
+    let (width, height, rgb) = if source == "--synth" {
+        (req_w, req_h, synth_gradient_rgb(req_w, req_h, expected))
+    } else if source == "--synth-noise" {
+        (req_w, req_h, synth_noise_rgb(expected))
+    } else {
+        let file_bytes = match std::fs::read(source) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("failed to read '{source}': {e}")),
+        };
+        if file_bytes.len() >= 2 && file_bytes[0] == b'P' && file_bytes[1] == b'6' {
+            let (pw, ph, prgb) = parse_ppm_p6(file_bytes.as_slice())?;
+            if pw != req_w || ph != req_h {
+                return Err(format!(
+                    "PPM dimensions {pw}x{ph} do not match requested {req_w}x{req_h}"
+                ));
+            }
+            (pw, ph, prgb)
+        } else {
+            if file_bytes.len() != expected {
+                return Err(format!(
+                    "raw RGB size mismatch: got {}, expected {expected}",
+                    file_bytes.len()
+                ));
+            }
+            (req_w, req_h, file_bytes)
+        }
+    };
+
+    let raw_bytes = rgb.len();
+    let w_u32 = width as u32;
+    let h_u32 = height as u32;
+    let mut png_bytes: usize = 0;
+
+    let mut w: usize = 0;
+    while w < warmup {
+        let enc = match png_out::encode_rgb_png(w_u32, h_u32, rgb.as_slice()) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("png encode failed: {}", png_err_msg(e))),
+        };
+        png_bytes = enc.len();
+        w += 1;
+    }
+
+    let mut samples: Vec<f64> = Vec::with_capacity(iters);
+    let mut k: usize = 0;
+    while k < iters {
+        let t0 = Instant::now();
+        let enc = match png_out::encode_rgb_png(w_u32, h_u32, rgb.as_slice()) {
+            Ok(b) => b,
+            Err(e) => return Err(format!("png encode failed: {}", png_err_msg(e))),
+        };
+        let ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let len = enc.len();
+        if k == 0 && warmup == 0 {
+            png_bytes = len;
+        } else if len != png_bytes {
+            return Err(String::from("non-deterministic png output size across iterations"));
+        }
+        samples.push(ms);
+        k += 1;
+    }
+
+    let (median_ms, min_ms, max_ms) = stats_ms(samples.as_slice());
+    let ratio = if raw_bytes > 0 {
+        usize_to_f64(png_bytes) / usize_to_f64(raw_bytes)
+    } else {
+        0.0
+    };
+    let mib_s = mib_per_sec(raw_bytes, median_ms);
+    let esc_src = json_escape_str(source);
+    println!(
+        "{{\"op\":\"png\",\"source\":\"{esc_src}\",\"width\":{width},\"height\":{height},\"raw_bytes\":{raw_bytes},\"png_bytes\":{png_bytes},\"ratio\":{ratio:.4},\"warmup\":{warmup},\"iters\":{iters},\"median_ms\":{median_ms:.4},\"min_ms\":{min_ms:.4},\"max_ms\":{max_ms:.4},\"mib_s\":{mib_s:.2},\"samples_ms\":{}}}",
+        format_samples_ms(samples.as_slice()),
+    );
+    Ok(())
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        return Err(String::from(
+            "usage: crate_bench <zstd|img|png> ...",
+        ));
+    }
+    let sub = args[0].as_str();
+    let rest = &args[1..];
+    if sub == "zstd" {
+        cmd_zstd(rest)
+    } else if sub == "img" {
+        cmd_img(rest)
+    } else if sub == "png" {
+        cmd_png(rest)
+    } else if sub == "-h" || sub == "--help" {
+        println!("Usage:");
+        println!("  crate_bench zstd <path> [--threads <n>] [--iters <n>] [--warmup <n>] [--max-out <bytes>]");
+        println!("  crate_bench img <path> [--iters <n>] [--warmup <n>]");
+        println!("  crate_bench png <raw_rgb_path|--synth|--synth-noise> <w> <h> [--iters <n>] [--warmup <n>]");
+        Ok(())
+    } else {
+        Err(format!("unknown subcommand: {sub}"))
+    }
+}
+
+fn main() {
+    let args = match collect_args() {
+        Ok(a) => a,
+        Err(msg) => {
+            eprintln!("crate_bench: error: {msg}");
+            std::process::exit(1);
+        }
+    };
+    if let Err(msg) = run(args.as_slice()) {
+        eprintln!("crate_bench: error: {msg}");
+        std::process::exit(1);
+    }
+}

@@ -1,0 +1,14 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+rattle_binary(
+    name = "crate_bench",
+    o3 = True,
+    root = "crate_bench/src/main.rt",
+    srcs = glob(["crate_bench/src/**"]),
+    deps = [
+        "//crates/img_dec",
+        "//crates/png_out",
+        "//crates/zstd_dec",
+        "@rattle//library/std",
+    ],
+)
