@@ -26,10 +26,14 @@ Supported input formats: `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, and `.blend` (
 ratshade scene.blend --out pbr.png
 ratshade scene.blend --use-blend-camera --size 1600x1200 --ssaa 2 --out cam.png
 ratshade model.glb --views 4 --size 1200x1200 --ssaa 2 --out sheet.png
-ratshade mesh.obj --shader wireframe --stats-json stats.json --out wire.png
+ratshade mesh.obj --shader wireframe --bg light --param wire_color=#c82828 --param wire_width=1.8 --stats-json stats.json --out wire.png
+ratshade scene.blend --bg studio --light-dir -0.65,0.75,0.55 --exposure 1.25 --out relit.png
+ratshade --list-params -s wireframe
 ```
 
-Useful render flags: `--out <path|->`, `--shader <preset|file.rsl>`, `--size <WxH>`, `--views <1|4>`, `--up <y|z|x|-y|-z|-x>`, `--ssaa <1|2>`, `--yaw <deg>`, `--pitch <deg>`, `--fov <1..179>`, `--use-blend-camera`, `--ssao <0..1>`, `--no-ssao`, `--threads <N>` (`0` = auto).
+Useful render flags: `--out <path|->`, `--shader <preset|file.rsl>`, `--size <WxH>`, `--views <1|4>`, `--up <y|z|x|-y|-z|-x>`, `--ssaa <1|2>`, `--yaw <deg>`, `--pitch <deg>`, `--fov <1..179>`, `--use-blend-camera`, `--ssao <0..1>`, `--no-ssao`, `--bg <color|preset>`, `--bg-gradient <top>:<bottom>`, `--light-dir <x,y,z>`, `--ambient <f32>`, `--exposure <f32>`, `--param <key=val>` (repeatable; takes precedence over lighting shortcuts), `--list-params`, `--version`, `--threads <N>` (`0` = auto).
+
+Backdrop presets for `--bg`: `dark` (`#181a20`), `light` (`#f2f4f8`), `white` (`#ffffff`), `black` (`#000000`), `gray` (`#808080`), `studio` (vertical gradient `#2b313d` -> `#12151b`). Solid colors also accept `#RRGGBB`, `#RGB`, and `R,G,B` (`0..=255`). `--bg-gradient <top>:<bottom>` accepts solid colors on both sides (not `studio`).
 
 ### Inspect & Quality Gates
 
@@ -79,10 +83,11 @@ Manifest accepts either a top-level array `[...]` of job objects or `{ "defaults
 
 ```json
 {
-  "defaults": { "size": "640x480", "shader": "clay" },
+  "defaults": { "size": "640x480", "shader": "clay", "bg": "studio", "params": { "exposure": 1.1 } },
   "jobs": [
     { "id": "render_a", "input": "a.obj", "out": "a.png", "fail_on": "non-manifold,degenerate" },
-    { "id": "check_b", "input": "b.glb", "stats_only": true, "fail_on": "missing-textures" }
+    { "id": "render_b", "input": "b.obj", "out": "b.png", "shader": "wireframe", "bg": "light", "params": { "wire_color": "#c82828", "wire_width": 1.8 } },
+    { "id": "check_c", "input": "c.glb", "stats_only": true, "fail_on": "missing-textures" }
   ]
 }
 ```
@@ -110,8 +115,8 @@ Outputs one compact JSONL line per job (`id`, `index`, `status`, `input`, `out`,
 | `pbr` | Cook-Torrance GGX PBR with studio lighting and ACES tone mapping | Default for `.glb`, `.gltf`, `.blend`; default SSAO `0.35` |
 | `albedo` | Unlit sRGB `baseColor` inspection | Isolates texture colors from lighting |
 
-Pass a `.rsl` file path to `--shader` to run a custom Shader DSL script.
+Pass a `.rsl` file path to `--shader` to run a custom Shader DSL v0.2 script. Use `--list-params -s <preset|file.rsl>` to inspect declared `param` names and types (`f32`, `vec2`, `vec3`, `vec4`, `bool`).
 
 ## MCP Integration
 
-For tool-calling agents, see `integrations/mcp/ratshade_mcp.py` (tools: `ratshade_render`, `ratshade_inspect`, `ratshade_diff`, `ratshade_batch`). Configure `RATSHADE_BIN` if `ratshade` is not on `PATH` or at `bazel-bin/crates/cli/ratshade_o3`.
+For tool-calling agents, see `integrations/mcp/ratshade_mcp.py` (tools: `ratshade_render`, `ratshade_inspect`, `ratshade_diff`, `ratshade_batch`, `ratshade_list_params`). Configure `RATSHADE_BIN` if `ratshade` is not on `PATH` or at `bazel-bin/crates/cli/ratshade_o3`.

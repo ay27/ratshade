@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 SERVER_NAME = "ratshade-mcp"
-SERVER_VERSION = "0.5.0"
+SERVER_VERSION = "1.0.0"
 DEFAULT_PROTOCOL_VERSION = "2024-11-05"
 DEFAULT_TIMEOUT_SEC = 300.0
 
@@ -36,6 +36,52 @@ FAIL_ON_SCHEMA: Dict[str, Any] = {
         {"type": "string"},
         {"type": "array", "items": {"type": "string"}},
     ],
+}
+
+PARAMS_SCHEMA: Dict[str, Any] = {
+    "type": "object",
+    "description": (
+        "Shader DSL v0.2 parameter overrides mapping parameter names to string, "
+        "number, or boolean values (forwarded as repeated --param key=val). "
+        "Takes precedence over light_dir, ambient, and exposure shortcuts."
+    ),
+    "additionalProperties": {
+        "oneOf": [
+            {"type": "string"},
+            {"type": "number"},
+            {"type": "boolean"},
+        ]
+    },
+}
+
+COMMON_STYLE_PROPERTIES: Dict[str, Any] = {
+    "bg": {
+        "type": "string",
+        "description": (
+            "Backdrop color (#RRGGBB, #RGB, or R,G,B in 0..=255) or named preset "
+            "(dark, light, white, black, gray, studio)."
+        ),
+    },
+    "bg_gradient": {
+        "type": "string",
+        "description": (
+            "Vertical backdrop gradient as '<top>:<bottom>' using solid color syntax "
+            "(do not use 'studio' inside top or bottom)."
+        ),
+    },
+    "light_dir": {
+        "type": "string",
+        "description": "Key light direction override as 'x,y,z' (maps to shader key_dir param).",
+    },
+    "ambient": {
+        "type": "number",
+        "description": "Ambient lighting override (maps to shader ambient param).",
+    },
+    "exposure": {
+        "type": "number",
+        "description": "Exposure multiplier override (maps to shader exposure param).",
+    },
+    "params": PARAMS_SCHEMA,
 }
 
 TOOLS: List[Dict[str, Any]] = [
@@ -109,6 +155,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Disable SSAO.",
                 },
+                **COMMON_STYLE_PROPERTIES,
                 "fail_on": FAIL_ON_SCHEMA,
                 "threads": {
                     "type": "integer",
@@ -213,6 +260,7 @@ TOOLS: List[Dict[str, Any]] = [
                     "type": "boolean",
                     "description": "Disable SSAO.",
                 },
+                **COMMON_STYLE_PROPERTIES,
                 "fail_on_diff": {
                     "type": "number",
                     "minimum": 0.0,
@@ -236,8 +284,11 @@ TOOLS: List[Dict[str, Any]] = [
         "name": "ratshade_batch",
         "description": (
             "Run a batch manifest of render/inspect jobs via ratshade --batch "
-            "and return parsed JSONL job records and summary counts. Exit code 2 "
-            "(one or more gate failures, zero errors) returns isError=false."
+            "and return parsed JSONL job records and summary counts. Jobs and "
+            "defaults support v1.0 backdrop, lighting, and shader param fields "
+            "(bg, bg_gradient, light_dir, ambient, exposure, params; per-job "
+            "params keys merge over defaults.params). Exit code 2 (one or more "
+            "gate failures, zero errors) returns isError=false."
         ),
         "inputSchema": {
             "type": "object",
@@ -247,16 +298,39 @@ TOOLS: List[Dict[str, Any]] = [
                 "jobs": {
                     "type": "array",
                     "items": {"type": "object"},
-                    "description": "List of job objects (each requires 'input').",
+                    "description": (
+                        "List of job objects (each requires 'input'; supports "
+                        "bg, bg_gradient, light_dir, ambient, exposure, params)."
+                    ),
                 },
                 "defaults": {
                     "type": "object",
-                    "description": "Optional default options inherited by every job.",
+                    "description": (
+                        "Optional default options inherited by every job (including "
+                        "bg, bg_gradient, light_dir, ambient, exposure, params)."
+                    ),
                 },
                 "threads": {
                     "type": "integer",
                     "minimum": 0,
                     "description": "Worker threads (0 for auto-detect).",
+                },
+            },
+        },
+    },
+    {
+        "name": "ratshade_list_params",
+        "description": (
+            "List declared Shader DSL v0.2 parameters for a built-in shader "
+            "preset or custom .rsl shader file via ratshade --list-params."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "additionalProperties": False,
+            "properties": {
+                "shader": {
+                    "type": "string",
+                    "description": f"{VALID_SHADERS_HINT} Defaults to 'clay' when omitted.",
                 },
             },
         },
@@ -407,6 +481,33 @@ def append_fail_on_args(cmd: List[str], fail_on: Any) -> None:
     raise McpToolError("Argument 'fail_on' must be a string or array of strings.")
 
 
+def append_params_args(cmd: List[str], params: Any) -> None:
+    if params is None:
+        return
+    if not isinstance(params, dict):
+        raise McpToolError(
+            "Argument 'params' must be an object mapping parameter names to scalar values."
+        )
+    for key, val in params.items():
+        if not isinstance(key, str) or key == "" or "=" in key:
+            raise McpToolError(
+                f"Argument 'params' contains invalid parameter name: {key!r}."
+            )
+        if isinstance(val, bool):
+            formatted = "true" if val else "false"
+        elif isinstance(val, (int, float)):
+            if not math.isfinite(float(val)):
+                raise McpToolError(f"Argument 'params.{key}' must be finite.")
+            formatted = str(val)
+        elif isinstance(val, str):
+            formatted = val
+        else:
+            raise McpToolError(
+                f"Argument 'params.{key}' must be a string, number, or boolean."
+            )
+        cmd.append(f"--param={key}={formatted}")
+
+
 def append_common_render_flags(
     cmd: List[str],
     args: Dict[str, Any],
@@ -460,6 +561,28 @@ def append_common_render_flags(
 
     if optional_bool(args, "no_ssao", default=False):
         cmd.append("--no-ssao")
+
+    bg = optional_str(args, "bg")
+    if bg is not None:
+        cmd.append(f"--bg={bg}")
+
+    bg_gradient = optional_str(args, "bg_gradient")
+    if bg_gradient is not None:
+        cmd.append(f"--bg-gradient={bg_gradient}")
+
+    light_dir = optional_str(args, "light_dir")
+    if light_dir is not None:
+        cmd.append(f"--light-dir={light_dir}")
+
+    ambient = optional_float(args, "ambient")
+    if ambient is not None:
+        cmd.append(f"--ambient={ambient}")
+
+    exposure = optional_float(args, "exposure")
+    if exposure is not None:
+        cmd.append(f"--exposure={exposure}")
+
+    append_params_args(cmd, args.get("params"))
 
     threads = optional_int(args, "threads", minimum=0)
     if threads is not None:
@@ -750,11 +873,51 @@ def handle_batch(args: Dict[str, Any]) -> Dict[str, Any]:
     return make_tool_result(payload, is_error=is_error)
 
 
+def handle_list_params(args: Dict[str, Any]) -> Dict[str, Any]:
+    binary = resolve_ratshade_bin()
+    shader = optional_str(args, "shader")
+    cmd: List[str] = [binary, "--list-params"]
+    if shader is not None:
+        cmd.extend(["-s", shader])
+
+    proc = run_ratshade(cmd)
+    params_list: List[Dict[str, str]] = []
+    parse_errors: List[str] = []
+
+    if proc.returncode == 0:
+        for line_no, raw_line in enumerate(proc.stdout.splitlines(), start=1):
+            line = raw_line.strip()
+            if not line:
+                continue
+            if "\t" not in line:
+                parse_errors.append(f"line {line_no}: expected 'name\\ttype', got {line!r}")
+                continue
+            name, param_type = line.split("\t", 1)
+            name = name.strip()
+            param_type = param_type.strip()
+            if not name or not param_type:
+                parse_errors.append(f"line {line_no}: empty parameter name or type")
+                continue
+            params_list.append({"name": name, "type": param_type})
+
+    is_error = proc.returncode != 0 or bool(parse_errors)
+    payload: Dict[str, Any] = {
+        "shader": shader if shader is not None else "clay",
+        "params": params_list,
+        "exit_code": proc.returncode,
+        "stderr": proc.stderr,
+    }
+    if parse_errors:
+        payload["parse_errors"] = parse_errors
+    return make_tool_result(payload, is_error=is_error)
+
+
 TOOL_HANDLERS = {
     "ratshade_render": handle_render,
     "ratshade_inspect": handle_inspect,
     "ratshade_diff": handle_diff,
     "ratshade_batch": handle_batch,
+    "ratshade_list_params": handle_list_params,
 }
 
 

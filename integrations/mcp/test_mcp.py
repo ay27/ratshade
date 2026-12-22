@@ -30,6 +30,7 @@ EXPECTED_TOOLS = {
     "ratshade_inspect",
     "ratshade_diff",
     "ratshade_batch",
+    "ratshade_list_params",
 }
 
 LIVE_RATSHADE_BIN: Optional[str] = None
@@ -161,7 +162,7 @@ def make_tiny_png() -> bytes:
 
 
 def write_stub_ratshade(path: Path) -> None:
-    """Create a local fake ratshade v0.5 executable for bazel-free tests."""
+    """Create a local fake ratshade v1.0 executable for bazel-free tests."""
     png_b64 = base64.b64encode(make_tiny_png()).decode("ascii")
     script = f'''#!/usr/bin/env python3
 import base64
@@ -171,16 +172,37 @@ import sys
 
 TINY_PNG = base64.b64decode("{png_b64}")
 
+STUB_SHADER_PARAMS = {{
+    "clay": [("key_dir", "vec3"), ("ambient", "f32"), ("exposure", "f32")],
+    "wireframe": [
+        ("key_dir", "vec3"),
+        ("wire_color", "vec3"),
+        ("wire_width", "f32"),
+        ("ambient", "f32"),
+        ("exposure", "f32"),
+    ],
+    "pbr": [("key_dir", "vec3"), ("ambient", "f32"), ("exposure", "f32")],
+    "normal": [("view_space", "bool")],
+}}
+
 
 def parse_flags(argv):
     opts = {{
         "out": "out.png",
+        "shader": None,
         "stats_json": None,
         "stats_only": False,
+        "list_params": False,
         "diff_json": None,
         "fail_on": [],
         "fail_on_diff": None,
         "batch": None,
+        "bg": None,
+        "bg_gradient": None,
+        "light_dir": None,
+        "ambient": None,
+        "exposure": None,
+        "params": [],
         "pos": [],
     }}
     i = 0
@@ -192,6 +214,9 @@ def parse_flags(argv):
             k, v = a, None
         if k in ("-o", "--out"):
             opts["out"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k in ("-s", "--shader"):
+            opts["shader"] = v if v is not None else argv[i + 1]
             i += 1 if v is not None else 2
         elif k == "--stats-json":
             opts["stats_json"] = v if v is not None else argv[i + 1]
@@ -208,17 +233,67 @@ def parse_flags(argv):
         elif k == "--batch":
             opts["batch"] = v if v is not None else argv[i + 1]
             i += 1 if v is not None else 2
+        elif k == "--bg":
+            opts["bg"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k == "--bg-gradient":
+            opts["bg_gradient"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k == "--light-dir":
+            opts["light_dir"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k == "--ambient":
+            opts["ambient"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k == "--exposure":
+            opts["exposure"] = v if v is not None else argv[i + 1]
+            i += 1 if v is not None else 2
+        elif k == "--param":
+            opts["params"].append(v if v is not None else argv[i + 1])
+            i += 1 if v is not None else 2
         elif k == "--stats-only":
             opts["stats_only"] = True
             i += 1
+        elif k == "--list-params":
+            opts["list_params"] = True
+            i += 1
         elif k in ("--no-ssao", "--use-blend-camera"):
             i += 1
-        elif k in ("-s", "--shader", "--size", "--views", "--up", "--ssaa", "--threads", "--yaw", "--pitch", "--fov", "--ssao"):
+        elif k in ("--size", "--views", "--up", "--ssaa", "--threads", "--yaw", "--pitch", "--fov", "--ssao"):
             i += 1 if v is not None else 2
         else:
             opts["pos"].append(a)
             i += 1
     return opts
+
+
+def validate_style_opts(opts):
+    shader = opts["shader"] or "clay"
+    if shader not in STUB_SHADER_PARAMS:
+        sys.stderr.write(f"stub: unknown shader '{{shader}}'\\n")
+        return False
+    allowed = {{name for name, _ in STUB_SHADER_PARAMS[shader]}}
+    explicit = set()
+    for entry in opts["params"]:
+        if "=" not in entry:
+            sys.stderr.write(f"stub: invalid --param '{{entry}}' (expected key=val)\\n")
+            return False
+        k, _ = entry.split("=", 1)
+        if k not in allowed:
+            avail = ", ".join(sorted(allowed))
+            sys.stderr.write(f"stub: unknown param '{{k}}' for shader '{{shader}}' (available: {{avail}})\\n")
+            return False
+        explicit.add(k)
+    for opt_name, param_name in (("light_dir", "key_dir"), ("ambient", "ambient"), ("exposure", "exposure")):
+        if opts[opt_name] is not None and param_name not in explicit and param_name not in allowed:
+            avail = ", ".join(sorted(allowed))
+            sys.stderr.write(f"stub: shader '{{shader}}' does not declare param '{{param_name}}' (available: {{avail}})\\n")
+            return False
+    log_path = os.environ.get("RATSHADE_STUB_LOG")
+    if log_path:
+        with open(log_path, "a", encoding="utf-8") as fh:
+            fh.write(json.dumps(sys.argv[1:]) + "\\n")
+    return True
 
 
 def make_diag(path, fail_on):
@@ -268,6 +343,8 @@ def main():
         if len(opts["pos"]) != 2:
             sys.stderr.write("stub: diff expects 2 meshes\\n")
             return 1
+        if not validate_style_opts(opts):
+            return 1
         a, b = opts["pos"]
         if not os.path.isfile(a) or not os.path.isfile(b):
             sys.stderr.write("stub: missing diff input\\n")
@@ -301,6 +378,14 @@ def main():
         return rc
 
     opts = parse_flags(args)
+    if opts["list_params"]:
+        shader = opts["shader"] or "clay"
+        if shader not in STUB_SHADER_PARAMS:
+            sys.stderr.write(f"stub: unknown shader '{{shader}}'\\n")
+            return 1
+        for name, ptype in STUB_SHADER_PARAMS[shader]:
+            sys.stdout.write(f"{{name}}\\t{{ptype}}\\n")
+        return 0
     if opts["batch"]:
         with open(opts["batch"], "r", encoding="utf-8") as fh:
             manifest = json.load(fh)
@@ -364,6 +449,8 @@ def main():
     if not os.path.isfile(inp):
         sys.stderr.write(f"stub: failed to read mesh '{{inp}}'\\n")
         return 1
+    if not validate_style_opts(opts):
+        return 1
     diag = make_diag(inp, opts["fail_on"])
     rc = 2 if opts["fail_on"] and not diag.get("gate_passed", True) else 0
     if not opts["stats_only"]:
@@ -387,9 +474,11 @@ if __name__ == "__main__":
 class McpClient:
     """Line-delimited JSON-RPC 2.0 helper driving ratshade_mcp.py over stdio."""
 
-    def __init__(self, ratshade_bin: str) -> None:
+    def __init__(self, ratshade_bin: str, extra_env: Optional[Dict[str, str]] = None) -> None:
         env = dict(os.environ)
         env["RATSHADE_BIN"] = ratshade_bin
+        if extra_env:
+            env.update(extra_env)
         self.proc = subprocess.Popen(
             [sys.executable, str(SERVER_SCRIPT)],
             stdin=subprocess.PIPE,
@@ -513,7 +602,7 @@ class RatshadeMcpTests(unittest.TestCase):
         self.assertEqual(res["protocolVersion"], "2025-03-26")
         self.assertIn("tools", res["capabilities"])
         self.assertEqual(res["serverInfo"]["name"], "ratshade-mcp")
-        self.assertEqual(res["serverInfo"]["version"], "0.5.0")
+        self.assertEqual(res["serverInfo"]["version"], "1.0.0")
 
         # Notification must not emit any stdout response; ping reply must arrive next.
         self.client.notify("notifications/initialized")
@@ -522,11 +611,17 @@ class RatshadeMcpTests(unittest.TestCase):
 
         list_resp = self.client.request("tools/list")
         tools = list_resp["result"]["tools"]
-        self.assertEqual(len(tools), 4)
+        self.assertEqual(len(tools), 5)
         self.assertEqual({t["name"] for t in tools}, EXPECTED_TOOLS)
+        tools_by_name = {t["name"]: t for t in tools}
         for tool in tools:
             self.assertEqual(tool["inputSchema"]["type"], "object")
             self.assertIn("properties", tool["inputSchema"])
+        for render_tool in ("ratshade_render", "ratshade_diff"):
+            props = tools_by_name[render_tool]["inputSchema"]["properties"]
+            for key in ("bg", "bg_gradient", "light_dir", "ambient", "exposure", "params"):
+                self.assertIn(key, props)
+        self.assertIn("shader", tools_by_name["ratshade_list_params"]["inputSchema"]["properties"])
 
     def test_02_initialize_default_protocol_version(self) -> None:
         other = McpClient(self.ratshade_bin)
@@ -747,6 +842,173 @@ class RatshadeMcpTests(unittest.TestCase):
             self.assertIn("RATSHADE_BIN", payload["error"])
         finally:
             bad_client.close()
+
+    def test_09_list_params_parameterized_render_and_unknown_param(self) -> None:
+        default_res = self.client.call_tool("ratshade_list_params", {})
+        self.assertFalse(default_res["isError"])
+        default_payload = self._parse_text_json(default_res)
+        self.assertEqual(default_payload["exit_code"], 0)
+        self.assertEqual(default_payload["shader"], "clay")
+        self.assertIsInstance(default_payload["params"], list)
+        self.assertGreater(len(default_payload["params"]), 0)
+        for entry in default_payload["params"]:
+            self.assertIsInstance(entry["name"], str)
+            self.assertTrue(entry["name"])
+            self.assertIn(entry["type"], {"f32", "vec2", "vec3", "vec4", "bool"})
+
+        wire_res = self.client.call_tool("ratshade_list_params", {"shader": "wireframe"})
+        self.assertFalse(wire_res["isError"])
+        wire_payload = self._parse_text_json(wire_res)
+        self.assertEqual(wire_payload["shader"], "wireframe")
+        wire_types = {p["name"]: p["type"] for p in wire_payload["params"]}
+        self.assertEqual(wire_types.get("wire_color"), "vec3")
+        self.assertEqual(wire_types.get("wire_width"), "f32")
+
+        bad_shader_res = self.client.call_tool(
+            "ratshade_list_params", {"shader": "no_such_shader_v10"}
+        )
+        self.assertTrue(bad_shader_res["isError"])
+        bad_shader_payload = self._parse_text_json(bad_shader_res)
+        self.assertNotEqual(bad_shader_payload["exit_code"], 0)
+
+        pbr_res = self.client.call_tool("ratshade_list_params", {"shader": "pbr"})
+        self.assertFalse(pbr_res["isError"])
+        pbr_types = {p["name"]: p["type"] for p in self._parse_text_json(pbr_res)["params"]}
+
+        log_path = self.tmp_dir / "stub_argv.jsonl"
+        style_client = self.client
+        if LIVE_RATSHADE_BIN is None:
+            style_client = McpClient(
+                self.ratshade_bin, extra_env={"RATSHADE_STUB_LOG": str(log_path)}
+            )
+        try:
+            wire_render_args: Dict[str, Any] = {
+                "input": str(self.clean_cube),
+                "shader": "wireframe",
+                "size": "320x240",
+                "bg": "studio",
+                "params": {"wire_color": "#c82828", "wire_width": 1.8},
+                "return_image": True,
+            }
+            if "exposure" in wire_types:
+                wire_render_args["exposure"] = 1.25
+            render_res = style_client.call_tool("ratshade_render", wire_render_args)
+            self.assertFalse(render_res["isError"])
+            render_payload = self._parse_text_json(render_res)
+            self.assertEqual(render_payload["exit_code"], 0)
+            self.assertGreater(render_payload["png_bytes"], 0)
+            self._assert_valid_png_block(render_res["content"][1])
+
+            pbr_render_args: Dict[str, Any] = {
+                "input": str(self.clean_cube),
+                "shader": "pbr",
+                "size": "240x180",
+                "bg": "studio",
+                "return_image": True,
+            }
+            if "key_dir" in pbr_types:
+                pbr_render_args["light_dir"] = "-0.65,0.75,0.55"
+            if "ambient" in pbr_types:
+                pbr_render_args["ambient"] = 0.25
+            if "exposure" in pbr_types:
+                pbr_render_args["exposure"] = 1.25
+            pbr_render_res = style_client.call_tool("ratshade_render", pbr_render_args)
+            self.assertFalse(pbr_render_res["isError"])
+            self._assert_valid_png_block(pbr_render_res["content"][1])
+
+            normal_res = self.client.call_tool("ratshade_list_params", {"shader": "normal"})
+            self.assertFalse(normal_res["isError"])
+            normal_types = {p["name"]: p["type"] for p in self._parse_text_json(normal_res)["params"]}
+            if normal_types.get("view_space") == "bool":
+                normal_render_res = style_client.call_tool(
+                    "ratshade_render",
+                    {
+                        "input": str(self.clean_cube),
+                        "shader": "normal",
+                        "size": "160x120",
+                        "bg": "#10141c",
+                        "params": {"view_space": True},
+                        "return_image": True,
+                    },
+                )
+                self.assertFalse(normal_render_res["isError"])
+                self._assert_valid_png_block(normal_render_res["content"][1])
+
+            diff_res = style_client.call_tool(
+                "ratshade_diff",
+                {
+                    "mesh_a": str(self.clean_cube),
+                    "mesh_b": str(self.clean_cube),
+                    "shader": "wireframe",
+                    "size": "360x120",
+                    "bg_gradient": "#2b313d:#12151b",
+                    "params": {"wire_color": "#c82828", "wire_width": 1.8},
+                    "return_image": True,
+                },
+            )
+            self.assertFalse(diff_res["isError"])
+            self._assert_valid_png_block(diff_res["content"][1])
+
+            if LIVE_RATSHADE_BIN is None:
+                calls = [
+                    json.loads(line)
+                    for line in log_path.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertIn("--bg=studio", calls[0])
+                self.assertIn("--exposure=1.25", calls[0])
+                self.assertIn("--param=wire_color=#c82828", calls[0])
+                self.assertIn("--param=wire_width=1.8", calls[0])
+                self.assertIn("--light-dir=-0.65,0.75,0.55", calls[1])
+                self.assertIn("--ambient=0.25", calls[1])
+                self.assertIn("--exposure=1.25", calls[1])
+                self.assertIn("--bg-gradient=#2b313d:#12151b", calls[-1])
+                self.assertIn("--param=wire_color=#c82828", calls[-1])
+                self.assertIn("--param=view_space=true", calls[2])
+
+            unknown_param_res = style_client.call_tool(
+                "ratshade_render",
+                {
+                    "input": str(self.clean_cube),
+                    "shader": "wireframe",
+                    "size": "160x120",
+                    "params": {"nonexistent_param": 1.0},
+                },
+            )
+            self.assertTrue(unknown_param_res["isError"])
+            unknown_payload = self._parse_text_json(unknown_param_res)
+            self.assertEqual(unknown_payload["exit_code"], 1)
+            self.assertIn("nonexistent_param", unknown_payload["stderr"])
+
+            bad_params_res = style_client.call_tool(
+                "ratshade_render",
+                {
+                    "input": str(self.clean_cube),
+                    "params": ["not_an_object"],
+                },
+            )
+            self.assertTrue(bad_params_res["isError"])
+
+            bad_val_res = style_client.call_tool(
+                "ratshade_render",
+                {
+                    "input": str(self.clean_cube),
+                    "params": {"wire_width": {"nested": True}},
+                },
+            )
+            self.assertTrue(bad_val_res["isError"])
+
+            bad_bool_res = style_client.call_tool(
+                "ratshade_render",
+                {
+                    "input": str(self.clean_cube),
+                    "exposure": True,
+                },
+            )
+            self.assertTrue(bad_bool_res["isError"])
+        finally:
+            if style_client is not self.client:
+                style_client.close()
 
 
 def main() -> int:
