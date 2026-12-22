@@ -65,7 +65,7 @@
   - Added proved static O3 benchmark binary `//bench:crate_bench` (`426,048` B, zero `DT_NEEDED`) and Python 3 stdlib runner `bench/bench_crates.py`.
 - **Verification**: All 7 crates + `crate_bench` `proved = True` (0 axioms, 0 `unproved`, 0 `proved = False`), 77/77 unit tests + 8/8 live MCP tests passing, `ratshade_o3` = `1,258,552` B (1.20 MiB) static-PIE ELF with zero `DT_NEEDED`.
 
-### v1.0 (Completed locally, verified — `x86_64-linux`) — Shader DSL v0.2, Lighting/Background & Installer
+### v1.0.0 (`x86_64-linux`) — Shader DSL v0.2, Lighting/Background, Installer & CI
 - **Shader DSL v0.2 (`crates/shader_dsl`, `shaders/`, `docs/SHADER_DSL.md`)**:
   - Added `param <name>: <f32|vec2|vec3|vec4|bool> = <expr>;` declarations, `CompileError::ParamError`, `ParamSpec`, `ParamBinding`, `list_params`, `inspect_params`, `typecheck_with_params`, `parse_and_typecheck_with_params`, and `parse_and_compile_with_params`.
   - Lowered parameters during typechecking to leading `TypedKind::Let` bindings preserving `valid_typed_ast`, keeping the entire zero-axiom AnTT AST≡VM equivalence proof intact with zero changes to `bytecode.rt`, `eval_ast.rt`, `eval_vm.rt`, `specs/`, or `proofs/Equiv.antt`.

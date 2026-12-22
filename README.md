@@ -1,10 +1,12 @@
 # ratshade
 
+[![CI](https://github.com/ay27/ratshade/actions/workflows/ci.yml/badge.svg)](https://github.com/ay27/ratshade/actions/workflows/ci.yml)
+
 **A zero-dependency, formally verified Linux 3D engineering diagnostic mesh renderer & provably terminating Shader DSL, written in [Rattle](https://github.com/anthropics/rattle).**
 
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, and `.blend` meshes (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd, with packed or external `//...` PNG/JPEG/BMP/TGA textures, PBR materials, `ALPHA_BLEND` transparency, depth-buffer SSAO, clay, wireframe, backface winding, normals, UV checkerboard, albedo, and linear depth) without installing Blender, Mesa, or GPU drivers.
 
-> Status: **v1.0 (local, verified, `x86_64-linux`) — all 7 crates + `crate_bench` AnTT-verified (89/89 tests, 9/9 live MCP tests)**, compiled to a **1.34 MiB (1,404,928 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`). Latest published release: **v0.6.0** (`1,258,552` B).
+> Status: **v1.0.0 (`x86_64-linux`) — all 7 crates + `crate_bench` AnTT-verified (89/89 tests, 9/9 live MCP tests)**, compiled to a **1.34 MiB (1,404,928 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`).
 > License: MIT.
 
 | `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
@@ -17,11 +19,15 @@
 
 ## Quick Start (Prebuilt Linux Binary)
 
-Download the single proved static `x86_64-linux` binary from the [v0.6.0 Release](https://github.com/ay27/ratshade/releases/tag/v0.6.0) (no Blender, Mesa, glibc, or GPU drivers needed):
+Download the single proved static `x86_64-linux` binary from the [v1.0.0 Release](https://github.com/ay27/ratshade/releases/tag/v1.0.0) (no Blender, Mesa, glibc, or GPU drivers needed):
 
 ```sh
-curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.6.0/ratshade-linux-x86_64 -o ratshade-linux-x86_64
-curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.6.0/SHA256SUMS.txt | sha256sum -c -
+# One-line installer (downloads latest release & verifies SHA-256)
+curl -fsSL https://raw.githubusercontent.com/ay27/ratshade/main/install.sh | sh
+
+# Or download manually:
+curl -fsSL https://github.com/ay27/ratshade/releases/download/v1.0.0/ratshade-linux-x86_64 -o ratshade-linux-x86_64
+curl -fsSL https://github.com/ay27/ratshade/releases/download/v1.0.0/SHA256SUMS.txt | sha256sum -c -
 chmod +x ratshade-linux-x86_64 && mv ratshade-linux-x86_64 ratshade
 
 ./ratshade scene.blend --out pbr.png
@@ -216,7 +222,7 @@ python3 bench/gen_mesh.py --malformed --out bench/fixtures/bad.obj
 - [x] **v0.4.0 (Compression, FX & Formats)**: Adaptive PNG filtering + LZ77/Fixed-Huffman DEFLATE (`png_out`, `DamagedHelmet` `1600×1200 --ssaa 2`: ~5.5 MiB → `596.8 KiB`), `ALPHA_BLEND` depth-sorted pass + depth-buffer SSAO (`rasterizer`, `--ssao`/`--no-ssao`), TGA/BMP decoding (`img_dec`), `.stl` & unpacked `.gltf` + `.blend` `--use-blend-camera` / Collection Instances / `Mapping` & color-adjustment nodes (`mesh_io`). Proved `ratshade_o3`: `1,120,304` B, zero `DT_NEEDED`, 7/7 crates (62/62 tests).
 - [x] **v0.5.0 (CI Gates, Diff, Batch & MCP)**: Extended `MeshDiagnostics` (islands, flipped winding, inverted normals, UV bounds/missing/out-of-box, texture inventory/missing refs) + `--stats-only` & `--fail-on` exit code `2` (`mesh_io`/`cli`), pixel-locked `ratshade diff` triptych & delta heatmap (`rasterizer`/`cli`), `--batch manifest.json` JSONL runner (`cli`), and pure-Python MCP server + Agent Skill (`integrations/`). Proved `ratshade_o3`: `1,263,120` B, zero `DT_NEEDED`, 7/7 crates (73/73 tests + 8/8 live MCP tests).
 - [x] **v0.6.0 (AnTT AST≡VM Proof, Total Stats & Crate Docs)**: Formal zero-axiom AnTT proof of `shader_dsl` AST≡VM equivalence (`eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` via `Instr::ToBool`, strict DAG `valid_typed_ast`, pure primitive twins, and compositional `ExecSegment` proof), `#[total]` on `mesh_io::compute_stats` / `compute_diagnostics` (19 functions, iterative bottom-up merge sorts), standalone READMEs & proved `//bench:crate_bench` benchmarks for [`zstd_dec`](crates/zstd_dec/README.md), [`img_dec`](crates/img_dec/README.md), and [`png_out`](crates/png_out/README.md). Proved `ratshade_o3`: `1,258,552` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (77/77 tests + 8/8 live MCP tests).
-- [x] **v1.0 (`x86_64-linux`, local, verified)**: Shader DSL v0.2 `param` uniforms + all 8 presets upgraded (preserving zero-axiom AnTT AST≡VM equivalence proof), configurable solid & vertical gradient backdrops (`--bg`/`--bg-gradient`), lighting shortcuts (`--light-dir`/`--ambient`/`--exposure`), `--param`/`--list-params`/`--version`, batch `params` merging, POSIX [`install.sh`](install.sh), MCP v1.0.0 (`ratshade_list_params`), `img_dec` `MAX_IMAGE_DIM=16384` / JPEG `MAX_TOTAL_COEFFS=512M`, explicit `.blend`/`.gltf` texture decode warnings, and CLI early `mesh_bytes` release + lazy `compute_bbox_stats`. Proved `ratshade_o3`: `1,404,928` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (89/89 tests + 9/9 live MCP tests).
+- [x] **v1.0.0 (`x86_64-linux`)**: Shader DSL v0.2 `param` uniforms + all 8 presets upgraded (preserving zero-axiom AnTT AST≡VM equivalence proof), configurable solid & vertical gradient backdrops (`--bg`/`--bg-gradient`), lighting shortcuts (`--light-dir`/`--ambient`/`--exposure`), `--param`/`--list-params`/`--version`, batch `params` merging, POSIX [`install.sh`](install.sh), MCP v1.0.0 (`ratshade_list_params`), GitHub Actions CI, `img_dec` `MAX_IMAGE_DIM=16384` / JPEG `MAX_TOTAL_COEFFS=512M`, explicit `.blend`/`.gltf` texture decode warnings, and CLI early `mesh_bytes` release + lazy `compute_bbox_stats`. Proved `ratshade_o3`: `1,404,928` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (89/89 tests + 9/9 live MCP tests).
 - [ ] **Future / Upstream-Tracked**: Multi-platform (`aarch64-linux` / Apple Silicon macOS) release binaries once upstream Rattle target support lands.
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone breakdown.
