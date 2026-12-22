@@ -3,6 +3,7 @@
 use crate::gate::{GateRule, parse_gate_rules};
 use rasterizer::{UpAxis, ViewLayout};
 
+pub const VERSION_STR: &str = "ratshade 1.0.0";
 pub const DEFAULT_OUT: &str = "out.png";
 pub const DEFAULT_DIFF_OUT: &str = "diff.png";
 pub const DEFAULT_SHADER: &str = "clay";
@@ -28,10 +29,93 @@ impl ViewMode {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct BgSpec {
+    pub top_r: u8,
+    pub top_g: u8,
+    pub top_b: u8,
+    pub bottom_r: u8,
+    pub bottom_g: u8,
+    pub bottom_b: u8,
+}
+
+impl BgSpec {
+    pub fn is_solid(self) -> bool {
+        self.top_r == self.bottom_r
+            && self.top_g == self.bottom_g
+            && self.top_b == self.bottom_b
+    }
+}
+
+pub enum RawParamVal {
+    Str(String),
+    Num(f64),
+    Bool(bool),
+}
+
+pub struct RawParam {
+    pub key: String,
+    pub value: RawParamVal,
+}
+
+pub fn clone_raw_param(p: &RawParam) -> RawParam {
+    let value = match p.value {
+        RawParamVal::Str(ref s) => RawParamVal::Str(String::from(s.as_str())),
+        RawParamVal::Num(n) => RawParamVal::Num(n),
+        RawParamVal::Bool(b) => RawParamVal::Bool(b),
+    };
+    RawParam {
+        key: String::from(p.key.as_str()),
+        value,
+    }
+}
+
+pub fn clone_raw_params(src: &[RawParam]) -> Vec<RawParam> {
+    let mut out: Vec<RawParam> = Vec::with_capacity(src.len());
+    let mut i: usize = 0;
+    while i < src.len() {
+        out.push(clone_raw_param(&src[i]));
+        i += 1;
+    }
+    out
+}
+
+pub fn merge_raw_params(base: &[RawParam], overrides: &[RawParam]) -> Vec<RawParam> {
+    let mut out = clone_raw_params(base);
+    let mut i: usize = 0;
+    while i < overrides.len() {
+        let ov = &overrides[i];
+        let mut found = false;
+        let mut j: usize = 0;
+        while j < out.len() {
+            if out[j].key.as_str() == ov.key.as_str() {
+                out[j].value = match ov.value {
+                    RawParamVal::Str(ref s) => RawParamVal::Str(String::from(s.as_str())),
+                    RawParamVal::Num(n) => RawParamVal::Num(n),
+                    RawParamVal::Bool(b) => RawParamVal::Bool(b),
+                };
+                found = true;
+                break;
+            }
+            j += 1;
+        }
+        if !found {
+            out.push(clone_raw_param(ov));
+        }
+        i += 1;
+    }
+    out
+}
+
 pub struct CliOptions {
     pub input: String,
     pub out_path: String,
     pub shader: Option<String>,
+    pub bg: Option<BgSpec>,
+    pub light_dir: Option<[f32; 3]>,
+    pub ambient: Option<f32>,
+    pub exposure: Option<f32>,
+    pub params: Vec<RawParam>,
     pub width: usize,
     pub height: usize,
     pub views: ViewMode,
@@ -55,6 +139,11 @@ pub struct DiffOptions {
     pub out_path: String,
     pub diff_json_path: Option<String>,
     pub shader: Option<String>,
+    pub bg: Option<BgSpec>,
+    pub light_dir: Option<[f32; 3]>,
+    pub ambient: Option<f32>,
+    pub exposure: Option<f32>,
+    pub params: Vec<RawParam>,
     pub width: usize,
     pub height: usize,
     pub up_axis: Option<UpAxis>,
@@ -78,11 +167,13 @@ pub enum CliAction {
     Diff(DiffOptions),
     Batch(BatchOptions),
     Help,
+    Version,
     ListPresets,
+    ListParams(Option<String>),
 }
 
 pub fn help_text() -> &'static str {
-    "Usage:\n  ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend>\n  ratshade diff [OPTIONS] <mesh_a> <mesh_b>\n  ratshade --batch <manifest.json> [--threads <N>]\n\nRender & Inspect Options:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600; 1200x400 for diff)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh diagnostics as JSON, or '-' for stdout\n      --stats-only          Skip rendering/PNG output; print diagnostics JSON to stdout if --stats-json is omitted\n      --fail-on <rules>     Repeatable comma-separated quality gates:\n                            non-manifold, boundary, degenerate, flipped-normals,\n                            missing-uvs[=ratio], missing-textures, max-tris=N,\n                            max-verts=N, max-islands=N\n      --batch <manifest>    Run jobs from a JSON manifest (array or {defaults, jobs}), emitting JSONL\n      --list-presets        List built-in shader presets and exit\n  -h, --help                Show this help message and exit\n\nDiff Options (with `ratshade diff`):\n  -o, --out <path>          Output side-by-side + heatmap PNG, or '-' for stdout (default: diff.png)\n      --diff-json <path>    Write diff metrics as JSON, or '-' for stdout\n      --fail-on-diff <0..1> Fail (exit 2) when changed_ratio exceeds threshold\n\nExit Codes:\n  0  Success\n  1  Runtime or usage error\n  2  Quality or diff gate failed\n"
+    "Usage:\n  ratshade [OPTIONS] <input.obj|input.ply|input.stl|input.glb|input.gltf|input.blend>\n  ratshade diff [OPTIONS] <mesh_a> <mesh_b>\n  ratshade --batch <manifest.json> [--threads <N>]\n\nRender & Inspect Options:\n  -o, --out <path>          Output PNG path, or '-' for stdout (default: out.png)\n  -s, --shader <name|path>  Built-in preset or .rsl file path (default: pbr for .glb/.gltf/.blend, clay otherwise)\n      --param <key=val>     Override a shader parameter (repeatable; vec3 accepts x,y,z or #RRGGBB/#RGB)\n      --list-params         List declared parameters for -s/--shader (default: clay) and exit\n      --bg <color>          Backdrop: #RRGGBB, #RGB, R,G,B, or dark|light|white|black|gray|studio\n      --bg-gradient <T:B>   Vertical backdrop gradient from top color T to bottom color B (solid colors)\n      --light-dir <x,y,z>   Shortcut for shader key_dir param (explicit --param wins)\n      --ambient <f32>       Shortcut for shader ambient param (explicit --param wins)\n      --exposure <f32>      Shortcut for shader exposure param (explicit --param wins)\n      --size <WxH>          Image dimensions, 1..=8192 (default: 800x600; 1200x400 for diff)\n      --views <1|4>         Single view or 2x2 four-view layout (default: 1)\n      --up <axis>           Model up axis: y, z, x, -y, -z, -x (default: z for .blend, y otherwise)\n      --ssaa <1|2>          Supersampling factor (default: 1)\n      --threads <N>         Worker threads; 0 for auto-detect (default: 0)\n      --yaw <deg>           Camera yaw override in degrees\n      --pitch <deg>         Camera pitch override in degrees\n      --fov <deg>           Vertical field of view in degrees (1..179)\n      --use-blend-camera    Use active camera from .blend file (single view)\n      --ssao <0..1>         Depth-buffer SSAO strength (default: 0.35 for clay/pbr, 0 otherwise)\n      --no-ssao             Disable SSAO\n      --stats-json <path>   Write mesh diagnostics as JSON, or '-' for stdout\n      --stats-only          Skip rendering/PNG output; print diagnostics JSON to stdout if --stats-json is omitted\n      --fail-on <rules>     Repeatable comma-separated quality gates:\n                            non-manifold, boundary, degenerate, flipped-normals,\n                            missing-uvs[=ratio], missing-textures, max-tris=N,\n                            max-verts=N, max-islands=N\n      --batch <manifest>    Run jobs from a JSON manifest (array or {defaults, jobs}), emitting JSONL\n      --list-presets        List built-in shader presets and exit\n  -V, --version             Print version and exit\n  -h, --help                Show this help message and exit\n\nDiff Options (with `ratshade diff`):\n  -o, --out <path>          Output side-by-side + heatmap PNG, or '-' for stdout (default: diff.png)\n      --diff-json <path>    Write diff metrics as JSON, or '-' for stdout\n      --fail-on-diff <0..1> Fail (exit 2) when changed_ratio exceeds threshold\n\nExit Codes:\n  0  Success\n  1  Runtime or usage error\n  2  Quality or diff gate failed\n"
 }
 
 fn is_ascii_digits(s: &str) -> bool {
@@ -143,6 +234,293 @@ pub fn parse_up_axis(val: &str) -> Result<UpAxis, String> {
             "invalid --up '{val}': expected y, z, x, -y, -z, or -x"
         )),
     }
+}
+
+fn trim_ascii_ws(s: &str) -> &str {
+    let bytes = s.as_bytes();
+    let mut start: usize = 0;
+    while start < bytes.len()
+        && (bytes[start] == b' ' || bytes[start] == b'\t' || bytes[start] == b'\r' || bytes[start] == b'\n')
+    {
+        start += 1;
+    }
+    let mut end = bytes.len();
+    while end > start
+        && (bytes[end - 1] == b' '
+            || bytes[end - 1] == b'\t'
+            || bytes[end - 1] == b'\r'
+            || bytes[end - 1] == b'\n')
+    {
+        end -= 1;
+    }
+    &s[start..end]
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= b'0' && b <= b'9' {
+        Some(b - b'0')
+    } else if b >= b'a' && b <= b'f' {
+        Some(b - b'a' + 10)
+    } else if b >= b'A' && b <= b'F' {
+        Some(b - b'A' + 10)
+    } else {
+        None
+    }
+}
+
+pub fn parse_hex_rgb(s: &str, label: &str) -> Result<(u8, u8, u8), String> {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes[0] != b'#' {
+        return Err(format!(
+            "invalid {label} '{s}': expected #RRGGBB or #RGB"
+        ));
+    }
+    if bytes.len() == 4 {
+        let r = match hex_nibble(bytes[1]) {
+            Some(v) => v * 17,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let g = match hex_nibble(bytes[2]) {
+            Some(v) => v * 17,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let b = match hex_nibble(bytes[3]) {
+            Some(v) => v * 17,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        Ok((r, g, b))
+    } else if bytes.len() == 7 {
+        let r0 = match hex_nibble(bytes[1]) {
+            Some(v) => v,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let r1 = match hex_nibble(bytes[2]) {
+            Some(v) => v,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let g0 = match hex_nibble(bytes[3]) {
+            Some(v) => v,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let g1 = match hex_nibble(bytes[4]) {
+            Some(v) => v,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let b0 = match hex_nibble(bytes[5]) {
+            Some(v) => v,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        let b1 = match hex_nibble(bytes[6]) {
+            Some(v) => v,
+            None => return Err(format!("invalid hex digit in {label} '{s}'")),
+        };
+        Ok(((r0 << 4) | r1, (g0 << 4) | g1, (b0 << 4) | b1))
+    } else {
+        Err(format!(
+            "invalid {label} '{s}': expected #RRGGBB or #RGB"
+        ))
+    }
+}
+
+fn parse_u8_channel(s: &str, raw: &str, label: &str) -> Result<u8, String> {
+    let trimmed = trim_ascii_ws(s);
+    if !is_ascii_digits(trimmed) {
+        return Err(format!(
+            "invalid {label} '{raw}': channel '{trimmed}' must be an integer in 0..=255"
+        ));
+    }
+    match trimmed.parse::<usize>() {
+        Ok(v) if v <= 255 => Ok(v as u8),
+        _ => Err(format!(
+            "invalid {label} '{raw}': channel '{trimmed}' out of range 0..=255"
+        )),
+    }
+}
+
+fn split_csv_parts<'a>(s: &'a str) -> Vec<&'a str> {
+    let mut out: Vec<&'a str> = Vec::new();
+    let mut rest = s;
+    loop {
+        match rest.split_once(',') {
+            Some((head, tail)) => {
+                out.push(head);
+                rest = tail;
+            }
+            None => {
+                out.push(rest);
+                return out;
+            }
+        }
+    }
+}
+
+pub fn parse_solid_color(s: &str, label: &str) -> Result<(u8, u8, u8), String> {
+    match s {
+        "dark" => Ok((24, 26, 32)),
+        "light" => Ok((242, 244, 248)),
+        "white" => Ok((255, 255, 255)),
+        "black" => Ok((0, 0, 0)),
+        "gray" => Ok((128, 128, 128)),
+        "studio" => Err(format!(
+            "invalid {label} 'studio': 'studio' is a gradient preset and cannot be used as a solid color"
+        )),
+        _ => {
+            if s.starts_with('#') {
+                parse_hex_rgb(s, label)
+            } else if s.split_once(',').is_some() {
+                let parts = split_csv_parts(s);
+                if parts.len() != 3 {
+                    return Err(format!(
+                        "invalid {label} '{s}': expected 3 comma-separated R,G,B channels in 0..=255"
+                    ));
+                }
+                let r = parse_u8_channel(parts[0], s, label)?;
+                let g = parse_u8_channel(parts[1], s, label)?;
+                let b = parse_u8_channel(parts[2], s, label)?;
+                Ok((r, g, b))
+            } else {
+                Err(format!(
+                    "invalid {label} '{s}': expected #RRGGBB, #RGB, R,G,B, or preset (dark, light, white, black, gray)"
+                ))
+            }
+        }
+    }
+}
+
+pub fn parse_bg(s: &str) -> Result<BgSpec, String> {
+    if s == "studio" {
+        return Ok(BgSpec {
+            top_r: 43,
+            top_g: 49,
+            top_b: 61,
+            bottom_r: 18,
+            bottom_g: 21,
+            bottom_b: 27,
+        });
+    }
+    let (r, g, b) = match parse_solid_color(s, "--bg") {
+        Ok(c) => c,
+        Err(_) => {
+            return Err(format!(
+                "invalid --bg '{s}': expected #RRGGBB, #RGB, R,G,B, or preset (dark, light, white, black, gray, studio)"
+            ));
+        }
+    };
+    Ok(BgSpec {
+        top_r: r,
+        top_g: g,
+        top_b: b,
+        bottom_r: r,
+        bottom_g: g,
+        bottom_b: b,
+    })
+}
+
+pub fn parse_bg_gradient(s: &str) -> Result<BgSpec, String> {
+    let (top_s, bot_s) = match s.split_once(':') {
+        Some(pair) => pair,
+        None => {
+            return Err(format!(
+                "invalid --bg-gradient '{s}': expected <top>:<bottom>"
+            ));
+        }
+    };
+    if bot_s.split_once(':').is_some() {
+        return Err(format!(
+            "invalid --bg-gradient '{s}': expected exactly two colors separated by ':'"
+        ));
+    }
+    let top = parse_solid_color(top_s, "--bg-gradient top")?;
+    let bottom = parse_solid_color(bot_s, "--bg-gradient bottom")?;
+    Ok(BgSpec {
+        top_r: top.0,
+        top_g: top.1,
+        top_b: top.2,
+        bottom_r: bottom.0,
+        bottom_g: bottom.1,
+        bottom_b: bottom.2,
+    })
+}
+
+fn parse_csv_floats(s: &str, expected: usize, label: &str) -> Result<Vec<f32>, String> {
+    let parts = split_csv_parts(s);
+    if parts.len() != expected {
+        return Err(format!(
+            "invalid {label} '{s}': expected {expected} comma-separated finite floats"
+        ));
+    }
+    let mut out: Vec<f32> = Vec::with_capacity(expected);
+    let mut i: usize = 0;
+    while i < parts.len() {
+        let trimmed = trim_ascii_ws(parts[i]);
+        let v = parse_finite_f32(trimmed, label)?;
+        out.push(v);
+        i += 1;
+    }
+    Ok(out)
+}
+
+pub fn parse_vec2_str(s: &str, label: &str) -> Result<[f32; 2], String> {
+    let v = parse_csv_floats(s, 2, label)?;
+    Ok([v[0], v[1]])
+}
+
+pub fn parse_vec3_csv(s: &str, label: &str) -> Result<[f32; 3], String> {
+    let v = parse_csv_floats(s, 3, label)?;
+    Ok([v[0], v[1], v[2]])
+}
+
+pub fn parse_vec3_param(s: &str, label: &str) -> Result<[f32; 3], String> {
+    if s.starts_with('#') {
+        let (r, g, b) = parse_hex_rgb(s, label)?;
+        Ok([
+            (r as f32) / 255.0,
+            (g as f32) / 255.0,
+            (b as f32) / 255.0,
+        ])
+    } else {
+        parse_vec3_csv(s, label)
+    }
+}
+
+pub fn parse_vec4_str(s: &str, label: &str) -> Result<[f32; 4], String> {
+    let v = parse_csv_floats(s, 4, label)?;
+    Ok([v[0], v[1], v[2], v[3]])
+}
+
+pub fn parse_bool_str(s: &str, label: &str) -> Result<bool, String> {
+    match s {
+        "true" | "1" => Ok(true),
+        "false" | "0" => Ok(false),
+        _ => Err(format!(
+            "invalid {label} '{s}': expected true, false, 1, or 0"
+        )),
+    }
+}
+
+pub fn parse_param_arg(s: &str) -> Result<RawParam, String> {
+    let (key, val) = match s.split_once('=') {
+        Some(pair) => pair,
+        None => {
+            return Err(format!(
+                "invalid --param '{s}': expected key=value"
+            ));
+        }
+    };
+    if key.is_empty() {
+        return Err(format!(
+            "invalid --param '{s}': parameter name must not be empty"
+        ));
+    }
+    if val.is_empty() {
+        return Err(format!(
+            "invalid --param '{s}': parameter value must not be empty"
+        ));
+    }
+    Ok(RawParam {
+        key: String::from(key),
+        value: RawParamVal::Str(String::from(val)),
+    })
 }
 
 pub fn parse_size(s: &str) -> Result<(usize, usize), String> {
@@ -236,6 +614,11 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
     let mut out_path = String::from(DEFAULT_DIFF_OUT);
     let mut diff_json_path: Option<String> = None;
     let mut shader: Option<String> = None;
+    let mut bg: Option<BgSpec> = None;
+    let mut light_dir: Option<[f32; 3]> = None;
+    let mut ambient: Option<f32> = None;
+    let mut exposure: Option<f32> = None;
+    let mut params: Vec<RawParam> = Vec::new();
     let mut width: usize = DEFAULT_DIFF_WIDTH;
     let mut height: usize = DEFAULT_DIFF_HEIGHT;
     let mut up_axis: Option<UpAxis> = None;
@@ -281,6 +664,12 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 return Ok(CliAction::Help);
             }
+            "-V" | "--version" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Version);
+            }
             "-o" | "--out" => {
                 let val = take_value(args, &mut i, inline, flag)?;
                 if val.is_empty() {
@@ -301,6 +690,30 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
                     return Err(format!("value for {flag} must not be empty"));
                 }
                 shader = Some(String::from(val));
+            }
+            "--bg" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                bg = Some(parse_bg(val)?);
+            }
+            "--bg-gradient" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                bg = Some(parse_bg_gradient(val)?);
+            }
+            "--light-dir" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                light_dir = Some(parse_vec3_csv(val, "--light-dir")?);
+            }
+            "--ambient" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                ambient = Some(parse_finite_f32(val, "--ambient")?);
+            }
+            "--exposure" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                exposure = Some(parse_finite_f32(val, "--exposure")?);
+            }
+            "--param" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                params.push(parse_param_arg(val)?);
             }
             "--size" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -397,6 +810,11 @@ fn parse_diff_args(args: &[String]) -> Result<CliAction, String> {
         out_path,
         diff_json_path,
         shader,
+        bg,
+        light_dir,
+        ambient,
+        exposure,
+        params,
         width,
         height,
         up_axis,
@@ -420,6 +838,12 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
     let mut input: Option<String> = None;
     let mut out_path = String::from(DEFAULT_OUT);
     let mut shader: Option<String> = None;
+    let mut bg: Option<BgSpec> = None;
+    let mut light_dir: Option<[f32; 3]> = None;
+    let mut ambient: Option<f32> = None;
+    let mut exposure: Option<f32> = None;
+    let mut params: Vec<RawParam> = Vec::new();
+    let mut list_params = false;
     let mut width: usize = DEFAULT_WIDTH;
     let mut height: usize = DEFAULT_HEIGHT;
     let mut views = ViewMode::Single;
@@ -468,11 +892,23 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                 }
                 return Ok(CliAction::Help);
             }
+            "-V" | "--version" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                return Ok(CliAction::Version);
+            }
             "--list-presets" => {
                 if inline.is_some() {
                     return Err(format!("option {flag} does not accept a value"));
                 }
                 return Ok(CliAction::ListPresets);
+            }
+            "--list-params" => {
+                if inline.is_some() {
+                    return Err(format!("option {flag} does not accept a value"));
+                }
+                list_params = true;
             }
             "--batch" => {
                 let val = take_value(args, &mut i, inline, flag)?;
@@ -498,6 +934,36 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
                     return Err(format!("value for {flag} must not be empty"));
                 }
                 shader = Some(String::from(val));
+                saw_run_only_flag = true;
+            }
+            "--bg" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                bg = Some(parse_bg(val)?);
+                saw_run_only_flag = true;
+            }
+            "--bg-gradient" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                bg = Some(parse_bg_gradient(val)?);
+                saw_run_only_flag = true;
+            }
+            "--light-dir" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                light_dir = Some(parse_vec3_csv(val, "--light-dir")?);
+                saw_run_only_flag = true;
+            }
+            "--ambient" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                ambient = Some(parse_finite_f32(val, "--ambient")?);
+                saw_run_only_flag = true;
+            }
+            "--exposure" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                exposure = Some(parse_finite_f32(val, "--exposure")?);
+                saw_run_only_flag = true;
+            }
+            "--param" => {
+                let val = take_value(args, &mut i, inline, flag)?;
+                params.push(parse_param_arg(val)?);
                 saw_run_only_flag = true;
             }
             "--size" => {
@@ -616,6 +1082,20 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         i += 1;
     }
 
+    if list_params {
+        if batch_path.is_some() {
+            return Err(String::from(
+                "--list-params cannot be combined with --batch",
+            ));
+        }
+        if input.is_some() {
+            return Err(String::from(
+                "--list-params cannot be combined with a positional input mesh path",
+            ));
+        }
+        return Ok(CliAction::ListParams(shader));
+    }
+
     if let Some(manifest_path) = batch_path {
         if input.is_some() {
             return Err(String::from(
@@ -651,6 +1131,11 @@ pub fn parse_args(args: &[String]) -> Result<CliAction, String> {
         input: input_path,
         out_path,
         shader,
+        bg,
+        light_dir,
+        ambient,
+        exposure,
+        params,
         width,
         height,
         views,

@@ -3,7 +3,8 @@
 use std::io::Write;
 
 use crate::args::{
-    self, BatchOptions, CliOptions, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_WIDTH, ViewMode,
+    self, BatchOptions, BgSpec, CliOptions, DEFAULT_HEIGHT, DEFAULT_OUT, DEFAULT_WIDTH, RawParam,
+    RawParamVal, ViewMode,
 };
 use crate::execute_render_job;
 use crate::gate::{GateRule, parse_gate_rules};
@@ -33,6 +34,11 @@ pub(crate) struct BatchJobError {
 struct BatchDefaults {
     out: Option<String>,
     shader: Option<String>,
+    bg: Option<BgSpec>,
+    light_dir: Option<[f32; 3]>,
+    ambient: Option<f32>,
+    exposure: Option<f32>,
+    params: Vec<RawParam>,
     width: Option<usize>,
     height: Option<usize>,
     views: Option<ViewMode>,
@@ -54,6 +60,11 @@ impl BatchDefaults {
         BatchDefaults {
             out: None,
             shader: None,
+            bg: None,
+            light_dir: None,
+            ambient: None,
+            exposure: None,
+            params: Vec::new(),
             width: None,
             height: None,
             views: None,
@@ -141,6 +152,510 @@ fn read_json_f32(doc: &JsonDoc, id: usize, field: &str) -> Result<f32, String> {
     }
 }
 
+fn read_json_light_dir(doc: &JsonDoc, id: usize, field: &str) -> Result<[f32; 3], String> {
+    let s = read_json_string(doc, id, field)?;
+    args::parse_vec3_csv(s.as_str(), field)
+}
+
+fn j_is_ws(b: u8) -> bool {
+    b == b' ' || b == b'\t' || b == b'\n' || b == b'\r'
+}
+
+fn j_skip_ws(src: &[u8], pos: &mut usize) {
+    while *pos < src.len() && j_is_ws(src[*pos]) {
+        *pos += 1;
+    }
+}
+
+fn j_hex_val(b: u8) -> Option<u32> {
+    if b >= b'0' && b <= b'9' {
+        Some((b - b'0') as u32)
+    } else if b >= b'a' && b <= b'f' {
+        Some((b - b'a' + 10) as u32)
+    } else if b >= b'A' && b <= b'F' {
+        Some((b - b'A' + 10) as u32)
+    } else {
+        None
+    }
+}
+
+fn j_parse_hex4(b0: u8, b1: u8, b2: u8, b3: u8) -> Option<u32> {
+    let h0 = j_hex_val(b0)?;
+    let h1 = j_hex_val(b1)?;
+    let h2 = j_hex_val(b2)?;
+    let h3 = j_hex_val(b3)?;
+    Some((h0 << 12) | (h1 << 8) | (h2 << 4) | h3)
+}
+
+fn j_parse_string(src: &[u8], pos: &mut usize, label: &str) -> Result<String, String> {
+    if *pos >= src.len() || src[*pos] != b'"' {
+        return Err(format!("expected JSON string for '{label}'"));
+    }
+    *pos += 1;
+    let mut out: Vec<u8> = Vec::new();
+    while *pos < src.len() {
+        let b = src[*pos];
+        if b == b'"' {
+            *pos += 1;
+            return match std::str::from_utf8(out.as_slice()) {
+                Ok(s) => Ok(String::from(s)),
+                Err(_) => Err(format!("field '{label}' is not valid UTF-8")),
+            };
+        } else if b == b'\\' {
+            *pos += 1;
+            if *pos >= src.len() {
+                return Err(format!("truncated escape in '{label}'"));
+            }
+            let esc = src[*pos];
+            *pos += 1;
+            if esc == b'"' || esc == b'\\' || esc == b'/' {
+                out.push(esc);
+            } else if esc == b'b' {
+                out.push(0x08);
+            } else if esc == b'f' {
+                out.push(0x0c);
+            } else if esc == b'n' {
+                out.push(b'\n');
+            } else if esc == b'r' {
+                out.push(b'\r');
+            } else if esc == b't' {
+                out.push(b'\t');
+            } else if esc == b'u' {
+                if src.len() - *pos < 4 {
+                    return Err(format!("truncated unicode escape in '{label}'"));
+                }
+                let cp = match j_parse_hex4(
+                    src[*pos],
+                    src[*pos + 1],
+                    src[*pos + 2],
+                    src[*pos + 3],
+                ) {
+                    Some(v) => v,
+                    None => return Err(format!("invalid unicode escape in '{label}'")),
+                };
+                if cp < 0x80 {
+                    out.push(cp as u8);
+                } else if cp < 0x800 {
+                    out.push((0xc0 | (cp >> 6)) as u8);
+                    out.push((0x80 | (cp & 0x3f)) as u8);
+                } else if cp >= 0xd800 && cp <= 0xdfff {
+                    return Err(format!("unsupported surrogate escape in '{label}'"));
+                } else {
+                    out.push((0xe0 | ((cp >> 12) & 0x0f)) as u8);
+                    out.push((0x80 | ((cp >> 6) & 0x3f)) as u8);
+                    out.push((0x80 | (cp & 0x3f)) as u8);
+                }
+                *pos += 4;
+            } else {
+                return Err(format!("invalid escape in '{label}'"));
+            }
+        } else {
+            out.push(b);
+            *pos += 1;
+        }
+    }
+    Err(format!("unterminated JSON string in '{label}'"))
+}
+
+fn j_skip_string(src: &[u8], pos: &mut usize) -> Result<(), String> {
+    if *pos >= src.len() || src[*pos] != b'"' {
+        return Err(String::from("invalid JSON string"));
+    }
+    *pos += 1;
+    while *pos < src.len() {
+        let b = src[*pos];
+        if b == b'"' {
+            *pos += 1;
+            return Ok(());
+        } else if b == b'\\' {
+            *pos += 1;
+            if *pos >= src.len() {
+                return Err(String::from("invalid JSON escape"));
+            }
+            if src[*pos] == b'u' {
+                if src.len() - *pos < 5 {
+                    return Err(String::from("invalid JSON unicode escape"));
+                }
+                *pos += 5;
+            } else {
+                *pos += 1;
+            }
+        } else {
+            *pos += 1;
+        }
+    }
+    Err(String::from("unterminated JSON string"))
+}
+
+fn j_parse_number(src: &[u8], pos: &mut usize, label: &str) -> Result<f64, String> {
+    let start = *pos;
+    if *pos < src.len() && src[*pos] == b'-' {
+        *pos += 1;
+    }
+    while *pos < src.len() && src[*pos] >= b'0' && src[*pos] <= b'9' {
+        *pos += 1;
+    }
+    if *pos < src.len() && src[*pos] == b'.' {
+        *pos += 1;
+        while *pos < src.len() && src[*pos] >= b'0' && src[*pos] <= b'9' {
+            *pos += 1;
+        }
+    }
+    if *pos < src.len() && (src[*pos] == b'e' || src[*pos] == b'E') {
+        *pos += 1;
+        if *pos < src.len() && (src[*pos] == b'+' || src[*pos] == b'-') {
+            *pos += 1;
+        }
+        while *pos < src.len() && src[*pos] >= b'0' && src[*pos] <= b'9' {
+            *pos += 1;
+        }
+    }
+    if *pos <= start || *pos > src.len() {
+        return Err(format!("invalid JSON number for '{label}'"));
+    }
+    let text = match std::str::from_utf8(&src[start..*pos]) {
+        Ok(s) => s,
+        Err(_) => return Err(format!("invalid UTF-8 in number for '{label}'")),
+    };
+    match text.parse::<f64>() {
+        Ok(v) if v.is_finite() => Ok(v),
+        _ => Err(format!("non-finite or invalid number for '{label}'")),
+    }
+}
+
+fn j_match_lit(src: &[u8], pos: &mut usize, lit: &[u8]) -> bool {
+    if *pos > src.len() || src.len() - *pos < lit.len() {
+        return false;
+    }
+    let mut i: usize = 0;
+    while i < lit.len() {
+        if src[*pos + i] != lit[i] {
+            return false;
+        }
+        i += 1;
+    }
+    *pos += lit.len();
+    true
+}
+
+fn j_skip_value(src: &[u8], pos: &mut usize) -> Result<(), String> {
+    let mut depth: usize = 0;
+    let mut stack: Vec<u8> = Vec::new();
+    loop {
+        j_skip_ws(src, pos);
+        if *pos >= src.len() {
+            return Err(String::from("unexpected end of JSON"));
+        }
+        let b = src[*pos];
+        if b == b'"' {
+            j_skip_string(src, pos)?;
+        } else if b == b'{' || b == b'[' {
+            depth += 1;
+            if depth > 64 {
+                return Err(String::from("JSON nesting too deep"));
+            }
+            stack.push(b);
+            *pos += 1;
+            j_skip_ws(src, pos);
+            if *pos < src.len() && ((b == b'{' && src[*pos] == b'}') || (b == b'[' && src[*pos] == b']')) {
+                stack.pop();
+                depth -= 1;
+                *pos += 1;
+            } else if b == b'{' {
+                j_skip_string(src, pos)?;
+                j_skip_ws(src, pos);
+                if *pos >= src.len() || src[*pos] != b':' {
+                    return Err(String::from("expected ':' in JSON object"));
+                }
+                *pos += 1;
+                continue;
+            } else {
+                continue;
+            }
+        } else if b == b't' {
+            if !j_match_lit(src, pos, b"true") {
+                return Err(String::from("invalid JSON literal"));
+            }
+        } else if b == b'f' {
+            if !j_match_lit(src, pos, b"false") {
+                return Err(String::from("invalid JSON literal"));
+            }
+        } else if b == b'n' {
+            if !j_match_lit(src, pos, b"null") {
+                return Err(String::from("invalid JSON literal"));
+            }
+        } else if b == b'-' || (b >= b'0' && b <= b'9') {
+            let _ = j_parse_number(src, pos, "value")?;
+        } else {
+            return Err(String::from("unexpected token in JSON"));
+        }
+
+        loop {
+            if stack.is_empty() {
+                return Ok(());
+            }
+            j_skip_ws(src, pos);
+            if *pos >= src.len() {
+                return Err(String::from("unexpected end of JSON container"));
+            }
+            let top = stack[stack.len() - 1];
+            let sep = src[*pos];
+            if sep == b',' {
+                *pos += 1;
+                j_skip_ws(src, pos);
+                if top == b'{' {
+                    j_skip_string(src, pos)?;
+                    j_skip_ws(src, pos);
+                    if *pos >= src.len() || src[*pos] != b':' {
+                        return Err(String::from("expected ':' in JSON object"));
+                    }
+                    *pos += 1;
+                }
+                break;
+            } else if (top == b'{' && sep == b'}') || (top == b'[' && sep == b']') {
+                stack.pop();
+                depth -= 1;
+                *pos += 1;
+            } else {
+                return Err(String::from("malformed JSON container"));
+            }
+        }
+    }
+}
+
+fn j_parse_params_object(src: &[u8], pos: &mut usize, prefix: &str) -> Result<Vec<RawParam>, String> {
+    j_skip_ws(src, pos);
+    if *pos >= src.len() || src[*pos] != b'{' {
+        return Err(format!("field '{prefix}' must be a JSON object"));
+    }
+    *pos += 1;
+    let mut out: Vec<RawParam> = Vec::new();
+    j_skip_ws(src, pos);
+    if *pos < src.len() && src[*pos] == b'}' {
+        *pos += 1;
+        return Ok(out);
+    }
+    loop {
+        j_skip_ws(src, pos);
+        let key = j_parse_string(src, pos, prefix)?;
+        if key.is_empty() {
+            return Err(format!("field '{prefix}' must not contain an empty key"));
+        }
+        j_skip_ws(src, pos);
+        if *pos >= src.len() || src[*pos] != b':' {
+            return Err(format!("expected ':' in '{prefix}'"));
+        }
+        *pos += 1;
+        j_skip_ws(src, pos);
+        if *pos >= src.len() {
+            return Err(format!("truncated value in '{prefix}.{key}'"));
+        }
+        let field_label = format!("{prefix}.{key}");
+        let b = src[*pos];
+        let val = if b == b'"' {
+            let s = j_parse_string(src, pos, field_label.as_str())?;
+            if s.is_empty() {
+                return Err(format!("field '{field_label}' must not be empty"));
+            }
+            RawParamVal::Str(s)
+        } else if b == b't' {
+            if !j_match_lit(src, pos, b"true") {
+                return Err(format!("invalid boolean in '{field_label}'"));
+            }
+            RawParamVal::Bool(true)
+        } else if b == b'f' {
+            if !j_match_lit(src, pos, b"false") {
+                return Err(format!("invalid boolean in '{field_label}'"));
+            }
+            RawParamVal::Bool(false)
+        } else if b == b'-' || (b >= b'0' && b <= b'9') {
+            RawParamVal::Num(j_parse_number(src, pos, field_label.as_str())?)
+        } else {
+            return Err(format!(
+                "field '{field_label}' must be a string, number, or boolean"
+            ));
+        };
+        out.push(RawParam { key, value: val });
+        j_skip_ws(src, pos);
+        if *pos >= src.len() {
+            return Err(format!("unterminated '{prefix}' object"));
+        }
+        if src[*pos] == b',' {
+            *pos += 1;
+        } else if src[*pos] == b'}' {
+            *pos += 1;
+            return Ok(out);
+        } else {
+            return Err(format!("expected ',' or '}}' in '{prefix}'"));
+        }
+    }
+}
+
+fn j_extract_obj_params(
+    src: &[u8],
+    pos: &mut usize,
+    prefix: &str,
+) -> Result<Option<Vec<RawParam>>, String> {
+    j_skip_ws(src, pos);
+    if *pos >= src.len() || src[*pos] != b'{' {
+        return Ok(None);
+    }
+    *pos += 1;
+    let mut found: Option<Vec<RawParam>> = None;
+    let mut err: Option<String> = None;
+    j_skip_ws(src, pos);
+    if *pos < src.len() && src[*pos] == b'}' {
+        *pos += 1;
+        return Ok(None);
+    }
+    loop {
+        j_skip_ws(src, pos);
+        let key = j_parse_string(src, pos, prefix)?;
+        j_skip_ws(src, pos);
+        if *pos >= src.len() || src[*pos] != b':' {
+            return Err(String::from("expected ':' in JSON object"));
+        }
+        *pos += 1;
+        j_skip_ws(src, pos);
+        if key.as_str() == "params" && found.is_none() && err.is_none() {
+            let mut val_pos = *pos;
+            j_skip_value(src, pos)?;
+            match j_parse_params_object(src, &mut val_pos, prefix) {
+                Ok(p) => found = Some(p),
+                Err(e) => err = Some(e),
+            }
+        } else {
+            j_skip_value(src, pos)?;
+        }
+        j_skip_ws(src, pos);
+        if *pos >= src.len() {
+            return Err(String::from("unterminated JSON object"));
+        }
+        if src[*pos] == b',' {
+            *pos += 1;
+        } else if src[*pos] == b'}' {
+            *pos += 1;
+            if let Some(e) = err {
+                return Err(e);
+            }
+            return Ok(found);
+        } else {
+            return Err(String::from("expected ',' or '}' in JSON object"));
+        }
+    }
+}
+
+fn j_extract_jobs_params(
+    src: &[u8],
+    pos: &mut usize,
+) -> Result<Vec<Result<Vec<RawParam>, String>>, String> {
+    j_skip_ws(src, pos);
+    if *pos >= src.len() || src[*pos] != b'[' {
+        return Ok(Vec::new());
+    }
+    *pos += 1;
+    let mut out: Vec<Result<Vec<RawParam>, String>> = Vec::new();
+    j_skip_ws(src, pos);
+    if *pos < src.len() && src[*pos] == b']' {
+        *pos += 1;
+        return Ok(out);
+    }
+    loop {
+        j_skip_ws(src, pos);
+        if *pos < src.len() && src[*pos] == b'{' {
+            let mut sub_pos = *pos;
+            j_skip_value(src, pos)?;
+            match j_extract_obj_params(src, &mut sub_pos, "params") {
+                Ok(Some(p)) => out.push(Ok(p)),
+                Ok(None) => out.push(Ok(Vec::new())),
+                Err(e) => out.push(Err(e)),
+            }
+        } else {
+            j_skip_value(src, pos)?;
+            out.push(Ok(Vec::new()));
+        }
+        j_skip_ws(src, pos);
+        if *pos >= src.len() {
+            return Err(String::from("unterminated jobs array"));
+        }
+        if src[*pos] == b',' {
+            *pos += 1;
+        } else if src[*pos] == b']' {
+            *pos += 1;
+            return Ok(out);
+        } else {
+            return Err(String::from("expected ',' or ']' in jobs array"));
+        }
+    }
+}
+
+/// Extracts `defaults.params` and per-job `params` from a validated batch manifest.
+fn extract_manifest_params(
+    bytes: &[u8],
+) -> Result<(Vec<RawParam>, Vec<Result<Vec<RawParam>, String>>), String> {
+    let mut pos: usize = 0;
+    j_skip_ws(bytes, &mut pos);
+    if pos >= bytes.len() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    if bytes[pos] == b'[' {
+        let jobs = j_extract_jobs_params(bytes, &mut pos)?;
+        return Ok((Vec::new(), jobs));
+    }
+    if bytes[pos] != b'{' {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    pos += 1;
+    let mut defaults_params: Vec<RawParam> = Vec::new();
+    let mut saw_defaults = false;
+    let mut jobs_params: Vec<Result<Vec<RawParam>, String>> = Vec::new();
+    let mut saw_jobs = false;
+    j_skip_ws(bytes, &mut pos);
+    if pos < bytes.len() && bytes[pos] == b'}' {
+        return Ok((defaults_params, jobs_params));
+    }
+    loop {
+        j_skip_ws(bytes, &mut pos);
+        let key = j_parse_string(bytes, &mut pos, "manifest")?;
+        j_skip_ws(bytes, &mut pos);
+        if pos >= bytes.len() || bytes[pos] != b':' {
+            return Err(String::from("expected ':' in manifest object"));
+        }
+        pos += 1;
+        j_skip_ws(bytes, &mut pos);
+        if key.as_str() == "defaults" && !saw_defaults {
+            saw_defaults = true;
+            if pos < bytes.len() && bytes[pos] == b'{' {
+                if let Some(p) = j_extract_obj_params(bytes, &mut pos, "defaults.params")? {
+                    defaults_params = p;
+                }
+            } else {
+                j_skip_value(bytes, &mut pos)?;
+            }
+        } else if key.as_str() == "jobs" && !saw_jobs {
+            saw_jobs = true;
+            if pos < bytes.len() && bytes[pos] == b'[' {
+                jobs_params = j_extract_jobs_params(bytes, &mut pos)?;
+            } else {
+                j_skip_value(bytes, &mut pos)?;
+            }
+        } else {
+            j_skip_value(bytes, &mut pos)?;
+        }
+        j_skip_ws(bytes, &mut pos);
+        if pos >= bytes.len() {
+            return Err(String::from("unterminated manifest object"));
+        }
+        if bytes[pos] == b',' {
+            pos += 1;
+        } else if bytes[pos] == b'}' {
+            return Ok((defaults_params, jobs_params));
+        } else {
+            return Err(String::from("expected ',' or '}' in manifest object"));
+        }
+    }
+}
+
 fn read_json_fail_on(doc: &JsonDoc, id: usize) -> Result<Vec<GateRule>, String> {
     match doc.val(id) {
         Some(JsonVal::Str(_, _)) => {
@@ -192,6 +707,30 @@ fn parse_defaults_object(doc: &JsonDoc, obj_id: usize) -> Result<BatchDefaults, 
             return Err(String::from("field 'defaults.shader' must not be empty"));
         }
         d.shader = Some(s);
+    }
+    let has_bg = doc.obj_get(obj_id, b"bg");
+    let has_bg_grad = doc.obj_get(obj_id, b"bg_gradient");
+    if has_bg.is_some() && has_bg_grad.is_some() {
+        return Err(String::from(
+            "fields 'defaults.bg' and 'defaults.bg_gradient' cannot both be set",
+        ));
+    }
+    if let Some(v) = has_bg {
+        let s = read_json_string(doc, v, "defaults.bg")?;
+        d.bg = Some(args::parse_bg(s.as_str())?);
+    }
+    if let Some(v) = has_bg_grad {
+        let s = read_json_string(doc, v, "defaults.bg_gradient")?;
+        d.bg = Some(args::parse_bg_gradient(s.as_str())?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"light_dir") {
+        d.light_dir = Some(read_json_light_dir(doc, v, "defaults.light_dir")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"ambient") {
+        d.ambient = Some(read_json_f32(doc, v, "defaults.ambient")?);
+    }
+    if let Some(v) = doc.obj_get(obj_id, b"exposure") {
+        d.exposure = Some(read_json_f32(doc, v, "defaults.exposure")?);
     }
     if let Some(v) = doc.obj_get(obj_id, b"size") {
         let s = read_json_string(doc, v, "defaults.size")?;
@@ -278,6 +817,7 @@ fn parse_job_object(
     doc: &JsonDoc,
     obj_id: usize,
     defaults: &BatchDefaults,
+    job_params: &Result<Vec<RawParam>, String>,
 ) -> Result<ParsedBatchJob, BatchJobError> {
     match doc.val(obj_id) {
         Some(JsonVal::Obj(_, _)) => {}
@@ -345,6 +885,74 @@ fn parse_job_object(
             Err(e) => return job_err(id, Some(input), Some(out_path), e),
         },
         None => clone_opt_string(&defaults.shader),
+    };
+
+    let has_bg = doc.obj_get(obj_id, b"bg");
+    let has_bg_grad = doc.obj_get(obj_id, b"bg_gradient");
+    if has_bg.is_some() && has_bg_grad.is_some() {
+        return job_err(
+            id,
+            Some(input),
+            Some(out_path),
+            String::from("fields 'bg' and 'bg_gradient' cannot both be set"),
+        );
+    }
+    let bg = if let Some(v) = has_bg {
+        let s = match read_json_string(doc, v, "bg") {
+            Ok(s) => s,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        };
+        match args::parse_bg(s.as_str()) {
+            Ok(b) => Some(b),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        }
+    } else if let Some(v) = has_bg_grad {
+        let s = match read_json_string(doc, v, "bg_gradient") {
+            Ok(s) => s,
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        };
+        match args::parse_bg_gradient(s.as_str()) {
+            Ok(b) => Some(b),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        }
+    } else {
+        defaults.bg
+    };
+
+    let light_dir = match doc.obj_get(obj_id, b"light_dir") {
+        Some(v) => match read_json_light_dir(doc, v, "light_dir") {
+            Ok(d) => Some(d),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.light_dir,
+    };
+
+    let ambient = match doc.obj_get(obj_id, b"ambient") {
+        Some(v) => match read_json_f32(doc, v, "ambient") {
+            Ok(a) => Some(a),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.ambient,
+    };
+
+    let exposure = match doc.obj_get(obj_id, b"exposure") {
+        Some(v) => match read_json_f32(doc, v, "exposure") {
+            Ok(x) => Some(x),
+            Err(e) => return job_err(id, Some(input), Some(out_path), e),
+        },
+        None => defaults.exposure,
+    };
+
+    let params = match job_params {
+        Ok(jp) => args::merge_raw_params(defaults.params.as_slice(), jp.as_slice()),
+        Err(e) => {
+            return job_err(
+                id,
+                Some(input),
+                Some(out_path),
+                String::from(e.as_str()),
+            );
+        }
     };
 
     let (width, height) = match doc.obj_get(obj_id, b"size") {
@@ -522,6 +1130,11 @@ fn parse_job_object(
             input,
             out_path,
             shader,
+            bg,
+            light_dir,
+            ambient,
+            exposure,
+            params,
             width,
             height,
             views,
@@ -559,7 +1172,7 @@ pub(crate) fn parse_manifest(
         Err(e) => return Err(String::from(parse_error_label(e))),
     };
 
-    let (defaults, jobs_id) = match doc.val(doc.root) {
+    let (mut defaults, jobs_id) = match doc.val(doc.root) {
         Some(JsonVal::Arr(_, _)) => (BatchDefaults::empty(), doc.root),
         Some(JsonVal::Obj(_, _)) => {
             let defaults = match doc.obj_get(doc.root, b"defaults") {
@@ -582,12 +1195,21 @@ pub(crate) fn parse_manifest(
         }
     };
 
+    let (defaults_params, jobs_params) = extract_manifest_params(bytes)?;
+    defaults.params = defaults_params;
+
     let count = doc.arr_len(jobs_id);
+    let empty_params: Result<Vec<RawParam>, String> = Ok(Vec::new());
     let mut out: Vec<Result<ParsedBatchJob, BatchJobError>> = Vec::with_capacity(count);
     let mut i: usize = 0;
     while i < count {
+        let jp = if i < jobs_params.len() {
+            &jobs_params[i]
+        } else {
+            &empty_params
+        };
         match doc.arr_get(jobs_id, i) {
-            Some(job_id) => out.push(parse_job_object(&doc, job_id, &defaults)),
+            Some(job_id) => out.push(parse_job_object(&doc, job_id, &defaults, jp)),
             None => out.push(job_err(
                 None,
                 None,

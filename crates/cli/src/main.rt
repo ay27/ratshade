@@ -13,12 +13,12 @@ mod tests;
 
 use std::io::Write;
 
-use args::{CliAction, CliOptions, DiffOptions};
+use args::{BgSpec, CliAction, CliOptions, DiffOptions, RawParam, RawParamVal};
 use batch::BatchOutcome;
 use mesh_io::{Mesh, MeshStats, ParseError, Vec3};
 use png_out::EncodeError;
 use rasterizer::RenderConfig;
-use shader_dsl::{CompileError, Program};
+use shader_dsl::{CompileError, ParamBinding, ParamSpec, Program, Ty, Value};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MeshFormat {
@@ -209,6 +209,279 @@ fn compile_error_msg(err: CompileError) -> &'static str {
         CompileError::LexError => "shader lexical error",
         CompileError::ParseError => "shader parse error",
         CompileError::TypeError => "shader type error",
+        CompileError::ParamError => "shader parameter error",
+    }
+}
+
+pub(crate) fn ty_name(ty: Ty) -> &'static str {
+    match ty {
+        Ty::F32 => "f32",
+        Ty::Vec2 => "vec2",
+        Ty::Vec3 => "vec3",
+        Ty::Vec4 => "vec4",
+        Ty::Bool => "bool",
+    }
+}
+
+fn format_available_params(specs: &[ParamSpec]) -> String {
+    if specs.is_empty() {
+        return String::from("none");
+    }
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < specs.len() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(specs[i].name.as_str());
+        out.push_str(" (");
+        out.push_str(ty_name(specs[i].ty));
+        out.push(')');
+        i += 1;
+    }
+    out
+}
+
+fn find_param_spec_idx(specs: &[ParamSpec], name: &str) -> Option<usize> {
+    let mut i: usize = 0;
+    while i < specs.len() {
+        if specs[i].name.as_str() == name {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn has_explicit_param(params: &[RawParam], name: &str) -> bool {
+    let mut i: usize = 0;
+    while i < params.len() {
+        if params[i].key.as_str() == name {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn parse_typed_param_value(
+    shader_name: &str,
+    key: &str,
+    ty: Ty,
+    raw: &RawParamVal,
+    specs: &[ParamSpec],
+) -> Result<Value, String> {
+    let label = format!("--param {key}");
+    match ty {
+        Ty::F32 => match raw {
+            RawParamVal::Str(s) => match args::parse_finite_f32(s.as_str(), label.as_str()) {
+                Ok(v) => Ok(Value::Float(v)),
+                Err(e) => Err(format!(
+                    "{e} for shader '{shader_name}'; expected f32; available params: {}",
+                    format_available_params(specs)
+                )),
+            },
+            RawParamVal::Num(n) => {
+                let f = *n as f32;
+                if n.is_finite() && f.is_finite() {
+                    Ok(Value::Float(f))
+                } else {
+                    Err(format!(
+                        "non-finite value for parameter '{key}' on shader '{shader_name}'; expected f32; available params: {}",
+                        format_available_params(specs)
+                    ))
+                }
+            }
+            RawParamVal::Bool(_) => Err(format!(
+                "type mismatch for parameter '{key}' on shader '{shader_name}': expected f32, got bool; available params: {}",
+                format_available_params(specs)
+            )),
+        },
+        Ty::Vec2 => match raw {
+            RawParamVal::Str(s) => match args::parse_vec2_str(s.as_str(), label.as_str()) {
+                Ok(v) => Ok(Value::Vec2(v[0], v[1])),
+                Err(e) => Err(format!(
+                    "{e} for shader '{shader_name}'; expected vec2 (x,y); available params: {}",
+                    format_available_params(specs)
+                )),
+            },
+            _ => Err(format!(
+                "type mismatch for parameter '{key}' on shader '{shader_name}': expected vec2 (x,y); available params: {}",
+                format_available_params(specs)
+            )),
+        },
+        Ty::Vec3 => match raw {
+            RawParamVal::Str(s) => match args::parse_vec3_param(s.as_str(), label.as_str()) {
+                Ok(v) => Ok(Value::Vec3(v[0], v[1], v[2])),
+                Err(e) => Err(format!(
+                    "{e} for shader '{shader_name}'; expected vec3 (x,y,z or #RRGGBB/#RGB); available params: {}",
+                    format_available_params(specs)
+                )),
+            },
+            _ => Err(format!(
+                "type mismatch for parameter '{key}' on shader '{shader_name}': expected vec3 (x,y,z or #RRGGBB/#RGB); available params: {}",
+                format_available_params(specs)
+            )),
+        },
+        Ty::Vec4 => match raw {
+            RawParamVal::Str(s) => match args::parse_vec4_str(s.as_str(), label.as_str()) {
+                Ok(v) => Ok(Value::Vec4(v[0], v[1], v[2], v[3])),
+                Err(e) => Err(format!(
+                    "{e} for shader '{shader_name}'; expected vec4 (x,y,z,w); available params: {}",
+                    format_available_params(specs)
+                )),
+            },
+            _ => Err(format!(
+                "type mismatch for parameter '{key}' on shader '{shader_name}': expected vec4 (x,y,z,w); available params: {}",
+                format_available_params(specs)
+            )),
+        },
+        Ty::Bool => match raw {
+            RawParamVal::Bool(b) => Ok(Value::Bool(*b)),
+            RawParamVal::Str(s) => match args::parse_bool_str(s.as_str(), label.as_str()) {
+                Ok(b) => Ok(Value::Bool(b)),
+                Err(e) => Err(format!(
+                    "{e} for shader '{shader_name}'; available params: {}",
+                    format_available_params(specs)
+                )),
+            },
+            RawParamVal::Num(n) => {
+                if *n == 1.0 {
+                    Ok(Value::Bool(true))
+                } else if *n == 0.0 {
+                    Ok(Value::Bool(false))
+                } else {
+                    Err(format!(
+                        "type mismatch for parameter '{key}' on shader '{shader_name}': expected bool (true, false, 1, or 0); available params: {}",
+                        format_available_params(specs)
+                    ))
+                }
+            }
+        },
+    }
+}
+
+fn push_shortcut_binding(
+    bindings: &mut Vec<ParamBinding>,
+    shader_name: &str,
+    specs: &[ParamSpec],
+    raw_params: &[RawParam],
+    flag: &str,
+    param_name: &str,
+    expected_ty: Ty,
+    val: Value,
+) -> Result<(), String> {
+    let idx = match find_param_spec_idx(specs, param_name) {
+        Some(i) => i,
+        None => {
+            return Err(format!(
+                "shader '{shader_name}' does not declare parameter '{param_name}' for {flag}; available params: {}",
+                format_available_params(specs)
+            ));
+        }
+    };
+    if specs[idx].ty != expected_ty {
+        return Err(format!(
+            "shader '{shader_name}' parameter '{param_name}' has type {}, expected {} for {flag}; available params: {}",
+            ty_name(specs[idx].ty),
+            ty_name(expected_ty),
+            format_available_params(specs)
+        ));
+    }
+    if !has_explicit_param(raw_params, param_name) {
+        bindings.push(ParamBinding {
+            name: String::from(param_name),
+            value: val,
+        });
+    }
+    Ok(())
+}
+
+/// Resolves lighting shortcuts and explicit `--param` values against a shader's declared params.
+/// Explicit `--param` values take precedence over lighting shortcuts.
+pub(crate) fn resolve_param_bindings(
+    shader_name: &str,
+    specs: &[ParamSpec],
+    light_dir: Option<[f32; 3]>,
+    ambient: Option<f32>,
+    exposure: Option<f32>,
+    raw_params: &[RawParam],
+) -> Result<Vec<ParamBinding>, String> {
+    let mut bindings: Vec<ParamBinding> = Vec::new();
+    if let Some(d) = light_dir {
+        push_shortcut_binding(
+            &mut bindings,
+            shader_name,
+            specs,
+            raw_params,
+            "--light-dir",
+            "key_dir",
+            Ty::Vec3,
+            Value::Vec3(d[0], d[1], d[2]),
+        )?;
+    }
+    if let Some(a) = ambient {
+        push_shortcut_binding(
+            &mut bindings,
+            shader_name,
+            specs,
+            raw_params,
+            "--ambient",
+            "ambient",
+            Ty::F32,
+            Value::Float(a),
+        )?;
+    }
+    if let Some(e) = exposure {
+        push_shortcut_binding(
+            &mut bindings,
+            shader_name,
+            specs,
+            raw_params,
+            "--exposure",
+            "exposure",
+            Ty::F32,
+            Value::Float(e),
+        )?;
+    }
+    let mut i: usize = 0;
+    while i < raw_params.len() {
+        let rp = &raw_params[i];
+        let idx = match find_param_spec_idx(specs, rp.key.as_str()) {
+            Some(j) => j,
+            None => {
+                return Err(format!(
+                    "unknown parameter '{}' for shader '{shader_name}'; available params: {}",
+                    rp.key,
+                    format_available_params(specs)
+                ));
+            }
+        };
+        let value = parse_typed_param_value(
+            shader_name,
+            rp.key.as_str(),
+            specs[idx].ty,
+            &rp.value,
+            specs,
+        )?;
+        bindings.push(ParamBinding {
+            name: String::from(rp.key.as_str()),
+            value,
+        });
+        i += 1;
+    }
+    Ok(bindings)
+}
+
+fn apply_bg(config: &mut RenderConfig, bg: Option<BgSpec>) {
+    if let Some(b) = bg {
+        if b.is_solid() {
+            config.set_solid_bg(b.top_r, b.top_g, b.top_b);
+        } else {
+            config.set_gradient_bg(
+                b.top_r, b.top_g, b.top_b, b.bottom_r, b.bottom_g, b.bottom_b,
+            );
+        }
     }
 }
 
@@ -261,7 +534,13 @@ fn parse_mesh(
     }
 }
 
-fn load_shader_program(shader_name: &str) -> Result<Program, String> {
+fn load_shader_program(
+    shader_name: &str,
+    light_dir: Option<[f32; 3]>,
+    ambient: Option<f32>,
+    exposure: Option<f32>,
+    raw_params: &[RawParam],
+) -> Result<Program, String> {
     let owned_shader: Vec<u8>;
     let shader_src: &[u8] = match presets::lookup_preset(shader_name) {
         Some(preset) => preset,
@@ -273,10 +552,57 @@ fn load_shader_program(shader_name: &str) -> Result<Program, String> {
             owned_shader.as_slice()
         }
     };
-    match shader_dsl::parse_and_compile(shader_src) {
+    let has_overrides = light_dir.is_some()
+        || ambient.is_some()
+        || exposure.is_some()
+        || !raw_params.is_empty();
+    let result = if !has_overrides {
+        shader_dsl::parse_and_compile(shader_src)
+    } else {
+        let specs = match shader_dsl::inspect_params(shader_src) {
+            Ok(s) => s,
+            Err(err) => {
+                return Err(format!(
+                    "failed to inspect shader '{shader_name}': {}",
+                    compile_error_msg(err)
+                ));
+            }
+        };
+        let bindings = resolve_param_bindings(
+            shader_name,
+            specs.as_slice(),
+            light_dir,
+            ambient,
+            exposure,
+            raw_params,
+        )?;
+        shader_dsl::parse_and_compile_with_params(shader_src, bindings.as_slice())
+    };
+    match result {
         Ok(p) => Ok(p),
         Err(err) => Err(format!(
             "failed to compile shader '{shader_name}': {}",
+            compile_error_msg(err)
+        )),
+    }
+}
+
+pub(crate) fn list_shader_params(shader_name: &str) -> Result<Vec<ParamSpec>, String> {
+    let owned_shader: Vec<u8>;
+    let shader_src: &[u8] = match presets::lookup_preset(shader_name) {
+        Some(preset) => preset,
+        None => {
+            owned_shader = match std::fs::read(shader_name) {
+                Ok(b) => b,
+                Err(e) => return Err(format!("failed to read shader '{shader_name}': {e}")),
+            };
+            owned_shader.as_slice()
+        }
+    };
+    match shader_dsl::inspect_params(shader_src) {
+        Ok(s) => Ok(s),
+        Err(err) => Err(format!(
+            "failed to inspect shader '{shader_name}': {}",
             compile_error_msg(err)
         )),
     }
@@ -439,9 +765,16 @@ pub(crate) fn execute_render_job(
                 }
             }
         };
-        let program = load_shader_program(shader_name)?;
+        let program = load_shader_program(
+            shader_name,
+            opts.light_dir,
+            opts.ambient,
+            opts.exposure,
+            opts.params.as_slice(),
+        )?;
 
         let mut config = RenderConfig::default_single(opts.width, opts.height);
+        apply_bg(&mut config, opts.bg);
         config.layout = opts.views.to_layout();
         config.up_axis = match opts.up_axis {
             Some(u) => u,
@@ -601,12 +934,19 @@ fn run_diff(opts: &DiffOptions) -> ExitOutcome {
             }
         }
     };
-    let program = match load_shader_program(shader_name) {
+    let program = match load_shader_program(
+        shader_name,
+        opts.light_dir,
+        opts.ambient,
+        opts.exposure,
+        opts.params.as_slice(),
+    ) {
         Ok(p) => p,
         Err(msg) => return ExitOutcome::Err(msg),
     };
 
     let mut config = RenderConfig::default_single(opts.width, opts.height);
+    apply_bg(&mut config, opts.bg);
     config.up_axis = match opts.up_axis {
         Some(u) => u,
         None => {
@@ -683,6 +1023,10 @@ fn run(raw_args: &[String]) -> ExitOutcome {
             print!("{}", args::help_text());
             ExitOutcome::Ok
         }
+        CliAction::Version => {
+            println!("{}", args::VERSION_STR);
+            ExitOutcome::Ok
+        }
         CliAction::ListPresets => {
             let mut i: usize = 0;
             while i < presets::PRESET_NAMES.len() {
@@ -690,6 +1034,23 @@ fn run(raw_args: &[String]) -> ExitOutcome {
                 i += 1;
             }
             ExitOutcome::Ok
+        }
+        CliAction::ListParams(shader) => {
+            let name = match shader {
+                Some(ref s) => s.as_str(),
+                None => args::DEFAULT_SHADER,
+            };
+            match list_shader_params(name) {
+                Ok(specs) => {
+                    let mut i: usize = 0;
+                    while i < specs.len() {
+                        println!("{}\t{}", specs[i].name, ty_name(specs[i].ty));
+                        i += 1;
+                    }
+                    ExitOutcome::Ok
+                }
+                Err(msg) => ExitOutcome::Err(msg),
+            }
         }
         CliAction::Run(opts) => run_single(&opts),
         CliAction::Diff(opts) => run_diff(&opts),
