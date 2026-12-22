@@ -53,14 +53,21 @@
   - Zero-dependency pure Python 3 stdio MCP server ([`integrations/mcp/README.md`](../integrations/mcp/README.md)) exposing `ratshade_render`, `ratshade_inspect`, `ratshade_diff`, and `ratshade_batch`, plus standalone Agent Skill ([`integrations/skill/SKILL.md`](../integrations/skill/SKILL.md)) and live test suite `integrations/mcp/test_mcp.py`.
 - **Verification**: All 7 crates `proved = True`, 73/73 unit tests + 8/8 live MCP tests passing, `ratshade_o3` = `1,263,120` B (1.20 MiB) static-PIE ELF with zero `DT_NEEDED`.
 
+### v0.6 (Completed locally, verified) — AnTT Formal Verification Showcase & Standalone Rattle Crates
+- **Formal AnTT proof of `shader_dsl` AST≡VM equivalence (`crates/shader_dsl`)**:
+  - Added `Instr::ToBool(dst, src)` for exact `&&`/`||` boolean normalization independent of expression typing.
+  - Strengthened `valid_typed_ast` with strict topological DAG ordering (`child < idx`) and proved `#[total]` on `eval_node`, `eval_ast`, `compile_into`, `compile`, `eval_vm`, and `eval_ast_vm_equiv`.
+  - Tied all pure helpers in `src/types.rt` to deterministic AnTT twins (`specs/Primitives.antt`) using `RattleIeee`, `F64.Plain`, and `Power.powf`, and proved compositional `ExecSegment` compiler correctness (`proofs/Equiv.antt`) establishing `denote_vm (compile ast) ctx ≡ denote_ast ast ctx` for every `valid_typed_ast` and `FragCtx` with zero axioms.
+- **Total mesh statistics & diagnostics (`crates/mesh_io`)**:
+  - Replaced `sort_unstable_by` in `compute_stats` and `compute_diagnostics` with `#[total]` iterative bottom-up merge sorts (`sort_edges`, `sort_dir_edges`), marked all 19 functions in `stats.rt` as `#[total]`, added termination measures in `proofs/Invariants.antt`, and added boundary-size regression tests (`0, 1, 2, 3, 7, 8, 9, 1000`).
+- **Standalone crate documentation & reproducible benchmarks**:
+  - Added standalone READMEs with API references, explicit limits, AnTT guarantees, and measured benchmarks for [`crates/zstd_dec`](../crates/zstd_dec/README.md) (up to **1,446.3 MiB/s**), [`crates/img_dec`](../crates/img_dec/README.md) (up to **954.8 MiB/s** BMP / **264.1 MiB/s** real PNG / **55.5 MiB/s** `SOF0` JPEG / **29.4 MiB/s** `SOF2` JPEG), and [`crates/png_out`](../crates/png_out/README.md) (**31.8–37.0 MiB/s** compressed, **22.3 MiB/s** stored fallback).
+  - Added proved static O3 benchmark binary `//bench:crate_bench` (`426,048` B, zero `DT_NEEDED`) and Python 3 stdlib runner `bench/bench_crates.py`.
+- **Verification**: All 7 crates + `crate_bench` `proved = True` (0 axioms, 0 `unproved`, 0 `proved = False`), 77/77 unit tests + 8/8 live MCP tests passing, `ratshade_o3` = `1,258,552` B (1.20 MiB) static-PIE ELF with zero `DT_NEEDED`.
+
 ---
 
 ## Planned Milestones
-
-### v0.6 — AnTT Formal Verification Showcase & Standalone Rattle Crates
-- Formal AnTT proof of `shader_dsl` AST≡VM equivalence (`eval_vm (compile e) ctx ≡ eval_ast e ctx`).
-- Prove `#[total]` on `mesh_io::compute_stats` (replacing `sort_unstable_by` with iterative bottom-up merge sort).
-- Standalone crate documentation and benchmarks for `zstd_dec`, `img_dec`, and `png_out`.
 
 ### v1.0 — Multi-Platform & Shader DSL v0.2
 - `aarch64-linux` and Apple Silicon macOS release binaries (tracking upstream Rattle targets) plus an install script.
