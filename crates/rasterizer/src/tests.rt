@@ -646,9 +646,7 @@ fn alpha_blend_over_opaque_blends_linearly() {
         far: 20.0,
     };
     let mut cfg = RenderConfig::default_single(64, 64);
-    cfg.bg_r = 0;
-    cfg.bg_g = 0;
-    cfg.bg_b = 0;
+    cfg.set_solid_bg(0, 0, 0);
 
     let mut positions: Vec<Vec3> = Vec::new();
     push_quad_verts(&mut positions, -0.5); // opaque green back
@@ -689,9 +687,7 @@ fn alpha_blend_depth_sort_is_order_independent() {
         far: 20.0,
     };
     let mut cfg = RenderConfig::default_single(64, 64);
-    cfg.bg_r = 0;
-    cfg.bg_g = 0;
-    cfg.bg_b = 0;
+    cfg.set_solid_bg(0, 0, 0);
 
     let mut pos_fb: Vec<Vec3> = Vec::new();
     push_quad_verts(&mut pos_fb, 0.0); // near red
@@ -754,9 +750,7 @@ fn alpha_blend_does_not_write_depth() {
         far: 20.0,
     };
     let mut cfg = RenderConfig::default_single(64, 64);
-    cfg.bg_r = 0;
-    cfg.bg_g = 0;
-    cfg.bg_b = 0;
+    cfg.set_solid_bg(0, 0, 0);
 
     // Order intentionally puts translucent front quad FIRST, opaque green back quad
     // and translucent middle blue quad AFTER it. Neither behind it may be Z-culled.
@@ -832,9 +826,7 @@ fn ssao_darkens_concave_corner_and_preserves_background() {
     let prog = compile_shader(CONST_GRAY_RSL);
 
     let mut cfg_off = RenderConfig::default_single(64, 64);
-    cfg_off.bg_r = 10;
-    cfg_off.bg_g = 20;
-    cfg_off.bg_b = 30;
+    cfg_off.set_solid_bg(10, 20, 30);
     cfg_off.ssao_strength = 0.0;
 
     let mut cfg_on = cfg_off;
@@ -995,4 +987,224 @@ fn render_diff_shifted_mesh_detects_silhouette_depth_and_heatmap_colors() {
     }
     assert!(found_added);
     assert!(found_removed);
+}
+
+fn make_empty_mesh() -> Mesh {
+    Mesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: Vec::new(),
+        materials: Vec::new(),
+        textures: Vec::new(),
+    }
+}
+
+fn pixel_rgb(fb: &Framebuffer, x: usize, y: usize) -> (u8, u8, u8) {
+    let i_opt = y.checked_mul(fb.width).and_then(|r| r.checked_add(x)).and_then(|p| p.checked_mul(3));
+    if let Some(i) = i_opt {
+        if let Some(end) = i.checked_add(2) {
+            if end < fb.pixels.len() {
+                return (fb.pixels[i], fb.pixels[i + 1], fb.pixels[i + 2]);
+            }
+        }
+    }
+    panic!("pixel coordinate out of bounds");
+}
+
+#[test]
+fn backdrop_solid_parity_and_gradient_endpoints() {
+    let empty = make_empty_mesh();
+    let stats = compute_stats(&empty);
+    let prog = compile_shader(CONST_GRAY_RSL);
+
+    let def = RenderConfig::default_single(33, 65);
+    assert!(def.bg_r == 24 && def.bg_g == 26 && def.bg_b == 32);
+    assert!(def.bg_bottom_r == 24 && def.bg_bottom_g == 26 && def.bg_bottom_b == 32);
+
+    // Solid background helper matches identical-endpoint gradient byte-for-byte.
+    let mut cfg_solid = RenderConfig::default_single(33, 65);
+    cfg_solid.set_solid_bg(12, 34, 56);
+    cfg_solid.threads = 2;
+    let mut cfg_eq_grad = RenderConfig::default_single(33, 65);
+    cfg_eq_grad.set_gradient_bg(12, 34, 56, 12, 34, 56);
+    cfg_eq_grad.threads = 2;
+    let fb_solid = render(&empty, &stats, &prog, &cfg_solid);
+    let fb_eq_grad = render(&empty, &stats, &prog, &cfg_eq_grad);
+    assert!(fb_solid.pixels.len() == fb_eq_grad.pixels.len());
+    let mut i: usize = 0;
+    while i < fb_solid.pixels.len() {
+        assert!(fb_solid.pixels[i] == fb_eq_grad.pixels[i]);
+        i += 1;
+    }
+    assert!(pixel_rgb(&fb_solid, 0, 0) == (12, 34, 56));
+    assert!(pixel_rgb(&fb_solid, 16, 32) == (12, 34, 56));
+    assert!(pixel_rgb(&fb_solid, 32, 64) == (12, 34, 56));
+
+    // Vertical gradient endpoints, exact midpoint, monotonicity, SSAA=2, and MT parity.
+    let mut cfg_g1 = RenderConfig::default_single(33, 65);
+    cfg_g1.set_gradient_bg(20, 40, 200, 220, 120, 40);
+    let mut cfg_g2 = cfg_g1;
+    cfg_g2.threads = 2;
+    let mut cfg_g_ssaa = cfg_g1;
+    cfg_g_ssaa.ssaa = 2;
+    cfg_g_ssaa.threads = 2;
+
+    let fb_g1 = render(&empty, &stats, &prog, &cfg_g1);
+    let fb_g2 = render(&empty, &stats, &prog, &cfg_g2);
+    let fb_gs = render(&empty, &stats, &prog, &cfg_g_ssaa);
+    assert!(fb_g1.pixels.len() == 33 * 65 * 3);
+    assert!(fb_g2.pixels.len() == fb_g1.pixels.len());
+    assert!(fb_gs.pixels.len() == fb_g1.pixels.len());
+
+    let mut k: usize = 0;
+    while k < fb_g1.pixels.len() {
+        assert!(fb_g1.pixels[k] == fb_g2.pixels[k]);
+        assert!(fb_g1.pixels[k] == fb_gs.pixels[k]);
+        k += 1;
+    }
+
+    assert!(pixel_rgb(&fb_g1, 0, 0) == (20, 40, 200));
+    assert!(pixel_rgb(&fb_g1, 32, 0) == (20, 40, 200));
+    assert!(pixel_rgb(&fb_g1, 16, 32) == (120, 80, 120));
+    assert!(pixel_rgb(&fb_g1, 0, 64) == (220, 120, 40));
+    assert!(pixel_rgb(&fb_g1, 32, 64) == (220, 120, 40));
+
+    let mut prev = pixel_rgb(&fb_g1, 5, 0);
+    let mut y: usize = 1;
+    while y < 65 {
+        let cur = pixel_rgb(&fb_g1, 5, y);
+        assert!(cur.0 >= prev.0);
+        assert!(cur.1 >= prev.1);
+        assert!(cur.2 <= prev.2);
+        prev = cur;
+        y += 1;
+    }
+
+    // height == 1 fast-path returns the exact top color without division by zero.
+    let mut cfg_h1 = RenderConfig::default_single(8, 1);
+    cfg_h1.set_gradient_bg(20, 40, 200, 220, 120, 40);
+    let fb_h1 = render(&empty, &stats, &prog, &cfg_h1);
+    assert!(fb_h1.width == 8 && fb_h1.height == 1);
+    assert!(pixel_rgb(&fb_h1, 0, 0) == (20, 40, 200));
+    assert!(pixel_rgb(&fb_h1, 7, 0) == (20, 40, 200));
+}
+
+#[test]
+fn backdrop_gradient_four_view_per_quadrant_and_diff() {
+    let empty = make_empty_mesh();
+    let stats = compute_stats(&empty);
+    let prog = compile_shader(CONST_GRAY_RSL);
+
+    // 65x67 => mid_x = 32, mid_y = 33, top_h = 33 (0..33), bottom_h = 33 (34..67).
+    let mut cfg = RenderConfig::default_single(65, 67);
+    cfg.layout = ViewLayout::FourView;
+    cfg.threads = 2;
+    cfg.set_gradient_bg(10, 50, 210, 210, 150, 10);
+
+    let fb = render(&empty, &stats, &prog, &cfg);
+    assert!(fb.width == 65 && fb.height == 67);
+    assert!(fb.pixels.len() == 65 * 67 * 3);
+
+    // Top-left and top-right quadrants each span y = 0..32.
+    assert!(pixel_rgb(&fb, 2, 0) == (10, 50, 210));
+    assert!(pixel_rgb(&fb, 2, 16) == (110, 100, 110));
+    assert!(pixel_rgb(&fb, 2, 32) == (210, 150, 10));
+    assert!(pixel_rgb(&fb, 40, 0) == (10, 50, 210));
+    assert!(pixel_rgb(&fb, 40, 16) == (110, 100, 110));
+    assert!(pixel_rgb(&fb, 40, 32) == (210, 150, 10));
+
+    // Horizontal divider at y = 33 stays dark.
+    assert!(pixel_rgb(&fb, 2, 33) == (12, 14, 18));
+
+    // Bottom-left and bottom-right quadrants restart cleanly at y = 34..66.
+    assert!(pixel_rgb(&fb, 2, 34) == (10, 50, 210));
+    assert!(pixel_rgb(&fb, 2, 50) == (110, 100, 110));
+    assert!(pixel_rgb(&fb, 2, 66) == (210, 150, 10));
+    assert!(pixel_rgb(&fb, 40, 34) == (10, 50, 210));
+    assert!(pixel_rgb(&fb, 40, 50) == (110, 100, 110));
+    assert!(pixel_rgb(&fb, 40, 66) == (210, 150, 10));
+
+    // render_diff preserves gradient panels and yields zero metrics for identical empty meshes.
+    let mut diff_cfg = RenderConfig::default_single(98, 33);
+    diff_cfg.set_gradient_bg(10, 50, 210, 210, 150, 10);
+    diff_cfg.threads = 2;
+    let diff = render_diff(&empty, &stats, &empty, &stats, &prog, &diff_cfg);
+    // panel_w = (98 - 2) / 3 = 32; panel B starts at x = 33.
+    assert!(diff.metrics.total_pixels == 32 * 33);
+    assert!(diff.metrics.changed_pixels == 0);
+    assert!(diff.metrics.max_rgb_delta == 0.0);
+    assert!(pixel_rgb(&diff.fb, 2, 0) == (10, 50, 210));
+    assert!(pixel_rgb(&diff.fb, 2, 16) == (110, 100, 110));
+    assert!(pixel_rgb(&diff.fb, 2, 32) == (210, 150, 10));
+    assert!(pixel_rgb(&diff.fb, 35, 0) == (10, 50, 210));
+    assert!(pixel_rgb(&diff.fb, 35, 16) == (110, 100, 110));
+    assert!(pixel_rgb(&diff.fb, 35, 32) == (210, 150, 10));
+}
+
+#[test]
+fn alpha_blend_composites_over_gradient_backdrop() {
+    let cam = Camera {
+        eye: Vec3 { x: 0.0, y: 0.0, z: 2.0 },
+        target: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        up: Vec3 { x: 0.0, y: 1.0, z: 0.0 },
+        fov_y_deg: 60.0,
+        near: 0.1,
+        far: 20.0,
+    };
+    let mut cfg = RenderConfig::default_single(33, 65);
+    cfg.set_gradient_bg(0, 0, 255, 0, 255, 0);
+    cfg.threads = 2;
+
+    let mut positions: Vec<Vec3> = Vec::new();
+    positions.push(Vec3 { x: -4.0, y: -4.0, z: 0.0 });
+    positions.push(Vec3 { x: 4.0, y: -4.0, z: 0.0 });
+    positions.push(Vec3 { x: 4.0, y: 4.0, z: 0.0 });
+    positions.push(Vec3 { x: -4.0, y: 4.0, z: 0.0 });
+    let mut triangles: Vec<Triangle> = Vec::new();
+    push_z_quad(&mut triangles, 0, 0);
+    let mut materials: Vec<Material> = Vec::new();
+    materials.push(make_solid_mat(1.0, 0.0, 0.0, 0.5, AlphaMode::Blend));
+
+    let mesh = Mesh {
+        positions,
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles,
+        materials,
+        textures: Vec::new(),
+    };
+    let prog = compile_shader(ALBEDO_RAW_RSL);
+    let fb = render_with_camera(&mesh, &prog, &cam, &cfg);
+    assert!(fb.pixels.len() == 33 * 65 * 3);
+
+    // Sample interior pixels well away from the shared quad diagonal (blend does not write Z).
+    let top = pixel_rgb(&fb, 8, 0);
+    let mid = pixel_rgb(&fb, 8, 32);
+    let bot = pixel_rgb(&fb, 24, 64);
+
+    // Top: 0.5 red over blue (0, 0, 255) -> linear (0.5, 0.0, 0.5) -> ~ (188, 0, 188) sRGB.
+    assert!(top.0 >= 175 && top.0 <= 200);
+    assert!(top.1 < 5);
+    assert!(top.2 >= 175 && top.2 <= 200);
+
+    // Bottom: 0.5 red over green (0, 255, 0) -> linear (0.5, 0.5, 0.0) -> ~ (188, 188, 0) sRGB.
+    assert!(bot.0 >= 175 && bot.0 <= 200);
+    assert!(bot.1 >= 175 && bot.1 <= 200);
+    assert!(bot.2 < 5);
+
+    // Mid: 0.5 red over (0, 128, 127) -> green and blue both ~92 sRGB and balanced.
+    assert!(mid.0 >= 175 && mid.0 <= 200);
+    assert!(mid.1 >= 80 && mid.1 <= 105);
+    assert!(mid.2 >= 80 && mid.2 <= 105);
+    let gb_diff = if mid.1 >= mid.2 { mid.1 - mid.2 } else { mid.2 - mid.1 };
+    assert!(gb_diff <= 2);
+
+    // SSAA=2 composites over the exact same gradient row colors.
+    let mut cfg_ssaa = cfg;
+    cfg_ssaa.ssaa = 2;
+    let fb_ssaa = render_with_camera(&mesh, &prog, &cam, &cfg_ssaa);
+    assert!(pixel_rgb(&fb_ssaa, 8, 0) == top);
+    assert!(pixel_rgb(&fb_ssaa, 8, 32) == mid);
+    assert!(pixel_rgb(&fb_ssaa, 24, 64) == bot);
 }

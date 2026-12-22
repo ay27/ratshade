@@ -343,6 +343,57 @@ pub(crate) fn checked_rgb_len(width: usize, height: usize) -> Option<usize> {
     width.checked_mul(height).and_then(|px| px.checked_mul(3))
 }
 
+#[inline]
+fn lerp_bg_channel(top: u8, bot: u8, y: usize, denom: usize) -> u8 {
+    if top == bot || y == 0 || denom == 0 {
+        return top;
+    }
+    if y >= denom {
+        return bot;
+    }
+    let diff_u8 = if bot >= top { bot - top } else { top - bot };
+    let diff = diff_u8 as usize;
+    let half = denom / 2;
+    let step = match diff.checked_mul(y).and_then(|v| v.checked_add(half)) {
+        Some(num) => {
+            let q = num / denom;
+            if q < diff { q as u8 } else { diff_u8 }
+        }
+        None => {
+            let t = f32_clamp(safe_div(usize_to_f32(y), usize_to_f32(denom)), 0.0, 1.0);
+            let s = f32_to_u8_color(safe_div(f32_mul(usize_to_f32(diff), t), 255.0));
+            if s < diff_u8 { s } else { diff_u8 }
+        }
+    };
+    if bot >= top {
+        top.saturating_add(step)
+    } else {
+        top.saturating_sub(step)
+    }
+}
+
+#[inline]
+pub(crate) fn bg_color_at_row(
+    y: usize,
+    height: usize,
+    top_r: u8,
+    top_g: u8,
+    top_b: u8,
+    bot_r: u8,
+    bot_g: u8,
+    bot_b: u8,
+) -> (u8, u8, u8) {
+    if (top_r == bot_r && top_g == bot_g && top_b == bot_b) || height <= 1 {
+        return (top_r, top_g, top_b);
+    }
+    let denom = height - 1;
+    (
+        lerp_bg_channel(top_r, bot_r, y, denom),
+        lerp_bg_channel(top_g, bot_g, y, denom),
+        lerp_bg_channel(top_b, bot_b, y, denom),
+    )
+}
+
 pub(crate) fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8) -> Framebuffer
     ensures valid { specs.valid_fb result }
 {
@@ -372,6 +423,67 @@ pub(crate) fn fill_framebuffer(width: usize, height: usize, r: u8, g: u8, b: u8)
         pixels.push(r);
         pixels.push(g);
         pixels.push(b);
+        i += 1;
+    }
+    Framebuffer {
+        width,
+        height,
+        pixels,
+    }
+}
+
+pub(crate) fn fill_framebuffer_gradient(
+    width: usize,
+    height: usize,
+    top_r: u8,
+    top_g: u8,
+    top_b: u8,
+    bot_r: u8,
+    bot_g: u8,
+    bot_b: u8,
+) -> Framebuffer
+    ensures valid { specs.valid_fb result }
+{
+    if (top_r == bot_r && top_g == bot_g && top_b == bot_b) || height <= 1 {
+        return fill_framebuffer(width, height, top_r, top_g, top_b);
+    }
+    let pixel_count = match width.checked_mul(height) {
+        Some(n) => n,
+        None => {
+            return Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let byte_len = match pixel_count.checked_mul(3) {
+        Some(n) => n,
+        None => {
+            return Framebuffer {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+            };
+        }
+    };
+    let mut pixels: Vec<u8> = Vec::with_capacity(byte_len);
+    let mut x: usize = 0;
+    let mut y: usize = 0;
+    let mut row_rgb = bg_color_at_row(0, height, top_r, top_g, top_b, bot_r, bot_g, bot_b);
+    let mut i: usize = 0;
+    while i < pixel_count {
+        pixels.push(row_rgb.0);
+        pixels.push(row_rgb.1);
+        pixels.push(row_rgb.2);
+        x = x.saturating_add(1);
+        if x >= width {
+            x = 0;
+            y = y.saturating_add(1);
+            if y < height {
+                row_rgb = bg_color_at_row(y, height, top_r, top_g, top_b, bot_r, bot_g, bot_b);
+            }
+        }
         i += 1;
     }
     Framebuffer {
@@ -1144,11 +1256,41 @@ fn rasterize_tile(
     };
 
     let mut color: Vec<u8> = Vec::with_capacity(ss_bytes);
+    let mut bg_x: usize = 0;
+    let mut bg_y: usize = 0;
+    let mut bg_rgb = bg_color_at_row(
+        y0,
+        scene.height,
+        config.bg_r,
+        config.bg_g,
+        config.bg_b,
+        config.bg_bottom_r,
+        config.bg_bottom_g,
+        config.bg_bottom_b,
+    );
     let mut ci: usize = 0;
     while ci < ss_count {
-        color.push(config.bg_r);
-        color.push(config.bg_g);
-        color.push(config.bg_b);
+        color.push(bg_rgb.0);
+        color.push(bg_rgb.1);
+        color.push(bg_rgb.2);
+        bg_x = bg_x.saturating_add(1);
+        if bg_x >= ss_tw {
+            bg_x = 0;
+            bg_y = bg_y.saturating_add(1);
+            if bg_y < ss_th {
+                let row_off = if ssaa > 0 { bg_y / ssaa } else { 0 };
+                bg_rgb = bg_color_at_row(
+                    y0.saturating_add(row_off),
+                    scene.height,
+                    config.bg_r,
+                    config.bg_g,
+                    config.bg_b,
+                    config.bg_bottom_r,
+                    config.bg_bottom_g,
+                    config.bg_bottom_b,
+                );
+            }
+        }
         ci += 1;
     }
 
@@ -1325,6 +1467,16 @@ fn rasterize_tile(
     let mut downsampled: Vec<u8> = Vec::with_capacity(out_bytes);
     let mut oy: usize = 0;
     while oy < th {
+        let out_bg = bg_color_at_row(
+            y0.saturating_add(oy),
+            scene.height,
+            config.bg_r,
+            config.bg_g,
+            config.bg_b,
+            config.bg_bottom_r,
+            config.bg_bottom_g,
+            config.bg_bottom_b,
+        );
         let sy_a = match oy.checked_mul(2) {
             Some(v) => v,
             None => return empty_tile_output(),
@@ -1373,19 +1525,19 @@ fn rasterize_tile(
                         downsampled.push((g_sum / 4) as u8);
                         downsampled.push((b_sum / 4) as u8);
                     } else {
-                        downsampled.push(config.bg_r);
-                        downsampled.push(config.bg_g);
-                        downsampled.push(config.bg_b);
+                        downsampled.push(out_bg.0);
+                        downsampled.push(out_bg.1);
+                        downsampled.push(out_bg.2);
                     }
                 } else {
-                    downsampled.push(config.bg_r);
-                    downsampled.push(config.bg_g);
-                    downsampled.push(config.bg_b);
+                    downsampled.push(out_bg.0);
+                    downsampled.push(out_bg.1);
+                    downsampled.push(out_bg.2);
                 }
             } else {
-                downsampled.push(config.bg_r);
-                downsampled.push(config.bg_g);
-                downsampled.push(config.bg_b);
+                downsampled.push(out_bg.0);
+                downsampled.push(out_bg.1);
+                downsampled.push(out_bg.2);
             }
             ox += 1;
         }
@@ -1594,7 +1746,16 @@ fn render_with_camera_impl(
         Vec::new()
     };
 
-    let mut fb = fill_framebuffer(config.width, config.height, config.bg_r, config.bg_g, config.bg_b);
+    let mut fb = fill_framebuffer_gradient(
+        config.width,
+        config.height,
+        config.bg_r,
+        config.bg_g,
+        config.bg_b,
+        config.bg_bottom_r,
+        config.bg_bottom_g,
+        config.bg_bottom_b,
+    );
     let mut i: usize = 0;
     while i < tiles.len() {
         blit_tile(&mut fb, &tiles[i]);
@@ -1676,6 +1837,9 @@ fn render_quadrant(
         bg_r: base.bg_r,
         bg_g: base.bg_g,
         bg_b: base.bg_b,
+        bg_bottom_r: base.bg_bottom_r,
+        bg_bottom_g: base.bg_bottom_g,
+        bg_bottom_b: base.bg_bottom_b,
         ssao_strength: base.ssao_strength,
     };
     let aspect = safe_div(usize_to_f32(width), usize_to_f32(height));

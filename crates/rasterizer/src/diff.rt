@@ -12,8 +12,8 @@ use crate::math::{
     vec3_is_finite, vec3_zero,
 };
 use crate::tile::{
-    DIVIDER_B, DIVIDER_G, DIVIDER_R, Framebuffer, blit_region, checked_rgb_len, fill_framebuffer,
-    render_with_camera, render_with_camera_and_depth,
+    DIVIDER_B, DIVIDER_G, DIVIDER_R, Framebuffer, bg_color_at_row, blit_region, checked_rgb_len,
+    fill_framebuffer, render_with_camera, render_with_camera_and_depth,
 };
 
 const HEAT_BG_R: u8 = 18;
@@ -251,6 +251,9 @@ fn build_diff_heatmap(
     bg_r: u8,
     bg_g: u8,
     bg_b: u8,
+    bg_bottom_r: u8,
+    bg_bottom_g: u8,
+    bg_bottom_b: u8,
 ) -> DiffMetrics
     requires valid_in { specs.valid_fb heatmap.old }
     ensures valid_out { (heatmap.new.width ≡ heatmap.old.width) × (heatmap.new.height ≡ heatmap.old.height) × (length heatmap.new.pixels ≡ length heatmap.old.pixels) }
@@ -270,6 +273,17 @@ fn build_diff_heatmap(
 
     let mut p: usize = 0;
     while p < pixel_count {
+        let row_y = if panel_w > 0 { p / panel_w } else { 0 };
+        let fallback_bg = bg_color_at_row(
+            row_y,
+            height,
+            bg_r,
+            bg_g,
+            bg_b,
+            bg_bottom_r,
+            bg_bottom_g,
+            bg_bottom_b,
+        );
         let base_opt = p.checked_mul(3);
         let (ra, ga, ba) = match base_opt {
             Some(base) => match base.checked_add(2) {
@@ -278,9 +292,9 @@ fn build_diff_heatmap(
                     fb_a.pixels[base + 1],
                     fb_a.pixels[base + 2],
                 ),
-                _ => (bg_r, bg_g, bg_b),
+                _ => fallback_bg,
             },
-            None => (bg_r, bg_g, bg_b),
+            None => fallback_bg,
         };
         let (rb, gb, bb) = match base_opt {
             Some(base) => match base.checked_add(2) {
@@ -289,9 +303,9 @@ fn build_diff_heatmap(
                     fb_b.pixels[base + 1],
                     fb_b.pixels[base + 2],
                 ),
-                _ => (bg_r, bg_g, bg_b),
+                _ => fallback_bg,
             },
-            None => (bg_r, bg_g, bg_b),
+            None => fallback_bg,
         };
 
         let dr = abs_u8_diff(ra, rb);
@@ -494,6 +508,9 @@ pub fn render_diff(
         bg_r: config.bg_r,
         bg_g: config.bg_g,
         bg_b: config.bg_b,
+        bg_bottom_r: config.bg_bottom_r,
+        bg_bottom_g: config.bg_bottom_g,
+        bg_bottom_b: config.bg_bottom_b,
         ssao_strength: config.ssao_strength,
     };
 
@@ -512,6 +529,9 @@ pub fn render_diff(
         config.bg_r,
         config.bg_g,
         config.bg_b,
+        config.bg_bottom_r,
+        config.bg_bottom_g,
+        config.bg_bottom_b,
     );
 
     let mut out = fill_framebuffer(config.width, config.height, DIVIDER_R, DIVIDER_G, DIVIDER_B);
