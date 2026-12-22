@@ -4,7 +4,7 @@
 
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, and `.blend` meshes (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd, with packed or external `//...` PNG/JPEG/BMP/TGA textures, PBR materials, `ALPHA_BLEND` transparency, depth-buffer SSAO, clay, wireframe, backface winding, normals, UV checkerboard, albedo, and linear depth) without installing Blender, Mesa, or GPU drivers.
 
-> Status: **v0.6 (local, verified) — all 7 crates + `crate_bench` AnTT-verified (77/77 tests, 8/8 live MCP tests)**, compiled to a **1.20 MiB (1,258,552 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`). Latest published release: **v0.5.0** (`1,263,120` B).
+> Status: **v0.6.0 — all 7 crates + `crate_bench` AnTT-verified (77/77 tests, 8/8 live MCP tests)**, compiled to a **1.20 MiB (1,258,552 B)** statically linked `x86_64-linux` PIE ELF with zero dynamic dependencies (`DT_NEEDED`).
 > License: MIT.
 
 | `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
@@ -17,11 +17,11 @@
 
 ## Quick Start (Prebuilt Linux Binary)
 
-Download the single proved static `x86_64-linux` binary from the [v0.5.0 Release](https://github.com/ay27/ratshade/releases/tag/v0.5.0) (no Blender, Mesa, glibc, or GPU drivers needed):
+Download the single proved static `x86_64-linux` binary from the [v0.6.0 Release](https://github.com/ay27/ratshade/releases/tag/v0.6.0) (no Blender, Mesa, glibc, or GPU drivers needed):
 
 ```sh
-curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.5.0/ratshade-linux-x86_64 -o ratshade-linux-x86_64
-curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.5.0/SHA256SUMS.txt | sha256sum -c -
+curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.6.0/ratshade-linux-x86_64 -o ratshade-linux-x86_64
+curl -fsSL https://github.com/ay27/ratshade/releases/download/v0.6.0/SHA256SUMS.txt | sha256sum -c -
 chmod +x ratshade-linux-x86_64 && mv ratshade-linux-x86_64 ratshade
 
 ./ratshade scene.blend --out pbr.png
@@ -203,7 +203,7 @@ python3 bench/gen_mesh.py --malformed --out bench/fixtures/bad.obj
 - [x] **v0.3.0 (Blender `.blend` + Release)**: Pure-Rattle RFC 8878 `zstd_dec` (multi-frame + seekable parallel), Gzip in `img_dec`, `.blend` SDNA + Blender 5.x `LargeBHead8` / `AttributeStorage` (with scoped `DATA` pointer lookup) + 3.4–4.5 `CustomData` + legacy `MVert`/`MPoly`, `obmat` & recursive TRS/`parentinv`, Principled/Emission/MixShader/`ShaderNodeGroup`/`VectorMath`/`CombineColor`/NormalMap/SeparateColor/Mix/glTF-AO shader graphs + RG-Normal/B-Roughness reconstruction, packed + external `//...` textures, auto `--up z` & `--shader pbr`, prebuilt static-PIE Release binary (`948,592` B, zero `DT_NEEDED`).
 - [x] **v0.4.0 (Compression, FX & Formats)**: Adaptive PNG filtering + LZ77/Fixed-Huffman DEFLATE (`png_out`, `DamagedHelmet` `1600×1200 --ssaa 2`: ~5.5 MiB → `596.8 KiB`), `ALPHA_BLEND` depth-sorted pass + depth-buffer SSAO (`rasterizer`, `--ssao`/`--no-ssao`), TGA/BMP decoding (`img_dec`), `.stl` & unpacked `.gltf` + `.blend` `--use-blend-camera` / Collection Instances / `Mapping` & color-adjustment nodes (`mesh_io`). Proved `ratshade_o3`: `1,120,304` B, zero `DT_NEEDED`, 7/7 crates (62/62 tests).
 - [x] **v0.5.0 (CI Gates, Diff, Batch & MCP)**: Extended `MeshDiagnostics` (islands, flipped winding, inverted normals, UV bounds/missing/out-of-box, texture inventory/missing refs) + `--stats-only` & `--fail-on` exit code `2` (`mesh_io`/`cli`), pixel-locked `ratshade diff` triptych & delta heatmap (`rasterizer`/`cli`), `--batch manifest.json` JSONL runner (`cli`), and pure-Python MCP server + Agent Skill (`integrations/`). Proved `ratshade_o3`: `1,263,120` B, zero `DT_NEEDED`, 7/7 crates (73/73 tests + 8/8 live MCP tests).
-- [x] **v0.6 (AnTT AST≡VM Proof, Total Stats & Crate Docs)**: Formal zero-axiom AnTT proof of `shader_dsl` AST≡VM equivalence (`eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` via `Instr::ToBool`, strict DAG `valid_typed_ast`, pure primitive twins, and compositional `ExecSegment` proof), `#[total]` on `mesh_io::compute_stats` / `compute_diagnostics` (19 functions, iterative bottom-up merge sorts), standalone READMEs & proved `//bench:crate_bench` benchmarks for [`zstd_dec`](crates/zstd_dec/README.md), [`img_dec`](crates/img_dec/README.md), and [`png_out`](crates/png_out/README.md). Proved `ratshade_o3`: `1,258,552` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (77/77 tests + 8/8 live MCP tests).
+- [x] **v0.6.0 (AnTT AST≡VM Proof, Total Stats & Crate Docs)**: Formal zero-axiom AnTT proof of `shader_dsl` AST≡VM equivalence (`eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` via `Instr::ToBool`, strict DAG `valid_typed_ast`, pure primitive twins, and compositional `ExecSegment` proof), `#[total]` on `mesh_io::compute_stats` / `compute_diagnostics` (19 functions, iterative bottom-up merge sorts), standalone READMEs & proved `//bench:crate_bench` benchmarks for [`zstd_dec`](crates/zstd_dec/README.md), [`img_dec`](crates/img_dec/README.md), and [`png_out`](crates/png_out/README.md). Proved `ratshade_o3`: `1,258,552` B, zero `DT_NEEDED`, 7/7 crates + `crate_bench` (77/77 tests + 8/8 live MCP tests).
 - [ ] **v1.0**: Multi-platform (`aarch64-linux` / Apple Silicon macOS) binaries and Shader DSL v0.2 (`--param key=val`).
 
 See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the full milestone breakdown.

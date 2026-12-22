@@ -34,7 +34,7 @@
 - **Image format expansion (`crates/img_dec`)**:
   - Pure-Rattle TGA decoder (uncompressed + RLE, 8/15/16/24/32-bit, color map, orientation flags).
   - Pure-Rattle BMP decoder (24/32-bit, 8-bit paletted, `BI_BITFIELDS` 16/32-bit, bottom-up/top-down).
-  - Both prove `valid_image` (`pixels.len() ≡ width * height * 4`, dimensions `≤ 8192`).
+  - Both prove `valid_image` (`pixels.len() ≡ width * height * 4`, dimensions `≤ 16384`).
 - **Mesh format & `.blend` enhancements (`crates/mesh_io`, `crates/cli`)**:
   - `.stl` Binary + ASCII loader (`#[total]` + `valid_mesh`), distinguishing binary files whose 80-byte header begins with `solid `.
   - Unpacked `.gltf` loader with multiple `buffers[]`, external relative `.bin` files, `data:...;base64,` URIs, and external relative texture files (parallel decode).
@@ -53,7 +53,7 @@
   - Zero-dependency pure Python 3 stdio MCP server ([`integrations/mcp/README.md`](../integrations/mcp/README.md)) exposing `ratshade_render`, `ratshade_inspect`, `ratshade_diff`, and `ratshade_batch`, plus standalone Agent Skill ([`integrations/skill/SKILL.md`](../integrations/skill/SKILL.md)) and live test suite `integrations/mcp/test_mcp.py`.
 - **Verification**: All 7 crates `proved = True`, 73/73 unit tests + 8/8 live MCP tests passing, `ratshade_o3` = `1,263,120` B (1.20 MiB) static-PIE ELF with zero `DT_NEEDED`.
 
-### v0.6 (Completed locally, verified) — AnTT Formal Verification Showcase & Standalone Rattle Crates
+### v0.6.0 — AnTT Formal Verification Showcase & Standalone Rattle Crates
 - **Formal AnTT proof of `shader_dsl` AST≡VM equivalence (`crates/shader_dsl`)**:
   - Added `Instr::ToBool(dst, src)` for exact `&&`/`||` boolean normalization independent of expression typing.
   - Strengthened `valid_typed_ast` with strict topological DAG ordering (`child < idx`) and proved `#[total]` on `eval_node`, `eval_ast`, `compile_into`, `compile`, `eval_vm`, and `eval_ast_vm_equiv`.
