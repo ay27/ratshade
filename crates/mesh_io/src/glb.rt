@@ -823,8 +823,10 @@ fn load_gltf_images(
             jobs.push(Some(clone_u8_vec(&bin[bv.offset..(bv.offset + bv.length)])));
         } else if let Some(uri_id) = doc.obj_get(img_id, b"uri") {
             let uri_bytes = doc.as_str_unescaped(uri_id).ok_or(ParseError::InvalidHeader)?;
-            let raw = load_uri_bytes(uri_bytes.as_slice(), base_dir)?;
-            jobs.push(Some(raw));
+            match load_uri_bytes(uri_bytes.as_slice(), base_dir) {
+                Ok(raw) => jobs.push(Some(raw)),
+                Err(_) => jobs.push(None),
+            }
         } else {
             jobs.push(None);
         }
@@ -849,11 +851,10 @@ fn decode_owned_image_range(
             if i < jobs.len() {
                 match jobs[i] {
                     Some(ref raw) => {
-                        let img = match decode_image(raw.as_slice()) {
-                            Ok(d) => d,
-                            Err(_) => return Err(ParseError::MalformedData),
-                        };
-                        out.push(Some(img));
+                        match decode_image(raw.as_slice()) {
+                            Ok(img) => out.push(Some(img)),
+                            Err(_) => out.push(None),
+                        }
                     }
                     None => out.push(None),
                 }

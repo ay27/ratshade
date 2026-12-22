@@ -24,11 +24,12 @@ mod tests;
 
 pub use blend::{BlendScene, parse_blend, parse_blend_scene_with_options, parse_blend_with_options};
 pub use glb::{parse_glb, parse_glb_with_threads, parse_gltf_with_options};
+pub use json::{JsonDoc, JsonVal, parse_json};
 pub use obj::parse_obj;
 pub use ply::parse_ply;
-pub use stats::compute_stats;
+pub use stats::{compute_diagnostics, compute_stats};
 pub use stl::parse_stl;
 pub use types::{
-    AlphaMode, Material, Mesh, MeshStats, ParseError, SceneCamera, Texture, Triangle, Vec2, Vec3,
-    Vec4, WrapMode,
+    AlphaMode, Material, Mesh, MeshDiagnostics, MeshStats, ParseError, SceneCamera, Texture,
+    Triangle, Vec2, Vec3, Vec4, WrapMode,
 };

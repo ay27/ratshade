@@ -6,7 +6,8 @@ from Rattle.mesh_io.crate.given use
     blend-finish_blend_mesh-given,
     glb-finish_gltf_mesh-given, obj-build_normals-given, obj-parse_obj-given, obj-split_slashes-given,
     ply-fixed_row_stride-given, ply-next_nonempty_line-given, ply-parse_ascii-given,
-    ply-parse_binary_le-given, ply-parse_header-given, stats-compute_stats-given,
+    ply-parse_binary_le-given, ply-parse_header-given, stats-compute_diagnostics-given,
+    stats-compute_stats-given, stats-dsu_find-given,
     stl-finish_stl_mesh-given, stl-parse_ascii_stl-given, stl-parse_binary_stl-given,
     types-compute_smooth_normals-given, types-eq_bytes-given, types-next_line-given,
     types-next_token-given, types-trim_ascii_ws-given
@@ -203,6 +204,23 @@ stats-compute_stats = record {
   loop-ti = λ now. (now.ti ≤ now.tlen) × (now.degenerate_triangles ≤ now.ti);
   loop-ei = λ now. (now.boundary_edges ≤ now.ei) × (now.non_manifold_edges ≤ now.ei);
   loop-ei-2 = λ now. (now.count ≤ now.ei) × (now.boundary_edges + 1 ≤ now.ei) × (now.non_manifold_edges + 1 ≤ now.ei);
+}
+
+abbrev pub stats-dsu_find {𝓁} : stats-dsu_find-given {𝓁, _}
+stats-dsu_find = record {
+  loop-steps = λ now. now.steps ≤ length now.parent.old;
+}
+
+abbrev pub stats-compute_diagnostics {𝓁} : stats-compute_diagnostics-given {𝓁, _}
+stats-compute_diagnostics = record {
+  loop-vi = λ now. now.vi ≤ now.vlen;
+  loop-ti = λ now. now.ti ≤ now.tlen;
+  loop-ei = λ now. now.ei ≤ length now.dir_edges;
+  loop-ei-2 = λ now. now.ei ≤ length now.dir_edges;
+  loop-ri = λ now. now.ri ≤ now.vlen;
+  loop-ci = λ now. now.ci ≤ now.vlen;
+  loop-txi = λ now. now.txi ≤ now.texture_count;
+  loop-mi = λ now. now.mi ≤ now.material_count;
 }
 
 abbrev pub glb-finish_gltf_mesh {𝓁} : glb-finish_gltf_mesh-given {𝓁, _}

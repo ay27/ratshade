@@ -109,6 +109,24 @@ pub struct MeshStats {
     pub bbox_max: Vec3,
 }
 
+#[derive(Clone, Copy, Drop)]
+pub struct MeshDiagnostics {
+    pub stats: MeshStats,
+    pub connected_components: usize,
+    pub flipped_winding_edges: usize,
+    pub inverted_normal_triangles: usize,
+    pub has_uvs: bool,
+    pub missing_uv_triangles: usize,
+    pub uv_min: Vec2,
+    pub uv_max: Vec2,
+    pub uv_out_of_unit_box: usize,
+    pub material_count: usize,
+    pub texture_count: usize,
+    pub valid_texture_count: usize,
+    pub missing_texture_refs: usize,
+    pub texture_bytes: usize,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Drop)]
 pub enum ParseError {
     EmptyInput,

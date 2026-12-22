@@ -10,7 +10,7 @@ const MAX_JSON_DEPTH: usize = 64;
 const MAX_JSON_NODES: usize = 262_144;
 
 #[derive(Clone, Copy, Drop)]
-pub(crate) enum JsonVal {
+pub enum JsonVal {
     Null,
     Bool(bool),
     Num(f64),
@@ -27,11 +27,11 @@ pub(crate) struct ObjEntry {
 }
 
 #[derive(Drop)]
-pub(crate) struct JsonDoc<'a> {
+pub struct JsonDoc<'a> {
     pub src: &'a [u8],
     pub nodes: Vec<JsonVal>,
     pub arr_elems: Vec<usize>,
-    pub obj_entries: Vec<ObjEntry>,
+    pub(crate) obj_entries: Vec<ObjEntry>,
     pub root: usize,
 }
 
@@ -304,7 +304,7 @@ fn close_container(
     Ok(attach_value(node_id, frames, pending_arr, pending_obj, root))
 }
 
-pub(crate) fn parse_json<'a>(src: &'a [u8]) -> Result<JsonDoc<'a>, ParseError> {
+pub fn parse_json<'a>(src: &'a [u8]) -> Result<JsonDoc<'a>, ParseError> {
     let mut nodes: Vec<JsonVal> = Vec::new();
     let mut arr_elems: Vec<usize> = Vec::new();
     let mut obj_entries: Vec<ObjEntry> = Vec::new();
@@ -500,7 +500,7 @@ pub(crate) fn parse_json<'a>(src: &'a [u8]) -> Result<JsonDoc<'a>, ParseError> {
 }
 
 impl<'a> JsonDoc<'a> {
-    pub(crate) fn val(&self, id: usize) -> Option<JsonVal> {
+    pub fn val(&self, id: usize) -> Option<JsonVal> {
         if id < self.nodes.len() {
             Some(self.nodes[id])
         } else {
@@ -508,7 +508,7 @@ impl<'a> JsonDoc<'a> {
         }
     }
 
-    pub(crate) fn obj_get(&self, id: usize, key: &[u8]) -> Option<usize> {
+    pub fn obj_get(&self, id: usize, key: &[u8]) -> Option<usize> {
         match self.val(id) {
             Some(JsonVal::Obj(start, len)) => {
                 let mut i: usize = 0;
@@ -533,14 +533,14 @@ impl<'a> JsonDoc<'a> {
         }
     }
 
-    pub(crate) fn arr_len(&self, id: usize) -> usize {
+    pub fn arr_len(&self, id: usize) -> usize {
         match self.val(id) {
             Some(JsonVal::Arr(_, len)) => len,
             _ => 0,
         }
     }
 
-    pub(crate) fn arr_get(&self, id: usize, idx: usize) -> Option<usize> {
+    pub fn arr_get(&self, id: usize, idx: usize) -> Option<usize> {
         match self.val(id) {
             Some(JsonVal::Arr(start, len)) => {
                 if idx < len {
@@ -561,21 +561,21 @@ impl<'a> JsonDoc<'a> {
         }
     }
 
-    pub(crate) fn as_f64(&self, id: usize) -> Option<f64> {
+    pub fn as_f64(&self, id: usize) -> Option<f64> {
         match self.val(id) {
             Some(JsonVal::Num(n)) => Some(n),
             _ => None,
         }
     }
 
-    pub(crate) fn as_f32(&self, id: usize) -> Option<f32> {
+    pub fn as_f32(&self, id: usize) -> Option<f32> {
         match self.as_f64(id) {
             Some(n) => f64_to_finite_f32(n),
             None => None,
         }
     }
 
-    pub(crate) fn as_usize(&self, id: usize) -> Option<usize> {
+    pub fn as_usize(&self, id: usize) -> Option<usize> {
         match self.as_f64(id) {
             Some(n) => {
                 if n.is_finite() && n >= 0.0 && n <= (u32::MAX as f64) {
@@ -593,14 +593,14 @@ impl<'a> JsonDoc<'a> {
         }
     }
 
-    pub(crate) fn as_bool(&self, id: usize) -> Option<bool> {
+    pub fn as_bool(&self, id: usize) -> Option<bool> {
         match self.val(id) {
             Some(JsonVal::Bool(b)) => Some(b),
             _ => None,
         }
     }
 
-    pub(crate) fn as_str_eq(&self, id: usize, lit: &[u8]) -> bool {
+    pub fn as_str_eq(&self, id: usize, lit: &[u8]) -> bool {
         match self.val(id) {
             Some(JsonVal::Str(s, e)) => {
                 if s <= e && e <= self.src.len() {
@@ -613,7 +613,7 @@ impl<'a> JsonDoc<'a> {
         }
     }
 
-    pub(crate) fn as_str_unescaped(&self, id: usize) -> Option<Vec<u8>> {
+    pub fn as_str_unescaped(&self, id: usize) -> Option<Vec<u8>> {
         let (s, e) = match self.val(id) {
             Some(JsonVal::Str(s, e)) if s <= e && e <= self.src.len() => (s, e),
             _ => return None,
@@ -676,7 +676,7 @@ impl<'a> JsonDoc<'a> {
         Some(out)
     }
 
-    pub(crate) fn as_vec3(&self, id: usize) -> Option<Vec3> {
+    pub fn as_vec3(&self, id: usize) -> Option<Vec3> {
         if self.arr_len(id) != 3 {
             return None;
         }
@@ -686,7 +686,7 @@ impl<'a> JsonDoc<'a> {
         Some(Vec3 { x, y, z })
     }
 
-    pub(crate) fn as_vec4(&self, id: usize) -> Option<Vec4> {
+    pub fn as_vec4(&self, id: usize) -> Option<Vec4> {
         if self.arr_len(id) != 4 {
             return None;
         }

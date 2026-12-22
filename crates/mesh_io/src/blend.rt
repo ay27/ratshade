@@ -2806,7 +2806,21 @@ fn ensure_raw_texture(
     if let Some(tid) = cached_tex[img_id] {
         return Some(tid);
     }
-    let img = decoded[img_id].as_ref()?;
+    let img = match decoded[img_id].as_ref() {
+        Some(im) => im,
+        None => {
+            let tid = textures.len();
+            textures.push(Texture {
+                width: 0,
+                height: 0,
+                pixels: Vec::new(),
+                wrap_s: WrapMode::Repeat,
+                wrap_t: WrapMode::Repeat,
+            });
+            cached_tex[img_id] = Some(tid);
+            return Some(tid);
+        }
+    };
     let mut copy_px: Vec<u8> = Vec::with_capacity(img.pixels.len());
     copy_px.extend_from_slice(img.pixels.as_slice());
     let tid = textures.len();
@@ -2907,21 +2921,25 @@ fn finalize_materials(
         mat.alpha_cutoff = d.alpha_cutoff;
 
         if let Some(b) = d.base_color_bind {
+            let mut baked_bc: Option<Texture> = None;
+            let mut tried_bake = false;
             if d.base_color_op_len > 0 && b.img_id < decoded.len() {
                 if let Some(ref im) = decoded[b.img_id] {
-                    if let Some(bt) = bake_color_ops_texture(
+                    tried_bake = true;
+                    baked_bc = bake_color_ops_texture(
                         im,
                         b.channel,
                         &d.base_color_ops,
                         d.base_color_op_len,
                         color_bands,
-                    ) {
-                        let tid = textures.len();
-                        textures.push(bt);
-                        mat.base_color_tex = Some(tid);
-                    }
+                    );
                 }
-            } else {
+            }
+            if let Some(bt) = baked_bc {
+                let tid = textures.len();
+                textures.push(bt);
+                mat.base_color_tex = Some(tid);
+            } else if !tried_bake {
                 mat.base_color_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
             }
         }
@@ -2930,15 +2948,19 @@ fn finalize_materials(
                 Some(rb) => rb.img_id == b.img_id && rb.channel == 2,
                 None => false,
             };
+            let mut baked_nrm: Option<Texture> = None;
+            let mut tried_rg = false;
             if rg_packed && b.img_id < decoded.len() {
                 if let Some(ref im) = decoded[b.img_id] {
-                    if let Some(nt) = reconstruct_rg_normal_texture(im) {
-                        let tid = textures.len();
-                        textures.push(nt);
-                        mat.normal_tex = Some(tid);
-                    }
+                    tried_rg = true;
+                    baked_nrm = reconstruct_rg_normal_texture(im);
                 }
-            } else {
+            }
+            if let Some(nt) = baked_nrm {
+                let tid = textures.len();
+                textures.push(nt);
+                mat.normal_tex = Some(tid);
+            } else if !tried_rg {
                 mat.normal_tex = ensure_raw_texture(b.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
             }
         }
@@ -2971,6 +2993,8 @@ fn finalize_materials(
                     let tid = textures.len();
                     textures.push(pt);
                     mat.occlusion_tex = Some(tid);
+                } else {
+                    mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
                 }
             }
         } else if d.roughness_bind.is_some() || d.metallic_bind.is_some() {
@@ -2981,6 +3005,18 @@ fn finalize_materials(
                 if d.occlusion_bind.is_some() {
                     mat.occlusion_tex = Some(tid);
                 }
+            } else {
+                let mr_id = match d.roughness_bind {
+                    Some(rb) => rb.img_id,
+                    None => match d.metallic_bind {
+                        Some(mb) => mb.img_id,
+                        None => 0,
+                    },
+                };
+                mat.metallic_roughness_tex = ensure_raw_texture(mr_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+                if let Some(ab) = d.occlusion_bind {
+                    mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
+                }
             }
         } else if let Some(ab) = d.occlusion_bind {
             if ab.channel == 0 || ab.channel == 4 {
@@ -2989,6 +3025,8 @@ fn finalize_materials(
                 let tid = textures.len();
                 textures.push(pt);
                 mat.occlusion_tex = Some(tid);
+            } else {
+                mat.occlusion_tex = ensure_raw_texture(ab.img_id, decoded, cached_tex.as_mut_slice(), &mut textures);
             }
         }
 

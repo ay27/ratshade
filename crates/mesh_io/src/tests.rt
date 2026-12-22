@@ -1,10 +1,14 @@
 //! Unit tests for OBJ/PLY parsing, topology diagnostics, and safety invariants.
 
 use core::num::MaybeNan;
-use crate::types::{Mesh, ParseError, Triangle, Vec2, Vec3, is_finite_vec3};
+use crate::types::{
+    AlphaMode, Material, Mesh, ParseError, Texture, Triangle, Vec2, Vec3, Vec4, WrapMode,
+    is_finite_vec3,
+};
 use crate::{
-    compute_stats, parse_blend, parse_blend_scene_with_options, parse_blend_with_options,
-    parse_glb, parse_glb_with_threads, parse_gltf_with_options, parse_obj, parse_ply, parse_stl,
+    JsonDoc, JsonVal, compute_diagnostics, compute_stats, parse_blend,
+    parse_blend_scene_with_options, parse_blend_with_options, parse_glb, parse_glb_with_threads,
+    parse_gltf_with_options, parse_json, parse_obj, parse_ply, parse_stl,
 };
 
 fn approx_eq(a: f32, b: f32, eps: f32) -> bool {
@@ -1090,6 +1094,10 @@ fn blend_scene_camera_and_collection_instance() {
 }
 
 fn build_shader_node_blend(op_kind: u8) -> Vec<u8> {
+    build_shader_node_blend_opt(op_kind, true)
+}
+
+fn build_shader_node_blend_opt(op_kind: u8, pack_img: bool) -> Vec<u8> {
     // op_kind: 0 = Mapping(scale 2,3) + HueSat(sat=0, val=0.5),
     //          1 = BrightContrast(bright=0.2, contrast=0.0),
     //          2 = ValToRGB(ColorBand blue->red)
@@ -1323,11 +1331,19 @@ fn build_shader_node_blend(op_kind: u8) -> Vec<u8> {
             0x44, 0xae, 0x42, 0x60, 0x82,
         ]
     };
-    let mut im = Vec::new(); push_u64_le(&mut im, 0x401);
-    push_bhead(&mut out, *b"IM\0\0", 0x400, 11, 1, im.as_slice());
-    let mut pf = Vec::new(); push_i32_le(&mut pf, (img_bytes.len() as u32).cast_signed()); push_u64_le(&mut pf, 0x402);
-    push_bhead(&mut out, *b"DATA", 0x401, 12, 1, pf.as_slice());
-    push_bhead(&mut out, *b"DATA", 0x402, 0, 1, img_bytes);
+    let mut im = Vec::new();
+    if pack_img {
+        push_u64_le(&mut im, 0x401);
+        push_bhead(&mut out, *b"IM\0\0", 0x400, 11, 1, im.as_slice());
+        let mut pf = Vec::new();
+        push_i32_le(&mut pf, (img_bytes.len() as u32).cast_signed());
+        push_u64_le(&mut pf, 0x402);
+        push_bhead(&mut out, *b"DATA", 0x401, 12, 1, pf.as_slice());
+        push_bhead(&mut out, *b"DATA", 0x402, 0, 1, img_bytes);
+    } else {
+        push_u64_le(&mut im, 0);
+        push_bhead(&mut out, *b"IM\0\0", 0x400, 11, 1, im.as_slice());
+    }
 
     push_bhead(&mut out, *b"DNA1", 0, 0, 1, dna3.as_slice());
     push_bhead(&mut out, *b"ENDB", 0, 0, 1, &[]);
@@ -1378,4 +1394,353 @@ fn blend_shader_nodes_mapping_hsv_bc_and_colorramp() {
     assert!(p2[0] >= 125 && p2[0] <= 131);
     assert!(p2[1] <= 2);
     assert!(p2[2] >= 124 && p2[2] <= 130);
+}
+
+// ============================================================
+// v0.5 MeshDiagnostics, public JSON API, and missing textures
+// ============================================================
+
+fn make_test_material() -> Material {
+    Material {
+        base_color_factor: Vec4 { x: 1.0, y: 1.0, z: 1.0, w: 1.0 },
+        base_color_tex: None,
+        metallic_factor: 1.0,
+        roughness_factor: 1.0,
+        metallic_roughness_tex: None,
+        normal_tex: None,
+        normal_scale: 1.0,
+        occlusion_tex: None,
+        occlusion_strength: 1.0,
+        emissive_factor: Vec3 { x: 0.0, y: 0.0, z: 0.0 },
+        emissive_tex: None,
+        alpha_mode: AlphaMode::Opaque,
+        alpha_cutoff: 0.5,
+        double_sided: false,
+    }
+}
+
+#[test]
+fn diagnostics_disjoint_islands_and_flipped_winding() {
+    // Empty mesh.
+    let empty = Mesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: Vec::new(),
+        materials: Vec::new(),
+        textures: Vec::new(),
+    };
+    let ed = compute_diagnostics(&empty);
+    assert!(ed.stats.vertex_count == 0 && ed.stats.triangle_count == 0);
+    assert!(ed.connected_components == 0);
+    assert!(ed.flipped_winding_edges == 0);
+    assert!(ed.inverted_normal_triangles == 0);
+    assert!(!ed.has_uvs && ed.missing_uv_triangles == 0 && ed.uv_out_of_unit_box == 0);
+    assert!(approx_eq(ed.uv_min.u, 0.0, 1.0e-6) && approx_eq(ed.uv_min.v, 0.0, 1.0e-6));
+    assert!(approx_eq(ed.uv_max.u, 0.0, 1.0e-6) && approx_eq(ed.uv_max.v, 0.0, 1.0e-6));
+    assert!(ed.material_count == 0 && ed.texture_count == 0);
+    assert!(ed.valid_texture_count == 0 && ed.missing_texture_refs == 0 && ed.texture_bytes == 0);
+
+    // Two disjoint triangles -> 2 connected components, 0 flipped edges.
+    let z = Vec2 { u: 0.0, v: 0.0 };
+    let u1 = Vec2 { u: 1.0, v: 0.0 };
+    let u2 = Vec2 { u: 0.0, v: 1.0 };
+    let mut pos2: Vec<Vec3> = Vec::new();
+    pos2.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    pos2.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    pos2.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    pos2.push(Vec3 { x: 5.0, y: 0.0, z: 0.0 });
+    pos2.push(Vec3 { x: 6.0, y: 0.0, z: 0.0 });
+    pos2.push(Vec3 { x: 5.0, y: 1.0, z: 0.0 });
+    let mut nrm2: Vec<Vec3> = Vec::new();
+    let mut k: usize = 0;
+    while k < 6 {
+        nrm2.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+        k += 1;
+    }
+    let mut tris2: Vec<Triangle> = Vec::new();
+    tris2.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z, uv1: u1, uv2: u2, material_id: 0 });
+    tris2.push(Triangle { i0: 3, i1: 4, i2: 5, uv0: z, uv1: u1, uv2: u2, material_id: 0 });
+    let islands = Mesh {
+        positions: pos2,
+        normals: nrm2,
+        tangents: Vec::new(),
+        triangles: tris2,
+        materials: Vec::new(),
+        textures: Vec::new(),
+    };
+    let id = compute_diagnostics(&islands);
+    assert!(id.connected_components == 2);
+    assert!(id.flipped_winding_edges == 0);
+    assert!(id.inverted_normal_triangles == 0);
+    assert!(id.has_uvs && id.missing_uv_triangles == 0 && id.uv_out_of_unit_box == 0);
+
+    // Flipped-winding quad: (0,1,2) and (0,3,2) share edge (0,2) in the same direction (2->0).
+    let mut qpos: Vec<Vec3> = Vec::new();
+    qpos.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    qpos.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    qpos.push(Vec3 { x: 1.0, y: 1.0, z: 0.0 });
+    qpos.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    let mut qnrm: Vec<Vec3> = Vec::new();
+    k = 0;
+    while k < 4 {
+        qnrm.push(Vec3 { x: 0.0, y: 0.0, z: 1.0 });
+        k += 1;
+    }
+    let mut qtris: Vec<Triangle> = Vec::new();
+    qtris.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z, uv1: u1, uv2: u2, material_id: 0 });
+    qtris.push(Triangle { i0: 0, i1: 3, i2: 2, uv0: z, uv1: u1, uv2: u2, material_id: 0 });
+    let flipped_quad = Mesh {
+        positions: qpos,
+        normals: qnrm,
+        tangents: Vec::new(),
+        triangles: qtris,
+        materials: Vec::new(),
+        textures: Vec::new(),
+    };
+    let qd = compute_diagnostics(&flipped_quad);
+    assert!(qd.connected_components == 1);
+    assert!(qd.flipped_winding_edges == 1);
+    assert!(qd.stats.boundary_edges == 4 && qd.stats.non_manifold_edges == 0);
+}
+
+#[test]
+fn diagnostics_inverted_normals_and_uvs() {
+    let mut positions: Vec<Vec3> = Vec::new();
+    positions.push(Vec3 { x: 0.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 1.0, y: 0.0, z: 0.0 });
+    positions.push(Vec3 { x: 0.0, y: 1.0, z: 0.0 });
+    // Vertex normals point -Z while geometric face normal of (0,1,2) is +Z.
+    let mut normals: Vec<Vec3> = Vec::new();
+    normals.push(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+    normals.push(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+    normals.push(Vec3 { x: 0.0, y: 0.0, z: -1.0 });
+
+    let z = Vec2 { u: 0.0, v: 0.0 };
+    let nan_uv = Vec2 { u: f32::from_bits(0x7fc0_0000), v: 0.0 };
+    let mut triangles: Vec<Triangle> = Vec::new();
+    // Valid UV, out of unit box.
+    triangles.push(Triangle {
+        i0: 0,
+        i1: 1,
+        i2: 2,
+        uv0: Vec2 { u: 0.0, v: 0.0 },
+        uv1: Vec2 { u: 1.5, v: -0.5 },
+        uv2: Vec2 { u: 0.5, v: 0.25 },
+        material_id: 0,
+    });
+    // Missing UV (all corners zero).
+    triangles.push(Triangle { i0: 0, i1: 1, i2: 2, uv0: z, uv1: z, uv2: z, material_id: 0 });
+    // Missing UV (non-finite corner); remaining finite corners still update bounds.
+    triangles.push(Triangle {
+        i0: 0,
+        i1: 1,
+        i2: 2,
+        uv0: nan_uv,
+        uv1: Vec2 { u: 0.2, v: 0.3 },
+        uv2: Vec2 { u: 0.4, v: 0.5 },
+        material_id: 0,
+    });
+
+    let mesh = Mesh {
+        positions,
+        normals,
+        tangents: Vec::new(),
+        triangles,
+        materials: Vec::new(),
+        textures: Vec::new(),
+    };
+    let d = compute_diagnostics(&mesh);
+    assert!(d.inverted_normal_triangles == 3);
+    assert!(d.has_uvs);
+    assert!(d.missing_uv_triangles == 2);
+    assert!(d.uv_out_of_unit_box == 1);
+    assert!(approx_eq(d.uv_min.u, 0.0, 1.0e-5));
+    assert!(approx_eq(d.uv_min.v, -0.5, 1.0e-5));
+    assert!(approx_eq(d.uv_max.u, 1.5, 1.0e-5));
+    assert!(approx_eq(d.uv_max.v, 0.5, 1.0e-5));
+}
+
+#[test]
+fn diagnostics_materials_and_textures_and_missing_refs() {
+    let mut textures: Vec<Texture> = Vec::new();
+    // 0: valid 1x1 RGBA8 texture (4 bytes).
+    let mut px1: Vec<u8> = Vec::new();
+    px1.extend_from_slice(&[255, 0, 0, 255]);
+    textures.push(Texture {
+        width: 1,
+        height: 1,
+        pixels: px1,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    });
+    // 1: 0x0 placeholder (0 bytes).
+    textures.push(Texture {
+        width: 0,
+        height: 0,
+        pixels: Vec::new(),
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    });
+    // 2: invalid short 2x2 texture (4 bytes < 16 required).
+    let mut px2: Vec<u8> = Vec::new();
+    px2.extend_from_slice(&[0, 255, 0, 255]);
+    textures.push(Texture {
+        width: 2,
+        height: 2,
+        pixels: px2,
+        wrap_s: WrapMode::Repeat,
+        wrap_t: WrapMode::Repeat,
+    });
+
+    let mut mat = make_test_material();
+    mat.base_color_tex = Some(0);          // valid
+    mat.normal_tex = Some(1);              // invalid 0x0
+    mat.emissive_tex = Some(2);            // invalid short
+    mat.metallic_roughness_tex = Some(99); // out of bounds
+    mat.occlusion_tex = None;              // unset
+    let mut materials: Vec<Material> = Vec::new();
+    materials.push(mat);
+
+    let mesh = Mesh {
+        positions: Vec::new(),
+        normals: Vec::new(),
+        tangents: Vec::new(),
+        triangles: Vec::new(),
+        materials,
+        textures,
+    };
+    let d = compute_diagnostics(&mesh);
+    assert!(d.material_count == 1);
+    assert!(d.texture_count == 3);
+    assert!(d.valid_texture_count == 1);
+    assert!(d.missing_texture_refs == 3);
+    assert!(d.texture_bytes == 8);
+}
+
+#[test]
+#[unconfined]
+fn gltf_missing_external_texture_emits_placeholder() {
+    let mut geom: Vec<u8> = Vec::new();
+    push_f32_le(&mut geom, 0.0); push_f32_le(&mut geom, 0.0); push_f32_le(&mut geom, 0.0);
+    push_f32_le(&mut geom, 1.0); push_f32_le(&mut geom, 0.0); push_f32_le(&mut geom, 0.0);
+    push_f32_le(&mut geom, 0.0); push_f32_le(&mut geom, 1.0); push_f32_le(&mut geom, 0.0);
+    let geom_b64 = b64_encode(geom.as_slice());
+
+    let mut json_data: Vec<u8> = Vec::new();
+    json_data.extend_from_slice(b"{\"asset\":{\"version\":\"2.0\"},\"scene\":0,\"scenes\":[{\"nodes\":[0]}],\"nodes\":[{\"mesh\":0}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0},\"material\":0}]}],\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}}],\"textures\":[{\"source\":0}],\"images\":[{\"uri\":\"does_not_exist.png\"}],\"buffers\":[{\"uri\":\"data:application\\/octet-stream;base64,");
+    json_data.extend_from_slice(geom_b64.as_slice());
+    json_data.extend_from_slice(b"\",\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteOffset\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\"}]}");
+
+    let mesh = match parse_gltf_with_options(
+        json_data.as_slice(),
+        Some("/tmp/ratshade_nonexistent_tex_dir_v05"),
+        1,
+    ) {
+        Ok(m) => m,
+        Err(_) => panic!("gltf with missing external texture should degrade to 0x0 placeholder"),
+    };
+    assert_mesh_invariants(&mesh);
+    assert!(mesh.textures.len() == 1);
+    assert!(mesh.textures[0].width == 0 && mesh.textures[0].height == 0);
+    let diag = compute_diagnostics(&mesh);
+    assert!(diag.texture_count == 1 && diag.valid_texture_count == 0);
+    assert!(diag.missing_texture_refs == 1);
+
+    // Corrupt external image file also degrades to a 0x0 placeholder in `.gltf`.
+    let dir = "/tmp/ratshade_corrupt_tex_dir_v05";
+    let _ = std::fs::remove_dir_all(dir);
+    let _ = std::fs::create_dir_all(dir);
+    let _ = std::fs::write("/tmp/ratshade_corrupt_tex_dir_v05/does_not_exist.png", b"not-an-image");
+    let bad_res = parse_gltf_with_options(json_data.as_slice(), Some(dir), 1);
+    let _ = std::fs::remove_dir_all(dir);
+    let bad_mesh = match bad_res {
+        Ok(m) => m,
+        Err(_) => panic!("gltf with corrupt external texture should degrade to 0x0 placeholder"),
+    };
+    let bad_diag = compute_diagnostics(&bad_mesh);
+    assert!(bad_diag.valid_texture_count == 0 && bad_diag.missing_texture_refs == 1);
+}
+
+#[test]
+fn blend_missing_packed_image_emits_placeholder() {
+    let b = build_shader_node_blend_opt(0, false);
+    let m = match parse_blend(b.as_slice()) {
+        Ok(m) => m,
+        Err(_) => panic!("blend with missing packed image failed"),
+    };
+    assert_mesh_invariants(&m);
+    assert!(m.textures.len() == 1);
+    assert!(m.textures[0].width == 0 && m.textures[0].height == 0);
+    let d = compute_diagnostics(&m);
+    assert!(d.texture_count == 1 && d.valid_texture_count == 0);
+    assert!(d.missing_texture_refs == 1);
+}
+
+#[test]
+fn public_parse_json_roundtrip() {
+    let src = b"{\"ok\":true,\"n\":42,\"x\":1.5,\"s\":\"a\\/b\\n\",\"v3\":[1,2,3],\"v4\":[4,5,6,7],\"nil\":null}";
+    let doc: JsonDoc<'_> = match parse_json(src) {
+        Ok(d) => d,
+        Err(_) => panic!("public parse_json failed"),
+    };
+    assert!(matches!(doc.val(doc.root), Some(JsonVal::Obj(_, _))));
+    let ok_id = match doc.obj_get(doc.root, b"ok") {
+        Some(id) => id,
+        None => panic!("missing ok"),
+    };
+    assert!(matches!(doc.as_bool(ok_id), Some(true)));
+    let n_id = match doc.obj_get(doc.root, b"n") {
+        Some(id) => id,
+        None => panic!("missing n"),
+    };
+    assert!(matches!(doc.as_usize(n_id), Some(42)));
+    let x_id = match doc.obj_get(doc.root, b"x") {
+        Some(id) => id,
+        None => panic!("missing x"),
+    };
+    match doc.as_f64(x_id) {
+        Some(v) => assert!(v.is_finite() && v > 1.49 && v < 1.51),
+        None => panic!("missing f64"),
+    }
+    match doc.as_f32(x_id) {
+        Some(v) => assert!(approx_eq(v, 1.5, 1.0e-5)),
+        None => panic!("missing f32"),
+    }
+    let s_id = match doc.obj_get(doc.root, b"s") {
+        Some(id) => id,
+        None => panic!("missing s"),
+    };
+    assert!(doc.as_str_eq(s_id, b"a\\/b\\n"));
+    let unescaped = match doc.as_str_unescaped(s_id) {
+        Some(bytes) => bytes,
+        None => panic!("unescape failed"),
+    };
+    assert!(unescaped.len() == 4);
+    assert!(unescaped[0] == b'a' && unescaped[1] == b'/' && unescaped[2] == b'b' && unescaped[3] == b'\n');
+    let v3_id = match doc.obj_get(doc.root, b"v3") {
+        Some(id) => id,
+        None => panic!("missing v3"),
+    };
+    assert!(doc.arr_len(v3_id) == 3);
+    assert!(doc.arr_get(v3_id, 1).is_some());
+    let v3 = match doc.as_vec3(v3_id) {
+        Some(v) => v,
+        None => panic!("as_vec3 failed"),
+    };
+    assert!(approx_eq(v3.x, 1.0, 1.0e-5) && approx_eq(v3.y, 2.0, 1.0e-5) && approx_eq(v3.z, 3.0, 1.0e-5));
+    let v4_id = match doc.obj_get(doc.root, b"v4") {
+        Some(id) => id,
+        None => panic!("missing v4"),
+    };
+    let v4 = match doc.as_vec4(v4_id) {
+        Some(v) => v,
+        None => panic!("as_vec4 failed"),
+    };
+    assert!(approx_eq(v4.x, 4.0, 1.0e-5) && approx_eq(v4.w, 7.0, 1.0e-5));
+    let nil_id = match doc.obj_get(doc.root, b"nil") {
+        Some(id) => id,
+        None => panic!("missing nil"),
+    };
+    assert!(matches!(doc.val(nil_id), Some(JsonVal::Null)));
 }

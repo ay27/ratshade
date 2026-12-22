@@ -1,13 +1,20 @@
 //! Mesh topology diagnostics and axis-aligned bounding box computation.
 
 use core::cmp::Ordering;
+use core::num::MaybeNan;
+use core::num::casts::FloatCast;
 
 use crate::types::{
-    Mesh, MeshStats, Vec3, is_finite_vec3, vec3_to_f64, vec3_zero, vec3f64_cross, vec3f64_len,
-    vec3f64_sub,
+    Mesh, MeshDiagnostics, MeshStats, Texture, Vec2, Vec3, Vec3f64, finite_f64_from_maybe,
+    is_finite_vec2, is_finite_vec3, vec2_zero, vec3_to_f64, vec3_zero, vec3f64_add, vec3f64_cross,
+    vec3f64_len, vec3f64_sub,
 };
 
 const DEGENERATE_AREA2_EPS: f64 = 1.0e-12;
+const UV_ZERO_EPS: f64 = 1.0e-12;
+const UV_UNIT_MIN: f64 = -1.0e-4;
+const UV_UNIT_MAX: f64 = 1.0001;
+const INVERTED_NORMAL_DOT_THRESHOLD: f64 = -0.1;
 
 #[derive(Clone, Copy, Drop)]
 struct Edge {
@@ -144,5 +151,403 @@ pub fn compute_stats(mesh: &Mesh) -> MeshStats {
         non_manifold_edges,
         bbox_min,
         bbox_max,
+    }
+}
+
+#[derive(Clone, Copy, Drop)]
+struct DirEdge {
+    a: usize,
+    b: usize,
+    dir: bool,
+}
+
+fn make_dir_edge(u: usize, v: usize) -> DirEdge {
+    if u < v {
+        DirEdge { a: u, b: v, dir: true }
+    } else {
+        DirEdge { a: v, b: u, dir: false }
+    }
+}
+
+fn cmp_dir_edge(x: &DirEdge, y: &DirEdge) -> Ordering {
+    if x.a < y.a {
+        Ordering::Less
+    } else if x.a > y.a {
+        Ordering::Greater
+    } else if x.b < y.b {
+        Ordering::Less
+    } else if x.b > y.b {
+        Ordering::Greater
+    } else {
+        Ordering::Equal
+    }
+}
+
+fn dsu_find(parent: &mut [usize], start: usize) -> usize {
+    if start >= parent.len() {
+        return start;
+    }
+    let mut x = start;
+    let mut steps: usize = 0;
+    while steps < parent.len() {
+        if x >= parent.len() {
+            break;
+        }
+        let px = parent[x];
+        if px >= parent.len() || px == x {
+            return x;
+        }
+        let ppx = parent[px];
+        if ppx < parent.len() {
+            parent[x] = ppx;
+            x = ppx;
+        } else {
+            return px;
+        }
+        steps += 1;
+    }
+    if x < parent.len() { x } else { start }
+}
+
+fn dsu_union(parent: &mut [usize], rank: &mut [u8], a: usize, b: usize) {
+    let ra = dsu_find(parent, a);
+    let rb = dsu_find(parent, b);
+    if ra == rb || ra >= parent.len() || rb >= parent.len() {
+        return;
+    }
+    if ra >= rank.len() || rb >= rank.len() {
+        parent[rb] = ra;
+        return;
+    }
+    if rank[ra] < rank[rb] {
+        parent[ra] = rb;
+    } else if rank[ra] > rank[rb] {
+        parent[rb] = ra;
+    } else {
+        parent[rb] = ra;
+        rank[ra] = rank[ra].saturating_add(1);
+    }
+}
+
+fn vec3f64_normalize(v: Vec3f64) -> Option<Vec3f64> {
+    if !v.x.is_finite() || !v.y.is_finite() || !v.z.is_finite() {
+        return None;
+    }
+    let max_abs = v.x.abs().max(v.y.abs()).max(v.z.abs());
+    if !(max_abs > 1.0e-30) {
+        return None;
+    }
+    let dm = MaybeNan::new(max_abs);
+    let sx = MaybeNan::new(v.x) / dm;
+    let sy = MaybeNan::new(v.y) / dm;
+    let sz = MaybeNan::new(v.z) / dm;
+    let len = (sx * sx + sy * sy + sz * sz).sqrt();
+    if len.is_nan() {
+        return None;
+    }
+    let nx = finite_f64_from_maybe(sx / len)?;
+    let ny = finite_f64_from_maybe(sy / len)?;
+    let nz = finite_f64_from_maybe(sz / len)?;
+    Some(Vec3f64 { x: nx, y: ny, z: nz })
+}
+
+fn vec3f64_dot(a: Vec3f64, b: Vec3f64) -> Option<f64> {
+    let p0 = MaybeNan::new(a.x) * MaybeNan::new(b.x);
+    let p1 = MaybeNan::new(a.y) * MaybeNan::new(b.y);
+    let p2 = MaybeNan::new(a.z) * MaybeNan::new(b.z);
+    finite_f64_from_maybe(p0 + p1 + p2)
+}
+
+fn is_inverted_normal_tri(p0: Vec3, p1: Vec3, p2: Vec3, n0: Vec3, n1: Vec3, n2: Vec3) -> bool {
+    if !is_finite_vec3(p0)
+        || !is_finite_vec3(p1)
+        || !is_finite_vec3(p2)
+        || !is_finite_vec3(n0)
+        || !is_finite_vec3(n1)
+        || !is_finite_vec3(n2)
+    {
+        return false;
+    }
+    let d0 = vec3_to_f64(p0);
+    let d1 = vec3_to_f64(p1);
+    let d2 = vec3_to_f64(p2);
+    let e1 = match vec3f64_sub(d1, d0) {
+        Some(v) => v,
+        None => return false,
+    };
+    let e2 = match vec3f64_sub(d2, d0) {
+        Some(v) => v,
+        None => return false,
+    };
+    let cross = match vec3f64_cross(e1, e2) {
+        Some(v) => v,
+        None => return false,
+    };
+    let face_n = match vec3f64_normalize(cross) {
+        Some(v) => v,
+        None => return false,
+    };
+    let s01 = match vec3f64_add(vec3_to_f64(n0), vec3_to_f64(n1)) {
+        Some(v) => v,
+        None => return false,
+    };
+    let nsum = match vec3f64_add(s01, vec3_to_f64(n2)) {
+        Some(v) => v,
+        None => return false,
+    };
+    let vn = match vec3f64_normalize(nsum) {
+        Some(v) => v,
+        None => return false,
+    };
+    match vec3f64_dot(face_n, vn) {
+        Some(d) => d < INVERTED_NORMAL_DOT_THRESHOLD,
+        None => false,
+    }
+}
+
+fn is_zero_uv(uv: Vec2) -> bool {
+    if !is_finite_vec2(uv) {
+        return false;
+    }
+    let u: f64 = FloatCast::cast(uv.u);
+    let v: f64 = FloatCast::cast(uv.v);
+    u.abs() < UV_ZERO_EPS && v.abs() < UV_ZERO_EPS
+}
+
+fn is_uv_out_of_unit_box(uv: Vec2) -> bool {
+    if !is_finite_vec2(uv) {
+        return false;
+    }
+    let u: f64 = FloatCast::cast(uv.u);
+    let v: f64 = FloatCast::cast(uv.v);
+    u < UV_UNIT_MIN || u > UV_UNIT_MAX || v < UV_UNIT_MIN || v > UV_UNIT_MAX
+}
+
+fn update_uv_bounds(uv: Vec2, has_finite_uv: &mut bool, uv_min: &mut Vec2, uv_max: &mut Vec2) {
+    if is_finite_vec2(uv) {
+        if !*has_finite_uv {
+            *uv_min = uv;
+            *uv_max = uv;
+            *has_finite_uv = true;
+        } else {
+            *uv_min = Vec2 {
+                u: uv_min.u.min(uv.u),
+                v: uv_min.v.min(uv.v),
+            };
+            *uv_max = Vec2 {
+                u: uv_max.u.max(uv.u),
+                v: uv_max.v.max(uv.v),
+            };
+        }
+    }
+}
+
+fn is_valid_texture(tex: &Texture) -> bool {
+    if tex.width == 0 || tex.height == 0 {
+        return false;
+    }
+    match tex.width.checked_mul(tex.height) {
+        Some(px_count) => match px_count.checked_mul(4) {
+            Some(need) => tex.pixels.len() >= need,
+            None => false,
+        },
+        None => false,
+    }
+}
+
+fn is_missing_tex_ref(slot: Option<usize>, textures: &[Texture]) -> bool {
+    match slot {
+        Some(idx) => {
+            if idx >= textures.len() {
+                true
+            } else {
+                !is_valid_texture(&textures[idx])
+            }
+        }
+        None => false,
+    }
+}
+
+pub fn compute_diagnostics(mesh: &Mesh) -> MeshDiagnostics {
+    let stats = compute_stats(mesh);
+    let positions = &mesh.positions;
+    let normals = &mesh.normals;
+    let triangles = &mesh.triangles;
+    let vlen = positions.len();
+    let tlen = triangles.len();
+    let has_normals = normals.len() == vlen;
+
+    let mut parent: Vec<usize> = Vec::with_capacity(vlen);
+    let mut rank: Vec<u8> = Vec::with_capacity(vlen);
+    let mut used: Vec<bool> = Vec::with_capacity(vlen);
+    let mut vi: usize = 0;
+    while vi < vlen {
+        parent.push(vi);
+        rank.push(0);
+        used.push(false);
+        vi += 1;
+    }
+
+    let mut dir_edges: Vec<DirEdge> = Vec::with_capacity(tlen.saturating_mul(3));
+    let mut inverted_normal_triangles: usize = 0;
+    let mut valid_triangles: usize = 0;
+    let mut missing_uv_triangles: usize = 0;
+    let mut has_finite_uv = false;
+    let mut uv_min = vec2_zero();
+    let mut uv_max = vec2_zero();
+    let mut uv_out_of_unit_box: usize = 0;
+
+    let mut ti: usize = 0;
+    while ti < tlen {
+        let tri = triangles[ti];
+        if tri.i0 < vlen && tri.i1 < vlen && tri.i2 < vlen {
+            valid_triangles = valid_triangles.saturating_add(1);
+            if tri.i0 < used.len() && tri.i1 < used.len() && tri.i2 < used.len() {
+                used[tri.i0] = true;
+                used[tri.i1] = true;
+                used[tri.i2] = true;
+            }
+            dsu_union(parent.as_mut_slice(), rank.as_mut_slice(), tri.i0, tri.i1);
+            dsu_union(parent.as_mut_slice(), rank.as_mut_slice(), tri.i1, tri.i2);
+
+            let has_non_finite_uv =
+                !is_finite_vec2(tri.uv0) || !is_finite_vec2(tri.uv1) || !is_finite_vec2(tri.uv2);
+            let all_zero_uv =
+                is_zero_uv(tri.uv0) && is_zero_uv(tri.uv1) && is_zero_uv(tri.uv2);
+            if has_non_finite_uv || all_zero_uv {
+                missing_uv_triangles = missing_uv_triangles.saturating_add(1);
+            }
+            update_uv_bounds(tri.uv0, &mut has_finite_uv, &mut uv_min, &mut uv_max);
+            update_uv_bounds(tri.uv1, &mut has_finite_uv, &mut uv_min, &mut uv_max);
+            update_uv_bounds(tri.uv2, &mut has_finite_uv, &mut uv_min, &mut uv_max);
+            if is_uv_out_of_unit_box(tri.uv0)
+                || is_uv_out_of_unit_box(tri.uv1)
+                || is_uv_out_of_unit_box(tri.uv2)
+            {
+                uv_out_of_unit_box = uv_out_of_unit_box.saturating_add(1);
+            }
+
+            if tri.i0 != tri.i1 && tri.i1 != tri.i2 && tri.i0 != tri.i2 {
+                let p0 = positions[tri.i0];
+                let p1 = positions[tri.i1];
+                let p2 = positions[tri.i2];
+                if !is_degenerate_area(p0, p1, p2) {
+                    dir_edges.push(make_dir_edge(tri.i0, tri.i1));
+                    dir_edges.push(make_dir_edge(tri.i1, tri.i2));
+                    dir_edges.push(make_dir_edge(tri.i2, tri.i0));
+                    if has_normals
+                        && tri.i0 < normals.len()
+                        && tri.i1 < normals.len()
+                        && tri.i2 < normals.len()
+                        && is_inverted_normal_tri(
+                            p0,
+                            p1,
+                            p2,
+                            normals[tri.i0],
+                            normals[tri.i1],
+                            normals[tri.i2],
+                        )
+                    {
+                        inverted_normal_triangles = inverted_normal_triangles.saturating_add(1);
+                    }
+                }
+            }
+        }
+        ti += 1;
+    }
+
+    dir_edges.as_mut_slice().sort_unstable_by(|a, b| cmp_dir_edge(a, b));
+
+    let mut flipped_winding_edges: usize = 0;
+    let mut ei: usize = 0;
+    while ei < dir_edges.len() {
+        let cur = dir_edges[ei];
+        let mut count: usize = 1;
+        let mut all_same_dir = true;
+        ei += 1;
+        while ei < dir_edges.len() && dir_edges[ei].a == cur.a && dir_edges[ei].b == cur.b {
+            if dir_edges[ei].dir != cur.dir {
+                all_same_dir = false;
+            }
+            count = count.saturating_add(1);
+            ei += 1;
+        }
+        if count == 2 && all_same_dir {
+            flipped_winding_edges = flipped_winding_edges.saturating_add(1);
+        }
+    }
+
+    let mut is_root_seen: Vec<bool> = Vec::with_capacity(vlen);
+    let mut ri: usize = 0;
+    while ri < vlen {
+        is_root_seen.push(false);
+        ri += 1;
+    }
+    let mut connected_components: usize = 0;
+    let mut ci: usize = 0;
+    while ci < vlen {
+        if ci < used.len() && used[ci] {
+            let root = dsu_find(parent.as_mut_slice(), ci);
+            if root < is_root_seen.len() && !is_root_seen[root] {
+                is_root_seen[root] = true;
+                connected_components = connected_components.saturating_add(1);
+            }
+        }
+        ci += 1;
+    }
+
+    let has_uvs = valid_triangles > 0 && missing_uv_triangles < valid_triangles;
+
+    let material_count = mesh.materials.len();
+    let texture_count = mesh.textures.len();
+    let mut valid_texture_count: usize = 0;
+    let mut texture_bytes: usize = 0;
+    let mut txi: usize = 0;
+    while txi < texture_count {
+        let tex = &mesh.textures[txi];
+        if is_valid_texture(tex) {
+            valid_texture_count = valid_texture_count.saturating_add(1);
+        }
+        texture_bytes = texture_bytes.saturating_add(tex.pixels.len());
+        txi += 1;
+    }
+
+    let mut missing_texture_refs: usize = 0;
+    let mut mi: usize = 0;
+    while mi < material_count {
+        let mat = &mesh.materials[mi];
+        if is_missing_tex_ref(mat.base_color_tex, mesh.textures.as_slice()) {
+            missing_texture_refs = missing_texture_refs.saturating_add(1);
+        }
+        if is_missing_tex_ref(mat.metallic_roughness_tex, mesh.textures.as_slice()) {
+            missing_texture_refs = missing_texture_refs.saturating_add(1);
+        }
+        if is_missing_tex_ref(mat.normal_tex, mesh.textures.as_slice()) {
+            missing_texture_refs = missing_texture_refs.saturating_add(1);
+        }
+        if is_missing_tex_ref(mat.occlusion_tex, mesh.textures.as_slice()) {
+            missing_texture_refs = missing_texture_refs.saturating_add(1);
+        }
+        if is_missing_tex_ref(mat.emissive_tex, mesh.textures.as_slice()) {
+            missing_texture_refs = missing_texture_refs.saturating_add(1);
+        }
+        mi += 1;
+    }
+
+    MeshDiagnostics {
+        stats,
+        connected_components,
+        flipped_winding_edges,
+        inverted_normal_triangles,
+        has_uvs,
+        missing_uv_triangles,
+        uv_min,
+        uv_max,
+        uv_out_of_unit_box,
+        material_count,
+        texture_count,
+        valid_texture_count,
+        missing_texture_refs,
+        texture_bytes,
     }
 }
