@@ -10,12 +10,15 @@ use crate::types::{
     BinaryOp, Builtin1, Builtin2, Builtin3, Builtin4, Comp, InputKind, UnaryOp, Value,
 };
 
+ghost { from native.List use get_elem?, set };
+
 /// Single flat register bytecode instruction.
 #[derive(Clone, Copy, Drop)]
 pub enum Instr {
     LoadConst(usize, Value),
     LoadInput(usize, InputKind),
     Copy(usize, usize),
+    ToBool(usize, usize),
     UnOp(usize, UnaryOp, usize),
     BinOp(usize, BinaryOp, usize, usize),
     Call1(usize, Builtin1, usize),
@@ -44,6 +47,7 @@ struct Compiler {
 }
 
 impl Compiler {
+    #[total]
     fn new(max_locals: usize) -> Compiler
         ensures next_eq { result.next_reg ≡ max_locals }
         ensures max_eq { result.max_regs ≡ max_locals }
@@ -56,6 +60,7 @@ impl Compiler {
         }
     }
 
+    #[total]
     fn alloc_reg(&mut self) -> usize
         requires { self.old.next_reg < 0x1000_0000 }
         ensures eq { result ≡ self.old.next_reg }
@@ -72,6 +77,7 @@ impl Compiler {
         r
     }
 
+    #[total]
     fn free_reg(&mut self)
         ensures code_same { self.new.code ≡ self.old.code }
         ensures max_same { self.new.max_regs ≡ self.old.max_regs }
@@ -82,11 +88,13 @@ impl Compiler {
         }
     }
 
+    #[total]
     fn emit(&mut self, instr: Instr) -> usize
         requires code_ok { specs.valid_code self.old.max_regs self.old.code }
         requires instr_ok { specs.valid_instr self.old.max_regs (length self.old.code + 1) (length self.old.code) instr }
         ensures id { result ≡ length self.old.code }
         ensures len { length self.new.code ≡ length self.old.code + 1 }
+        ensures code_push { self.new.code ≡ self.old.code ++ [ instr ] }
         ensures next_same { self.new.next_reg ≡ self.old.next_reg }
         ensures max_same { self.new.max_regs ≡ self.old.max_regs }
         ensures code_ok { specs.valid_code self.new.max_regs self.new.code }
@@ -96,11 +104,13 @@ impl Compiler {
         pc
     }
 
+    #[total]
     fn patch_at(&mut self, pc: usize, instr: Instr)
         requires pc_ok { pc < length self.old.code }
         requires code_ok { specs.valid_code self.old.max_regs self.old.code }
         requires instr_ok { specs.valid_instr self.old.max_regs (length self.old.code) pc instr }
         ensures len_same { length self.new.code ≡ length self.old.code }
+        ensures code_set { self.new.code ≡ set self.old.code pc instr }
         ensures next_same { self.new.next_reg ≡ self.old.next_reg }
         ensures max_same { self.new.max_regs ≡ self.old.max_regs }
         ensures code_ok { specs.valid_code self.new.max_regs self.new.code }
@@ -108,17 +118,22 @@ impl Compiler {
         self.code[pc] = instr;
     }
 
+    #[total]
     fn compile_into(&mut self, ast: &TypedAst, mut node_id: usize, dst: usize, depth: usize)
         requires depth_ok { depth ≤ 128 }
-        requires dst_ok { dst < self.old.max_regs }
+        requires locals_le_next { ast.now.max_locals ≤ self.old.next_reg }
+        requires next_le_max { self.old.next_reg ≤ self.old.max_regs }
+        requires dst_ge_locals { ast.now.max_locals ≤ dst }
+        requires dst_lt_next { dst < self.old.next_reg }
         requires reg_ok { self.old.next_reg + 4 * (128 - depth) < 0x1000_0000 }
         requires ast_ok { specs.valid_typed_ast ast.now }
-        requires locals_fit { ast.now.max_locals ≤ self.old.max_regs }
         requires code_ok { specs.valid_code self.old.max_regs self.old.code }
         ensures code_grows { length self.old.code ≤ length self.new.code }
+        ensures code_prefix { take (length self.old.code) self.new.code ≡ self.old.code }
         ensures reg_same { self.new.next_reg ≡ self.old.next_reg }
         ensures max_grows { self.old.max_regs ≤ self.new.max_regs }
         ensures code_ok { specs.valid_code self.new.max_regs self.new.code }
+        ensures correct { specs.CompileCorrect ast.now self.old.next_reg dst depth node_id self.new.code self.new.max_regs (length self.old.code) (length self.new.code) }
     {
         if depth >= MAX_DEPTH {
             self.emit(Instr::LoadConst(dst, Value::Float(0.0)));
@@ -180,22 +195,30 @@ impl Compiler {
                 TypedKind::Binary { op, lhs, rhs } => match op {
                     BinaryOp::And => {
                         self.compile_into(ast, lhs, dst, depth + 1);
-                        let ph_end = self.code.len() + 1;
-                        let jmp_end = self.emit(Instr::JumpIfFalse(dst, ph_end));
+                        let ph_false = self.code.len() + 1;
+                        let jmp_false = self.emit(Instr::JumpIfFalse(dst, ph_false));
                         self.compile_into(ast, rhs, dst, depth + 1);
+                        self.emit(Instr::ToBool(dst, dst));
+                        let ph_end = self.code.len() + 1;
+                        let jmp_end = self.emit(Instr::Jump(ph_end));
+                        let false_pc = self.code.len();
+                        self.patch_at(jmp_false, Instr::JumpIfFalse(dst, false_pc));
+                        self.emit(Instr::LoadConst(dst, Value::Bool(false)));
                         let end_pc = self.code.len();
-                        self.patch_at(jmp_end, Instr::JumpIfFalse(dst, end_pc));
+                        self.patch_at(jmp_end, Instr::Jump(end_pc));
                         return;
                     }
                     BinaryOp::Or => {
                         self.compile_into(ast, lhs, dst, depth + 1);
                         let ph_rhs = self.code.len() + 1;
                         let jmp_rhs = self.emit(Instr::JumpIfFalse(dst, ph_rhs));
+                        self.emit(Instr::LoadConst(dst, Value::Bool(true)));
                         let ph_end = self.code.len() + 1;
                         let jmp_end = self.emit(Instr::Jump(ph_end));
                         let rhs_pc = self.code.len();
                         self.patch_at(jmp_rhs, Instr::JumpIfFalse(dst, rhs_pc));
                         self.compile_into(ast, rhs, dst, depth + 1);
+                        self.emit(Instr::ToBool(dst, dst));
                         let end_pc = self.code.len();
                         self.patch_at(jmp_end, Instr::Jump(end_pc));
                         return;
@@ -270,9 +293,11 @@ impl Compiler {
 }
 
 /// Compile a statically typed shader AST to flat register bytecode.
+#[total]
 pub fn compile(ast: &TypedAst) -> Program
     requires ast_ok { specs.valid_typed_ast ast.now }
     ensures valid { specs.valid_program result }
+    ensures equiv { (ctx : _) → specs.denote_vm result ctx ≡ specs.denote_ast ast.now ctx }
 {
     let mut compiler = Compiler::new(ast.max_locals);
     let r_root = compiler.alloc_reg();

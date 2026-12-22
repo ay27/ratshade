@@ -1,0 +1,2475 @@
+from RattleGenerated.Prelude use ThisTarget
+mod Equiv ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_back, at_front, at_set_other, at_set_same, at_take
+from Rattle.shader_dsl.crate.needs use
+    bytecode-compile-returns-clause-equiv-goal,
+    bytecode-impl-Compiler-compile_into-loop-node_id-init-goal,
+    bytecode-impl-Compiler-compile_into-loop-node_id-preserved-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-And-clause-code_prefix-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-And-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Call1-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Call2-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Call3-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Call4-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-If-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-LitConst-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-LoadInput-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-LoadLocal-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Or-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Swizzle-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in-Unary-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-in_default-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-then-depth-ge128-clause-correct-goal,
+    bytecode-impl-Compiler-compile_into-returns-then-node_id-len-clause-correct-goal
+from Rattle.shader_dsl.specs use valid_code, valid_typed_ast, valid_typed_kind
+from Rattle.shader_dsl.specs.Primitives use
+    f32_zero, rgb_zero, spec_as_bool, spec_as_vec3, spec_eval_binary, spec_eval_builtin1,
+    spec_eval_builtin2, spec_eval_builtin3, spec_eval_builtin4, spec_eval_swizzle, spec_eval_unary,
+    spec_load_input, spec_sanitize_rgb
+from Rattle.shader_dsl.specs.Semantics use
+    CompileCorrect, ExecSegment, LetChainCorrect, code_agrees, denote_ast, denote_chain,
+    denote_node, denote_non_let, denote_vm, reg_get, run_vm_steps, step_vm, zero_values
+from Rattle.shader_dsl.types use
+    bytecode-Instr, bytecode-Program, typecheck-TypedAst, typecheck-TypedKind, typecheck-TypedNode,
+    types-BinaryOp, types-Builtin1, types-Builtin2, types-Builtin3, types-Builtin4, types-Comp,
+    types-FragCtx, types-InputKind, types-Rgb, types-UnaryOp, types-Value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, min, not, refl, take,
+    true, ℕ, ◌&&◌, ◌++◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use
+    get_elem?, get_elem?-eq-none, length-take_of_le, lengths, set, take-append_of_le, take-length,
+    take-set, take-set_of_le, take-take, take_left
+from std.Path use ap, subst, sym, ◌∙◌
+
+pub zero_values-len : (n : ℕ) → length (zero_values n) ≡ n
+unfolding zero_values
+zero_values-len zero = refl
+zero_values-len (suc n) =
+  let ih : length (zero_values n) ≡ n = zero_values-len n in
+  grind (ih, lengths)
+
+pub zero_values-snoc :
+  (n : ℕ) → zero_values n ++ [ types-Value.Float f32_zero ] ≡ zero_values (suc n)
+unfolding zero_values
+zero_values-snoc zero = refl
+zero_values-snoc (suc n) = ap (λ xs. types-Value.Float f32_zero ∷ xs) (zero_values-snoc n)
+
+pub zero_values-take :
+  (m n : ℕ) → m ≤ n → take m (zero_values n) ≡ zero_values m
+unfolding zero_values
+zero_values-take zero _ _ = refl
+zero_values-take (suc m) zero h = grind h
+zero_values-take (suc m) (suc n) h =
+  ap (λ xs. types-Value.Float f32_zero ∷ xs) (zero_values-take m n omega)
+
+pub reg_get-some :
+  (xs : List types-Value) (i : ℕ) (v : types-Value) →
+  get_elem? xs i ≡ Some v →
+  reg_get xs i ≡ v
+reg_get-some xs i v h = grind h
+
+pub reg_get-none :
+  (xs : List types-Value) (i : ℕ) →
+  length xs ≤ i →
+  reg_get xs i ≡ types-Value.Float f32_zero
+reg_get-none xs i h = grind (h, get_elem?-eq-none)
+
+pub ltb-true : (a b : ℕ) → a < b → ltb a b ≡ true
+ltb-true a b h = grind h
+
+pub ltb-false : (a b : ℕ) → b ≤ a → ltb a b ≡ false
+ltb-false a b h = grind h
+
+pub denote_chain-fuel-irrel-kind :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx)
+  (eval_sub : ℕ → List types-Value → types-Value × List types-Value) →
+  (k1 k2 node_id : ℕ) (locals : List types-Value)
+  (node : typecheck-TypedNode) (k : typecheck-TypedKind) →
+  get_elem? ast.nodes node_id ≡ Some node →
+  node.kind ≡ k →
+  valid_typed_kind ast.max_locals node_id k →
+  node_id < suc k1 → node_id < suc k2 →
+  ( (f1 f2 nid : ℕ) (loc : List types-Value) →
+    nid < f1 → nid < f2 → f1 ≤ k1 →
+    denote_chain ast ctx eval_sub f1 nid loc ≡ denote_chain ast ctx eval_sub f2 nid loc ) →
+  denote_chain ast ctx eval_sub (suc k1) node_id locals
+    ≡ denote_chain ast ctx eval_sub (suc k2) node_id locals
+unfolding denote_chain
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Let slot init body) hopt hk hvk h1 h2 ih =
+  let hbody : body < node_id = hvk.2 in
+  let r = eval_sub init locals in
+  let locals1 = cond (ltb slot (length r.1)) (set r.1 slot r.0) r.1 in
+  let hstep : denote_chain ast ctx eval_sub k1 body locals1
+              ≡ denote_chain ast ctx eval_sub k2 body locals1 =
+    ih k1 k2 body locals1 omega omega omega in
+  grind (hopt, hk, hstep)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.LitConst _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.LoadInput _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.LoadLocal _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.If _ _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Unary _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Binary _ _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Swizzle _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Call1 _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Call2 _ _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Call3 _ _ _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node (typecheck-TypedKind.Call4 _ _ _ _ _) hopt hk _ _ _ _ = grind (hopt, hk)
+
+pub denote_chain-fuel-irrel-aux :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx)
+  (eval_sub : ℕ → List types-Value → types-Value × List types-Value) →
+  valid_typed_ast ast →
+  (k1 k2 node_id : ℕ) (locals : List types-Value)
+  (opt : Option typecheck-TypedNode) →
+  get_elem? ast.nodes node_id ≡ opt →
+  node_id < suc k1 → node_id < suc k2 →
+  ( (f1 f2 nid : ℕ) (loc : List types-Value) →
+    nid < f1 → nid < f2 → f1 ≤ k1 →
+    denote_chain ast ctx eval_sub f1 nid loc ≡ denote_chain ast ctx eval_sub f2 nid loc ) →
+  denote_chain ast ctx eval_sub (suc k1) node_id locals
+    ≡ denote_chain ast ctx eval_sub (suc k2) node_id locals
+unfolding denote_chain
+denote_chain-fuel-irrel-aux ast ctx eval_sub hast k1 k2 node_id locals None hopt h1 h2 ih =
+  grind hopt
+denote_chain-fuel-irrel-aux ast ctx eval_sub hast k1 k2 node_id locals (Some node) hopt h1 h2 ih =
+  denote_chain-fuel-irrel-kind ast ctx eval_sub k1 k2 node_id locals node node.kind
+    hopt refl (hast.1 node_id node hopt) h1 h2 ih
+
+pub denote_chain-fuel-irrel-bound :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx)
+  (eval_sub : ℕ → List types-Value → types-Value × List types-Value) →
+  valid_typed_ast ast →
+  (bound f1 f2 node_id : ℕ) (locals : List types-Value) →
+  node_id < f1 → node_id < f2 → f1 ≤ bound →
+  denote_chain ast ctx eval_sub f1 node_id locals ≡ denote_chain ast ctx eval_sub f2 node_id locals
+denote_chain-fuel-irrel-bound _ _ _ _ zero zero _ _ _ h1 _ _ = grind h1
+denote_chain-fuel-irrel-bound _ _ _ _ zero (suc _) _ _ _ _ _ hb = grind hb
+denote_chain-fuel-irrel-bound _ _ _ _ (suc _) zero _ _ _ h1 _ _ = grind h1
+denote_chain-fuel-irrel-bound _ _ _ _ (suc _) (suc _) zero _ _ _ h2 _ = grind h2
+denote_chain-fuel-irrel-bound ast ctx eval_sub hast (suc b) (suc k1) (suc k2) node_id locals h1 h2 hb =
+  denote_chain-fuel-irrel-aux ast ctx eval_sub hast k1 k2 node_id locals
+    (get_elem? ast.nodes node_id) refl h1 h2
+    (λ f1' f2' nid loc hf1 hf2 hle.
+      denote_chain-fuel-irrel-bound ast ctx eval_sub hast b f1' f2' nid loc hf1 hf2 omega)
+
+pub denote_chain-fuel-irrel :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx)
+  (eval_sub : ℕ → List types-Value → types-Value × List types-Value) →
+  valid_typed_ast ast →
+  (f1 f2 node_id : ℕ) (locals : List types-Value) →
+  node_id < f1 → node_id < f2 →
+  denote_chain ast ctx eval_sub f1 node_id locals ≡ denote_chain ast ctx eval_sub f2 node_id locals
+denote_chain-fuel-irrel ast ctx eval_sub hast f1 f2 node_id locals h1 h2 =
+  denote_chain-fuel-irrel-bound ast ctx eval_sub hast f1 f1 f2 node_id locals h1 h2 omega
+
+pub denote_node-zero :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id : ℕ) (locals : List types-Value) →
+  d ≡ 0 →
+  denote_node ast ctx d node_id locals ≡ (types-Value.Float f32_zero, locals)
+unfolding denote_node
+denote_node-zero ast ctx zero node_id locals _ = refl
+denote_node-zero ast ctx (suc _) node_id locals h = grind h
+
+pub denote_node-oob :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id : ℕ) (locals : List types-Value) →
+  length ast.nodes ≤ node_id →
+  denote_node ast ctx d node_id locals ≡ (types-Value.Float f32_zero, locals)
+unfolding denote_node denote_chain
+denote_node-oob ast ctx zero node_id locals _ = refl
+denote_node-oob ast ctx (suc d) node_id locals h = grind (h, get_elem?-eq-none)
+
+pub denote_node-let :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id slot init body : ℕ)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  valid_typed_ast ast →
+  0 < d →
+  get_elem? ast.nodes node_id ≡ Some n →
+  n.kind ≡ typecheck-TypedKind.Let slot init body →
+  let r = denote_node ast ctx (d - 1) init locals in
+  let locals1 = cond (ltb slot (length r.1)) (set r.1 slot r.0) r.1 in
+  denote_node ast ctx d node_id locals ≡ denote_node ast ctx d body locals1
+unfolding denote_node denote_chain
+denote_node-let ast ctx zero _ _ _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-let ast ctx (suc d) node_id slot init body locals n hast hpos hget hkind =
+  let hvk : valid_typed_kind ast.max_locals node_id (typecheck-TypedKind.Let slot init body) =
+    grind (hast.1 node_id n hget, hkind) in
+  let hbody : body < node_id = hvk.2 in
+  let r = denote_node ast ctx d init locals in
+  let locals1 = cond (ltb slot (length r.1)) (set r.1 slot r.0) r.1 in
+  let hfuel : denote_chain ast ctx (λ nid loc. denote_node ast ctx d nid loc) node_id body locals1
+              ≡ denote_chain ast ctx (λ nid loc. denote_node ast ctx d nid loc) (suc body) body locals1 =
+    denote_chain-fuel-irrel ast ctx (λ nid loc. denote_node ast ctx d nid loc) hast node_id (suc body) body locals1 hbody omega in
+  grind (hget, hkind, hfuel)
+
+pub denote_node-lit :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id : ℕ) (v : types-Value)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.LitConst v →
+  denote_node ast ctx d node_id locals ≡ (v, locals)
+unfolding denote_node denote_chain
+denote_node-lit _ _ zero _ _ _ _ hpos _ _ = grind hpos
+denote_node-lit _ _ (suc _) _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-input :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id : ℕ) (inp : types-InputKind)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.LoadInput inp →
+  denote_node ast ctx d node_id locals ≡ (spec_load_input inp ctx, locals)
+unfolding denote_node denote_chain
+denote_node-input _ _ zero _ _ _ _ hpos _ _ = grind hpos
+denote_node-input _ _ (suc _) _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-local :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id slot : ℕ)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.LoadLocal slot →
+  denote_node ast ctx d node_id locals ≡ (reg_get locals slot, locals)
+unfolding denote_node denote_chain
+denote_node-local _ _ zero _ _ _ _ hpos _ _ = grind hpos
+denote_node-local _ _ (suc _) _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-if :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id c t e : ℕ)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.If c t e →
+  let rc = denote_node ast ctx (d - 1) c locals in
+  denote_node ast ctx d node_id locals ≡ denote_node ast ctx (d - 1) (cond (spec_as_bool rc.0) t e) rc.1
+unfolding denote_node denote_chain
+denote_node-if _ _ zero _ _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-if _ _ (suc _) _ _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-unary :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id operand : ℕ) (op : types-UnaryOp)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Unary op operand →
+  let ro = denote_node ast ctx (d - 1) operand locals in
+  denote_node ast ctx d node_id locals ≡ (spec_eval_unary op ro.0, ro.1)
+unfolding denote_node denote_chain
+denote_node-unary _ _ zero _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-unary _ _ (suc _) _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-binary :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id lhs rhs : ℕ) (op : types-BinaryOp)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Binary op lhs rhs →
+  denote_node ast ctx d node_id locals
+    ≡ denote_non_let ctx (λ nid loc. denote_node ast ctx (d - 1) nid loc) (typecheck-TypedKind.Binary op lhs rhs) locals
+unfolding denote_node denote_chain
+denote_node-binary _ _ zero _ _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-binary _ _ (suc _) _ _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-swizzle :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id target : ℕ) (comp : types-Comp)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Swizzle target comp →
+  let rt = denote_node ast ctx (d - 1) target locals in
+  denote_node ast ctx d node_id locals ≡ (spec_eval_swizzle rt.0 comp, rt.1)
+unfolding denote_node denote_chain
+denote_node-swizzle _ _ zero _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-swizzle _ _ (suc _) _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-call1 :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id a : ℕ) (b : types-Builtin1)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Call1 b a →
+  let ra = denote_node ast ctx (d - 1) a locals in
+  denote_node ast ctx d node_id locals ≡ (spec_eval_builtin1 b ra.0, ra.1)
+unfolding denote_node denote_chain
+denote_node-call1 _ _ zero _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-call1 _ _ (suc _) _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-call2 :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id a b_id : ℕ) (b : types-Builtin2)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Call2 b a b_id →
+  let ra = denote_node ast ctx (d - 1) a locals in
+  let rb = denote_node ast ctx (d - 1) b_id ra.1 in
+  denote_node ast ctx d node_id locals ≡ (spec_eval_builtin2 b ra.0 rb.0, rb.1)
+unfolding denote_node denote_chain
+denote_node-call2 _ _ zero _ _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-call2 _ _ (suc _) _ _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-call3 :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id a b_id c : ℕ) (b : types-Builtin3)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Call3 b a b_id c →
+  let ra = denote_node ast ctx (d - 1) a locals in
+  let rb = denote_node ast ctx (d - 1) b_id ra.1 in
+  let rc = denote_node ast ctx (d - 1) c rb.1 in
+  denote_node ast ctx d node_id locals ≡ (spec_eval_builtin3 b ra.0 rb.0 rc.0, rc.1)
+unfolding denote_node denote_chain
+denote_node-call3 _ _ zero _ _ _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-call3 _ _ (suc _) _ _ _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub denote_node-call4 :
+  (ast : typecheck-TypedAst) (ctx : types-FragCtx) (d node_id a b_id c e : ℕ) (b : types-Builtin4)
+  (locals : List types-Value) (n : typecheck-TypedNode) →
+  0 < d → get_elem? ast.nodes node_id ≡ Some n → n.kind ≡ typecheck-TypedKind.Call4 b a b_id c e →
+  let ra = denote_node ast ctx (d - 1) a locals in
+  let rb = denote_node ast ctx (d - 1) b_id ra.1 in
+  let rc = denote_node ast ctx (d - 1) c rb.1 in
+  let rd = denote_node ast ctx (d - 1) e rc.1 in
+  denote_node ast ctx d node_id locals ≡ (spec_eval_builtin4 b ra.0 rb.0 rc.0 rd.0, rd.1)
+unfolding denote_node denote_chain
+denote_node-call4 _ _ zero _ _ _ _ _ _ _ _ hpos _ _ = grind hpos
+denote_node-call4 _ _ (suc _) _ _ _ _ _ _ _ _ _ hget hk = grind (hget, hk)
+
+pub run_vm_steps-unfold :
+  (code : List bytecode-Instr) (max_regs : ℕ) (ctx : types-FragCtx)
+  (fuel pc : ℕ) (regs : List types-Value) (ins : bytecode-Instr) →
+  0 < fuel →
+  get_elem? code pc ≡ Some ins →
+  run_vm_steps code max_regs ctx fuel pc regs
+    ≡ elim (step_vm max_regs ctx pc regs ins) [
+        inl rgb ↦ rgb
+        | inr next ↦ run_vm_steps code max_regs ctx (fuel - 1) next.0 next.1
+      ]
+unfolding run_vm_steps
+run_vm_steps-unfold code max_regs ctx zero pc regs ins hpos hget = grind hpos
+run_vm_steps-unfold code max_regs ctx (suc f) pc regs ins hpos hget = grind hget
+
+pub run_vm_steps-zero :
+  (code : List bytecode-Instr) (max_regs : ℕ) (ctx : types-FragCtx)
+  (fuel pc : ℕ) (regs : List types-Value) →
+  fuel ≡ 0 →
+  run_vm_steps code max_regs ctx fuel pc regs ≡ rgb_zero
+unfolding run_vm_steps
+run_vm_steps-zero _ _ _ zero _ _ _ = refl
+run_vm_steps-zero _ _ _ (suc _) _ _ h = grind h
+
+pub run_vm_steps-oob :
+  (code : List bytecode-Instr) (max_regs : ℕ) (ctx : types-FragCtx)
+  (fuel pc : ℕ) (regs : List types-Value) →
+  length code ≤ pc →
+  run_vm_steps code max_regs ctx fuel pc regs ≡ rgb_zero
+unfolding run_vm_steps
+run_vm_steps-oob _ _ _ zero _ _ _ = refl
+run_vm_steps-oob code max_regs ctx (suc f) pc regs h = grind (h, get_elem?-eq-none)
+
+pub code_agrees-refl :
+  (c : List bytecode-Instr) (lo hi : ℕ) → code_agrees c c lo hi
+code_agrees-refl _ _ _ _ _ _ = refl
+
+pub code_agrees-trans :
+  (c1 c2 c3 : List bytecode-Instr) (lo hi : ℕ) →
+  code_agrees c1 c2 lo hi →
+  code_agrees c2 c3 lo hi →
+  code_agrees c1 c3 lo hi
+code_agrees-trans c1 c2 c3 lo hi h1 h2 pc hlo hhi = h1 pc hlo hhi ∙ h2 pc hlo hhi
+
+pub code_agrees-sub :
+  (c1 c2 : List bytecode-Instr) (lo1 hi1 lo2 hi2 : ℕ) →
+  lo1 ≤ lo2 → hi2 ≤ hi1 →
+  code_agrees c1 c2 lo1 hi1 →
+  code_agrees c1 c2 lo2 hi2
+code_agrees-sub c1 c2 lo1 hi1 lo2 hi2 hlo hhi h pc hp1 hp2 = h pc omega omega
+
+pub code_agrees-push :
+  (c : List bytecode-Instr) (ins : bytecode-Instr) (lo hi : ℕ) →
+  hi ≤ length c →
+  code_agrees c (c ++ [ ins ]) lo hi
+code_agrees-push c ins lo hi hhi pc hlo hp = sym (at_front c [ ins ] pc omega)
+
+pub code_agrees-set-outside :
+  (c : List bytecode-Instr) (idx : ℕ) (ins : bytecode-Instr) (lo hi : ℕ) →
+  (idx < lo) ⊎ (hi ≤ idx) →
+  code_agrees c (set c idx ins) lo hi
+code_agrees-set-outside c idx ins lo hi hout pc hlo hhi =
+  let hneq : pc ≢ idx = elim hout [ inl l ↦ omega | inr r ↦ omega ] in
+  sym (at_set_other c idx pc ins hneq)
+
+pub exec_refl :
+  (code : List bytecode-Instr) (max_regs pc : ℕ) (ctx : types-FragCtx) (regs : List types-Value) →
+  ExecSegment code max_regs pc pc ctx regs regs
+exec_refl _ _ _ _ _ _ fuel _ _ hfuel = (fuel, hfuel, refl)
+
+pub exec_mono :
+  (c1 c2 : List bytecode-Instr) (max_regs lo hi : ℕ) (ctx : types-FragCtx) (r1 r2 : List types-Value) →
+  code_agrees c1 c2 lo hi →
+  ExecSegment c1 max_regs lo hi ctx r1 r2 →
+  ExecSegment c2 max_regs lo hi ctx r1 r2
+exec_mono c1 c2 max_regs lo hi ctx r1 r2 hag hex full_code fuel hlen hag2 hfuel =
+  hex full_code fuel hlen (code_agrees-trans c1 c2 full_code lo hi hag hag2) hfuel
+
+pub exec_seq :
+  (code : List bytecode-Instr) (max_regs p0 p1 p2 : ℕ) (ctx : types-FragCtx) (r0 r1 r2 : List types-Value) →
+  p0 ≤ p1 → p1 ≤ p2 →
+  ExecSegment code max_regs p0 p1 ctx r0 r1 →
+  ExecSegment code max_regs p1 p2 ctx r1 r2 →
+  ExecSegment code max_regs p0 p2 ctx r0 r2
+exec_seq code max_regs p0 p1 p2 ctx r0 r1 r2 h01 h12 h1 h2 full_code fuel hlen hag hfuel =
+  let res1 = h1 full_code fuel omega (code_agrees-sub code full_code p0 p2 p0 p1 omega omega hag) hfuel in
+  let res2 = h2 full_code res1.0 hlen (code_agrees-sub code full_code p0 p2 p1 p2 omega omega hag) res1.1 in
+  (res2.0, res2.1, res1.2 ∙ res2.2)
+
+pub exec_step :
+  (code : List bytecode-Instr) (max_regs pc next_pc : ℕ) (ctx : types-FragCtx)
+  (r0 r1 : List types-Value) (ins : bytecode-Instr) →
+  pc < next_pc →
+  get_elem? code pc ≡ Some ins →
+  step_vm max_regs ctx pc r0 ins ≡ inr (next_pc, r1) →
+  ExecSegment code max_regs pc next_pc ctx r0 r1
+exec_step code max_regs pc next_pc ctx r0 r1 ins hlt hget hstep full_code fuel hlen hag hfuel =
+  let hfull : get_elem? full_code pc ≡ Some ins = sym (hag pc omega hlt) ∙ hget in
+  let hpos : 0 < fuel = omega in
+  let hunfold : run_vm_steps full_code max_regs ctx fuel pc r0
+                ≡ run_vm_steps full_code max_regs ctx (fuel - 1) next_pc r1 =
+    let h1 = run_vm_steps-unfold full_code max_regs ctx fuel pc r0 ins hpos hfull in
+    grind (h1, hstep) in
+  (fuel - 1, omega, hunfold)
+
+pub bool_cases : (b : Bool) → (b ≡ true) ⊎ (b ≡ false)
+bool_cases true = inl refl
+bool_cases false = inr refl
+
+pub prefix-refl : (c : List bytecode-Instr) → take (length c) c ≡ c
+prefix-refl c = take-length c
+
+pub prefix-push : (c : List bytecode-Instr) (x : bytecode-Instr) → take (length c) (c ++ [ x ]) ≡ c
+prefix-push c x = take_left c [ x ]
+
+pub prefix-step-push :
+  (c0 c1 : List bytecode-Instr) (x : bytecode-Instr) →
+  length c0 ≤ length c1 →
+  take (length c0) c1 ≡ c0 →
+  take (length c0) (c1 ++ [ x ]) ≡ c0
+prefix-step-push c0 c1 x hle h = take-append_of_le (length c0) c1 [ x ] hle ∙ h
+
+pub prefix-step-set :
+  (c0 c1 : List bytecode-Instr) (idx : ℕ) (x : bytecode-Instr) →
+  length c0 ≤ idx →
+  take (length c0) c1 ≡ c0 →
+  take (length c0) (set c1 idx x) ≡ c0
+prefix-step-set c0 c1 idx x hle h = take-set_of_le (length c0) c1 idx x hle ∙ h
+
+pub prefix-trans :
+  (c0 c1 c2 : List bytecode-Instr) →
+  length c0 ≤ length c1 →
+  take (length c0) c1 ≡ c0 →
+  take (length c1) c2 ≡ c1 →
+  take (length c0) c2 ≡ c0
+prefix-trans c0 c1 c2 hle h1 h2 =
+  let hmin : min (length c0) (length c1) ≡ length c0 = omega in
+  let h3 : take (length c0) (take (length c1) c2) ≡ take (length c0) c2 =
+    grind (take-take (length c0) (length c1) c2, hmin) in
+  sym h3 ∙ ap (λ xs. take (length c0) xs) h2 ∙ h1
+
+pub code_agrees-of-prefix :
+  (c1 c2 : List bytecode-Instr) (lo hi : ℕ) →
+  hi ≤ length c1 →
+  take (length c1) c2 ≡ c1 →
+  code_agrees c1 c2 lo hi
+code_agrees-of-prefix c1 c2 lo hi hhi h pc hlo hpc =
+  sym (ap (λ xs. get_elem? xs pc) h) ∙ at_take c2 (length c1) pc omega
+
+pub let_chain_refl :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id : ℕ)
+  (code : List bytecode-Instr) (min_regs pc : ℕ) →
+  LetChainCorrect ast next_reg dst depth node_id node_id code min_regs pc pc
+let_chain_refl ast next_reg dst depth node_id code min_regs pc ctx max_regs regs_in hmin hlen =
+  (regs_in, hlen, refl, λ _ _ _ _. refl, exec_refl code max_regs pc ctx regs_in)
+
+pub chain_finish :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id0 cur_node_id : ℕ)
+  (code0 code1 : List bytecode-Instr) (min0 min1 start_pc cur_pc end_pc : ℕ) →
+  min0 ≤ min1 →
+  start_pc ≤ cur_pc →
+  cur_pc ≤ end_pc →
+  code_agrees code0 code1 start_pc cur_pc →
+  LetChainCorrect ast next_reg dst depth node_id0 cur_node_id code0 min0 start_pc cur_pc →
+  CompileCorrect ast next_reg dst depth cur_node_id code1 min1 cur_pc end_pc →
+  CompileCorrect ast next_reg dst depth node_id0 code1 min1 start_pc end_pc
+chain_finish ast next_reg dst depth node_id0 cur_node_id code0 code1 min0 min1 start_pc cur_pc end_pc hmin h01 h12 hag hchain hbody ctx max_regs regs_in hmax hlen =
+  let mid = hchain ctx max_regs regs_in omega hlen in
+  let out = hbody ctx max_regs mid.0 hmax mid.1 in
+  ( out.0
+  , out.1
+  , out.2 ∙ ap (λ p. p.1) mid.2
+  , out.3 ∙ ap (λ p. Some p.0) mid.2
+  , λ r hlo hhi hne. out.4 r hlo hhi hne ∙ mid.3 r hlo hhi hne
+  , exec_seq code1 max_regs start_pc cur_pc end_pc ctx regs_in mid.0 out.0 h01 h12
+      (exec_mono code0 code1 max_regs start_pc cur_pc ctx regs_in mid.0 hag mid.4)
+      out.5
+  )
+
+pub let_chain_step :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id0 cur_node_id slot init body : ℕ)
+  (n : typecheck-TypedNode)
+  (code0 code1 code2 : List bytecode-Instr) (min0 min1 start_pc cur_pc pc1 : ℕ) →
+  valid_typed_ast ast →
+  depth < 128 →
+  get_elem? ast.nodes cur_node_id ≡ Some n →
+  n.kind ≡ typecheck-TypedKind.Let slot init body →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min0 ≤ min1 →
+  next_reg < min1 →
+  start_pc ≤ cur_pc →
+  cur_pc ≤ pc1 →
+  pc1 ≡ length code1 →
+  code_agrees code0 code1 start_pc cur_pc →
+  code2 ≡ code1 ++ [ bytecode-Instr.Copy slot next_reg ] →
+  LetChainCorrect ast next_reg dst depth node_id0 cur_node_id code0 min0 start_pc cur_pc →
+  CompileCorrect ast (next_reg + 1) next_reg (depth + 1) init code1 min1 cur_pc pc1 →
+  LetChainCorrect ast next_reg dst depth node_id0 body code2 min1 start_pc (pc1 + 1)
+let_chain_step ast next_reg dst depth node_id0 cur_node_id slot init body n code0 code1 code2 min0 min1 start_pc cur_pc pc1 hast hdepth hget hk hloc_le hdst_ge hdst_lt hmin hnext_lt h01 h12 hpc1 hag01 hcode2 hchain hinit ctx max_regs regs_in hmax hlen =
+  let hvk : valid_typed_kind ast.max_locals cur_node_id (typecheck-TypedKind.Let slot init body) =
+    grind (hast.1 cur_node_id n hget, hk) in
+  let hslot : slot < ast.max_locals = hvk.0 in
+  let mid = hchain ctx max_regs regs_in omega hlen in
+  let r1 = hinit ctx max_regs mid.0 hmax mid.1 in
+  let r_init = denote_node ast ctx (128 - (depth + 1)) init (take ast.max_locals mid.0) in
+  let regs2 = set r1.0 slot r_init.0 in
+  let hlen2 : length regs2 ≡ max_regs = grind (r1.1, lengths) in
+  let htake_len : length (take ast.max_locals r1.0) ≡ ast.max_locals =
+    length-take_of_le ast.max_locals r1.0 omega in
+  let hloc_len : length r_init.1 ≡ ast.max_locals = sym (ap length r1.2) ∙ htake_len in
+  let htake2 : take ast.max_locals regs2 ≡ set r_init.1 slot r_init.0 =
+    take-set ast.max_locals r1.0 slot r_init.0 ∙ ap (λ xs. set xs slot r_init.0) r1.2 in
+  let hstep_den : denote_node ast ctx (128 - depth) cur_node_id (take ast.max_locals mid.0)
+                  ≡ denote_node ast ctx (128 - depth) body (take ast.max_locals regs2) =
+    let hlet = denote_node-let ast ctx (128 - depth) cur_node_id slot init body (take ast.max_locals mid.0) n hast omega hget hk in
+    let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+    let hltb : ltb slot (length r_init.1) ≡ true = ltb-true slot (length r_init.1) omega in
+    grind (hlet, hsub, hltb, htake2) in
+  let hget_ins : get_elem? code2 pc1 ≡ Some (bytecode-Instr.Copy slot next_reg) =
+    grind (hcode2, hpc1, at_back code1 [ bytecode-Instr.Copy slot next_reg ] pc1 0 omega) in
+  let hstep_vm : step_vm max_regs ctx pc1 r1.0 (bytecode-Instr.Copy slot next_reg) ≡ inr (pc1 + 1, regs2) =
+    let hrg : reg_get r1.0 next_reg ≡ r_init.0 = reg_get-some r1.0 next_reg r_init.0 r1.3 in
+    let h1 : ltb slot max_regs ≡ true = ltb-true slot max_regs omega in
+    let h2 : ltb next_reg max_regs ≡ true = ltb-true next_reg max_regs omega in
+    grind (hrg, h1, h2) in
+  let hag12 : code_agrees code1 code2 start_pc pc1 =
+    grind (hcode2, hpc1, code_agrees-push code1 (bytecode-Instr.Copy slot next_reg) start_pc pc1 omega) in
+  let hag02 : code_agrees code0 code2 start_pc cur_pc =
+    code_agrees-trans code0 code1 code2 start_pc cur_pc hag01
+      (code_agrees-sub code1 code2 start_pc pc1 start_pc cur_pc omega omega hag12) in
+  let hag12_seg : code_agrees code1 code2 cur_pc pc1 =
+    code_agrees-sub code1 code2 start_pc pc1 cur_pc pc1 omega omega hag12 in
+  let hex_mid_1 : ExecSegment code2 max_regs start_pc pc1 ctx regs_in r1.0 =
+    exec_seq code2 max_regs start_pc cur_pc pc1 ctx regs_in mid.0 r1.0 h01 h12
+      (exec_mono code0 code2 max_regs start_pc cur_pc ctx regs_in mid.0 hag02 mid.4)
+      (exec_mono code1 code2 max_regs cur_pc pc1 ctx mid.0 r1.0 hag12_seg r1.5) in
+  let hex_copy : ExecSegment code2 max_regs pc1 (pc1 + 1) ctx r1.0 regs2 =
+    exec_step code2 max_regs pc1 (pc1 + 1) ctx r1.0 regs2 (bytecode-Instr.Copy slot next_reg) omega hget_ins hstep_vm in
+  ( regs2
+  , hlen2
+  , sym hstep_den ∙ mid.2
+  , λ r hlo hhi hne.
+      let hne_slot : r ≢ slot = omega in
+      let hne_tmp : r ≢ next_reg = omega in
+      at_set_other r1.0 slot r r_init.0 hne_slot
+        ∙ r1.4 r hlo omega hne_tmp
+        ∙ mid.3 r hlo hhi hne
+  , exec_seq code2 max_regs start_pc pc1 (pc1 + 1) ctx regs_in r1.0 regs2 omega omega hex_mid_1 hex_copy
+  )
+
+pub cc_write_dst :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id pc0 min_regs : ℕ)
+  (code0 code1 : List bytecode-Instr) (ins : bytecode-Instr) →
+  ast.max_locals ≤ dst →
+  dst < min_regs →
+  pc0 ≡ length code0 →
+  code1 ≡ code0 ++ [ ins ] →
+  ( (ctx : types-FragCtx) (max_regs : ℕ) (regs_in : List types-Value) →
+    min_regs ≤ max_regs →
+    length regs_in ≡ max_regs →
+    let d = denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in) in
+    (d.1 ≡ take ast.max_locals regs_in)
+    × (step_vm max_regs ctx pc0 regs_in ins ≡ inr (pc0 + 1, set regs_in dst d.0)) ) →
+  CompileCorrect ast next_reg dst depth node_id code1 min_regs pc0 (pc0 + 1)
+cc_write_dst ast next_reg dst depth node_id pc0 min_regs code0 code1 ins hdst_ge hdst_lt hpc0 hcode1 hspec ctx max_regs regs_in hmax hlen =
+  let d = denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in) in
+  let hs = hspec ctx max_regs regs_in hmax hlen in
+  let regs_out = set regs_in dst d.0 in
+  let hget_ins : get_elem? code1 pc0 ≡ Some ins =
+    grind (hcode1, hpc0, at_back code0 [ ins ] pc0 0 omega) in
+  ( regs_out
+  , grind (hlen, lengths)
+  , take-set_of_le ast.max_locals regs_in dst d.0 hdst_ge ∙ sym hs.0
+  , at_set_same regs_in dst d.0 omega
+  , λ r _ _ hne. at_set_other regs_in dst r d.0 hne
+  , exec_step code1 max_regs pc0 (pc0 + 1) ctx regs_in regs_out ins omega hget_ins hs.1
+  )
+
+pub cc_1arg :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id a pc0 pc1 min1 : ℕ)
+  (code1 code2 : List bytecode-Instr) (ins : bytecode-Instr)
+  (f : types-Value → types-Value) →
+  depth < 128 →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  next_reg < min1 →
+  pc0 ≤ pc1 →
+  pc1 ≡ length code1 →
+  code2 ≡ code1 ++ [ ins ] →
+  CompileCorrect ast (next_reg + 1) next_reg (depth + 1) a code1 min1 pc0 pc1 →
+  ( (ctx : types-FragCtx) (locals : List types-Value) →
+    let ra = denote_node ast ctx (128 - (depth + 1)) a locals in
+    denote_node ast ctx (128 - depth) node_id locals ≡ (f ra.0, ra.1) ) →
+  ( (ctx : types-FragCtx) (max_regs : ℕ) (regs1 : List types-Value) (va : types-Value) →
+    min1 ≤ max_regs →
+    length regs1 ≡ max_regs →
+    get_elem? regs1 next_reg ≡ Some va →
+    step_vm max_regs ctx pc1 regs1 ins ≡ inr (pc1 + 1, set regs1 dst (f va)) ) →
+  CompileCorrect ast next_reg dst depth node_id code2 min1 pc0 (pc1 + 1)
+cc_1arg ast next_reg dst depth node_id a pc0 pc1 min1 code1 code2 ins f hdepth hloc_le hdst_ge hdst_lt hnext_lt h01 hpc1 hcode2 ha hden hstep ctx max_regs regs_in hmax hlen =
+  let ra = denote_node ast ctx (128 - (depth + 1)) a (take ast.max_locals regs_in) in
+  let hdn = hden ctx (take ast.max_locals regs_in) in
+  let res1 = ha ctx max_regs regs_in hmax hlen in
+  let regs_out = set res1.0 dst (f ra.0) in
+  let hget_ins : get_elem? code2 pc1 ≡ Some ins =
+    grind (hcode2, hpc1, at_back code1 [ ins ] pc1 0 omega) in
+  let hst = hstep ctx max_regs res1.0 ra.0 hmax res1.1 res1.3 in
+  let hag12 : code_agrees code1 code2 pc0 pc1 =
+    grind (hcode2, hpc1, code_agrees-push code1 ins pc0 pc1 omega) in
+  ( regs_out
+  , grind (res1.1, lengths)
+  , take-set_of_le ast.max_locals res1.0 dst (f ra.0) hdst_ge ∙ res1.2 ∙ sym (ap (λ p. p.1) hdn)
+  , at_set_same res1.0 dst (f ra.0) omega ∙ sym (ap (λ p. Some p.0) hdn)
+  , λ r hlo hhi hne. at_set_other res1.0 dst r (f ra.0) hne ∙ res1.4 r hlo omega omega
+  , exec_seq code2 max_regs pc0 pc1 (pc1 + 1) ctx regs_in res1.0 regs_out h01 omega
+      (exec_mono code1 code2 max_regs pc0 pc1 ctx regs_in res1.0 hag12 res1.5)
+      (exec_step code2 max_regs pc1 (pc1 + 1) ctx res1.0 regs_out ins omega hget_ins hst)
+  )
+
+pub cc_2arg :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id a b pc0 pc1 pc2 min1 min2 : ℕ)
+  (code1 code2 code3 : List bytecode-Instr) (ins : bytecode-Instr)
+  (f : types-Value → types-Value → types-Value) →
+  depth < 128 →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min1 ≤ min2 →
+  next_reg + 1 < min2 →
+  pc0 ≤ pc1 →
+  pc1 ≤ pc2 →
+  pc2 ≡ length code2 →
+  code_agrees code1 code2 pc0 pc1 →
+  code3 ≡ code2 ++ [ ins ] →
+  CompileCorrect ast (next_reg + 2) next_reg (depth + 1) a code1 min1 pc0 pc1 →
+  CompileCorrect ast (next_reg + 2) (next_reg + 1) (depth + 1) b code2 min2 pc1 pc2 →
+  ( (ctx : types-FragCtx) (locals : List types-Value) →
+    let ra = denote_node ast ctx (128 - (depth + 1)) a locals in
+    let rb = denote_node ast ctx (128 - (depth + 1)) b ra.1 in
+    denote_node ast ctx (128 - depth) node_id locals ≡ (f ra.0 rb.0, rb.1) ) →
+  ( (ctx : types-FragCtx) (max_regs : ℕ) (regs2 : List types-Value) (va vb : types-Value) →
+    min2 ≤ max_regs →
+    length regs2 ≡ max_regs →
+    get_elem? regs2 next_reg ≡ Some va →
+    get_elem? regs2 (next_reg + 1) ≡ Some vb →
+    step_vm max_regs ctx pc2 regs2 ins ≡ inr (pc2 + 1, set regs2 dst (f va vb)) ) →
+  CompileCorrect ast next_reg dst depth node_id code3 min2 pc0 (pc2 + 1)
+cc_2arg ast next_reg dst depth node_id a b pc0 pc1 pc2 min1 min2 code1 code2 code3 ins f hdepth hloc_le hdst_ge hdst_lt hmin hnext_lt h01 h12 hpc2 hag12 hcode3 ha hb hden hstep ctx max_regs regs_in hmax hlen =
+  let ra = denote_node ast ctx (128 - (depth + 1)) a (take ast.max_locals regs_in) in
+  let rb = denote_node ast ctx (128 - (depth + 1)) b ra.1 in
+  let hdn = hden ctx (take ast.max_locals regs_in) in
+  let res1 = ha ctx max_regs regs_in omega hlen in
+  let res2 = hb ctx max_regs res1.0 hmax res1.1 in
+  let hrb_eq : denote_node ast ctx (128 - (depth + 1)) b (take ast.max_locals res1.0) ≡ rb =
+    ap (λ loc. denote_node ast ctx (128 - (depth + 1)) b loc) res1.2 in
+  let hget_a : get_elem? res2.0 next_reg ≡ Some ra.0 =
+    res2.4 next_reg hloc_le omega omega ∙ res1.3 in
+  let hget_b : get_elem? res2.0 (next_reg + 1) ≡ Some rb.0 =
+    res2.3 ∙ ap (λ p. Some p.0) hrb_eq in
+  let regs_out = set res2.0 dst (f ra.0 rb.0) in
+  let hget_ins : get_elem? code3 pc2 ≡ Some ins =
+    grind (hcode3, hpc2, at_back code2 [ ins ] pc2 0 omega) in
+  let hst = hstep ctx max_regs res2.0 ra.0 rb.0 hmax res2.1 hget_a hget_b in
+  let hag23 : code_agrees code2 code3 pc0 pc2 =
+    grind (hcode3, hpc2, code_agrees-push code2 ins pc0 pc2 omega) in
+  let hag13 : code_agrees code1 code3 pc0 pc1 =
+    code_agrees-trans code1 code2 code3 pc0 pc1 hag12
+      (code_agrees-sub code2 code3 pc0 pc2 pc0 pc1 omega omega hag23) in
+  let hag23_seg : code_agrees code2 code3 pc1 pc2 =
+    code_agrees-sub code2 code3 pc0 pc2 pc1 pc2 omega omega hag23 in
+  let hex02 : ExecSegment code3 max_regs pc0 pc2 ctx regs_in res2.0 =
+    exec_seq code3 max_regs pc0 pc1 pc2 ctx regs_in res1.0 res2.0 h01 h12
+      (exec_mono code1 code3 max_regs pc0 pc1 ctx regs_in res1.0 hag13 res1.5)
+      (exec_mono code2 code3 max_regs pc1 pc2 ctx res1.0 res2.0 hag23_seg res2.5) in
+  ( regs_out
+  , grind (res2.1, lengths)
+  , take-set_of_le ast.max_locals res2.0 dst (f ra.0 rb.0) hdst_ge
+      ∙ res2.2 ∙ ap (λ p. p.1) hrb_eq ∙ sym (ap (λ p. p.1) hdn)
+  , at_set_same res2.0 dst (f ra.0 rb.0) omega ∙ sym (ap (λ p. Some p.0) hdn)
+  , λ r hlo hhi hne.
+      at_set_other res2.0 dst r (f ra.0 rb.0) hne
+        ∙ res2.4 r hlo omega omega
+        ∙ res1.4 r hlo omega omega
+  , exec_seq code3 max_regs pc0 pc2 (pc2 + 1) ctx regs_in res2.0 regs_out omega omega hex02
+      (exec_step code3 max_regs pc2 (pc2 + 1) ctx res2.0 regs_out ins omega hget_ins hst)
+  )
+
+pub cc_3arg :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id a b c pc0 pc1 pc2 pc3 min1 min2 min3 : ℕ)
+  (code1 code2 code3 code4 : List bytecode-Instr) (ins : bytecode-Instr)
+  (f : types-Value → types-Value → types-Value → types-Value) →
+  depth < 128 →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min1 ≤ min2 →
+  min2 ≤ min3 →
+  next_reg + 2 < min3 →
+  pc0 ≤ pc1 →
+  pc1 ≤ pc2 →
+  pc2 ≤ pc3 →
+  pc3 ≡ length code3 →
+  code_agrees code1 code3 pc0 pc1 →
+  code_agrees code2 code3 pc1 pc2 →
+  code4 ≡ code3 ++ [ ins ] →
+  CompileCorrect ast (next_reg + 3) next_reg (depth + 1) a code1 min1 pc0 pc1 →
+  CompileCorrect ast (next_reg + 3) (next_reg + 1) (depth + 1) b code2 min2 pc1 pc2 →
+  CompileCorrect ast (next_reg + 3) (next_reg + 2) (depth + 1) c code3 min3 pc2 pc3 →
+  ( (ctx : types-FragCtx) (locals : List types-Value) →
+    let ra = denote_node ast ctx (128 - (depth + 1)) a locals in
+    let rb = denote_node ast ctx (128 - (depth + 1)) b ra.1 in
+    let rc = denote_node ast ctx (128 - (depth + 1)) c rb.1 in
+    denote_node ast ctx (128 - depth) node_id locals ≡ (f ra.0 rb.0 rc.0, rc.1) ) →
+  ( (ctx : types-FragCtx) (max_regs : ℕ) (regs3 : List types-Value) (va vb vc : types-Value) →
+    min3 ≤ max_regs →
+    length regs3 ≡ max_regs →
+    get_elem? regs3 next_reg ≡ Some va →
+    get_elem? regs3 (next_reg + 1) ≡ Some vb →
+    get_elem? regs3 (next_reg + 2) ≡ Some vc →
+    step_vm max_regs ctx pc3 regs3 ins ≡ inr (pc3 + 1, set regs3 dst (f va vb vc)) ) →
+  CompileCorrect ast next_reg dst depth node_id code4 min3 pc0 (pc3 + 1)
+cc_3arg ast next_reg dst depth node_id a b c pc0 pc1 pc2 pc3 min1 min2 min3 code1 code2 code3 code4 ins f hdepth hloc_le hdst_ge hdst_lt hm12 hm23 hnext_lt h01 h12 h23 hpc3 hag13 hag23 hcode4 ha hb hc hden hstep ctx max_regs regs_in hmax hlen =
+  let ra = denote_node ast ctx (128 - (depth + 1)) a (take ast.max_locals regs_in) in
+  let rb = denote_node ast ctx (128 - (depth + 1)) b ra.1 in
+  let rc = denote_node ast ctx (128 - (depth + 1)) c rb.1 in
+  let hdn = hden ctx (take ast.max_locals regs_in) in
+  let res1 = ha ctx max_regs regs_in omega hlen in
+  let res2 = hb ctx max_regs res1.0 omega res1.1 in
+  let res3 = hc ctx max_regs res2.0 hmax res2.1 in
+  let hrb_eq : denote_node ast ctx (128 - (depth + 1)) b (take ast.max_locals res1.0) ≡ rb =
+    ap (λ loc. denote_node ast ctx (128 - (depth + 1)) b loc) res1.2 in
+  let hrc_eq : denote_node ast ctx (128 - (depth + 1)) c (take ast.max_locals res2.0) ≡ rc =
+    ap (λ loc. denote_node ast ctx (128 - (depth + 1)) c loc) (res2.2 ∙ ap (λ p. p.1) hrb_eq) in
+  let hget_a : get_elem? res3.0 next_reg ≡ Some ra.0 =
+    res3.4 next_reg hloc_le omega omega ∙ res2.4 next_reg hloc_le omega omega ∙ res1.3 in
+  let hget_b : get_elem? res3.0 (next_reg + 1) ≡ Some rb.0 =
+    res3.4 (next_reg + 1) omega omega omega ∙ res2.3 ∙ ap (λ p. Some p.0) hrb_eq in
+  let hget_c : get_elem? res3.0 (next_reg + 2) ≡ Some rc.0 =
+    res3.3 ∙ ap (λ p. Some p.0) hrc_eq in
+  let regs_out = set res3.0 dst (f ra.0 rb.0 rc.0) in
+  let hget_ins : get_elem? code4 pc3 ≡ Some ins =
+    grind (hcode4, hpc3, at_back code3 [ ins ] pc3 0 omega) in
+  let hst = hstep ctx max_regs res3.0 ra.0 rb.0 rc.0 hmax res3.1 hget_a hget_b hget_c in
+  let hag34 : code_agrees code3 code4 pc0 pc3 =
+    grind (hcode4, hpc3, code_agrees-push code3 ins pc0 pc3 omega) in
+  let hag14 : code_agrees code1 code4 pc0 pc1 =
+    code_agrees-trans code1 code3 code4 pc0 pc1 hag13
+      (code_agrees-sub code3 code4 pc0 pc3 pc0 pc1 omega omega hag34) in
+  let hag24 : code_agrees code2 code4 pc1 pc2 =
+    code_agrees-trans code2 code3 code4 pc1 pc2 hag23
+      (code_agrees-sub code3 code4 pc0 pc3 pc1 pc2 omega omega hag34) in
+  let hag34_seg : code_agrees code3 code4 pc2 pc3 =
+    code_agrees-sub code3 code4 pc0 pc3 pc2 pc3 omega omega hag34 in
+  let hex02 : ExecSegment code4 max_regs pc0 pc2 ctx regs_in res2.0 =
+    exec_seq code4 max_regs pc0 pc1 pc2 ctx regs_in res1.0 res2.0 h01 h12
+      (exec_mono code1 code4 max_regs pc0 pc1 ctx regs_in res1.0 hag14 res1.5)
+      (exec_mono code2 code4 max_regs pc1 pc2 ctx res1.0 res2.0 hag24 res2.5) in
+  let hex03 : ExecSegment code4 max_regs pc0 pc3 ctx regs_in res3.0 =
+    exec_seq code4 max_regs pc0 pc2 pc3 ctx regs_in res2.0 res3.0 omega h23
+      hex02 (exec_mono code3 code4 max_regs pc2 pc3 ctx res2.0 res3.0 hag34_seg res3.5) in
+  ( regs_out
+  , grind (res3.1, lengths)
+  , take-set_of_le ast.max_locals res3.0 dst (f ra.0 rb.0 rc.0) hdst_ge
+      ∙ res3.2 ∙ ap (λ p. p.1) hrc_eq ∙ sym (ap (λ p. p.1) hdn)
+  , at_set_same res3.0 dst (f ra.0 rb.0 rc.0) omega ∙ sym (ap (λ p. Some p.0) hdn)
+  , λ r hlo hhi hne.
+      at_set_other res3.0 dst r (f ra.0 rb.0 rc.0) hne
+        ∙ res3.4 r hlo omega omega
+        ∙ res2.4 r hlo omega omega
+        ∙ res1.4 r hlo omega omega
+  , exec_seq code4 max_regs pc0 pc3 (pc3 + 1) ctx regs_in res3.0 regs_out omega omega hex03
+      (exec_step code4 max_regs pc3 (pc3 + 1) ctx res3.0 regs_out ins omega hget_ins hst)
+  )
+
+pub cc_4arg :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id a b c e pc0 pc1 pc2 pc3 pc4 min1 min2 min3 min4 : ℕ)
+  (code1 code2 code3 code4 code5 : List bytecode-Instr) (ins : bytecode-Instr)
+  (f : types-Value → types-Value → types-Value → types-Value → types-Value) →
+  depth < 128 →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min1 ≤ min2 →
+  min2 ≤ min3 →
+  min3 ≤ min4 →
+  next_reg + 3 < min4 →
+  pc0 ≤ pc1 →
+  pc1 ≤ pc2 →
+  pc2 ≤ pc3 →
+  pc3 ≤ pc4 →
+  pc4 ≡ length code4 →
+  code_agrees code1 code4 pc0 pc1 →
+  code_agrees code2 code4 pc1 pc2 →
+  code_agrees code3 code4 pc2 pc3 →
+  code5 ≡ code4 ++ [ ins ] →
+  CompileCorrect ast (next_reg + 4) next_reg (depth + 1) a code1 min1 pc0 pc1 →
+  CompileCorrect ast (next_reg + 4) (next_reg + 1) (depth + 1) b code2 min2 pc1 pc2 →
+  CompileCorrect ast (next_reg + 4) (next_reg + 2) (depth + 1) c code3 min3 pc2 pc3 →
+  CompileCorrect ast (next_reg + 4) (next_reg + 3) (depth + 1) e code4 min4 pc3 pc4 →
+  ( (ctx : types-FragCtx) (locals : List types-Value) →
+    let ra = denote_node ast ctx (128 - (depth + 1)) a locals in
+    let rb = denote_node ast ctx (128 - (depth + 1)) b ra.1 in
+    let rc = denote_node ast ctx (128 - (depth + 1)) c rb.1 in
+    let rd = denote_node ast ctx (128 - (depth + 1)) e rc.1 in
+    denote_node ast ctx (128 - depth) node_id locals ≡ (f ra.0 rb.0 rc.0 rd.0, rd.1) ) →
+  ( (ctx : types-FragCtx) (max_regs : ℕ) (regs4 : List types-Value) (va vb vc vd : types-Value) →
+    min4 ≤ max_regs →
+    length regs4 ≡ max_regs →
+    get_elem? regs4 next_reg ≡ Some va →
+    get_elem? regs4 (next_reg + 1) ≡ Some vb →
+    get_elem? regs4 (next_reg + 2) ≡ Some vc →
+    get_elem? regs4 (next_reg + 3) ≡ Some vd →
+    step_vm max_regs ctx pc4 regs4 ins ≡ inr (pc4 + 1, set regs4 dst (f va vb vc vd)) ) →
+  CompileCorrect ast next_reg dst depth node_id code5 min4 pc0 (pc4 + 1)
+cc_4arg ast next_reg dst depth node_id a b c e pc0 pc1 pc2 pc3 pc4 min1 min2 min3 min4 code1 code2 code3 code4 code5 ins f hdepth hloc_le hdst_ge hdst_lt hm12 hm23 hm34 hnext_lt h01 h12 h23 h34 hpc4 hag14 hag24 hag34 hcode5 ha hb hc hd hden hstep ctx max_regs regs_in hmax hlen =
+  let ra = denote_node ast ctx (128 - (depth + 1)) a (take ast.max_locals regs_in) in
+  let rb = denote_node ast ctx (128 - (depth + 1)) b ra.1 in
+  let rc = denote_node ast ctx (128 - (depth + 1)) c rb.1 in
+  let rd = denote_node ast ctx (128 - (depth + 1)) e rc.1 in
+  let hdn = hden ctx (take ast.max_locals regs_in) in
+  let res1 = ha ctx max_regs regs_in omega hlen in
+  let res2 = hb ctx max_regs res1.0 omega res1.1 in
+  let res3 = hc ctx max_regs res2.0 omega res2.1 in
+  let res4 = hd ctx max_regs res3.0 hmax res3.1 in
+  let hrb_eq : denote_node ast ctx (128 - (depth + 1)) b (take ast.max_locals res1.0) ≡ rb =
+    ap (λ loc. denote_node ast ctx (128 - (depth + 1)) b loc) res1.2 in
+  let hrc_eq : denote_node ast ctx (128 - (depth + 1)) c (take ast.max_locals res2.0) ≡ rc =
+    ap (λ loc. denote_node ast ctx (128 - (depth + 1)) c loc) (res2.2 ∙ ap (λ p. p.1) hrb_eq) in
+  let hrd_eq : denote_node ast ctx (128 - (depth + 1)) e (take ast.max_locals res3.0) ≡ rd =
+    ap (λ loc. denote_node ast ctx (128 - (depth + 1)) e loc) (res3.2 ∙ ap (λ p. p.1) hrc_eq) in
+  let hget_a : get_elem? res4.0 next_reg ≡ Some ra.0 =
+    res4.4 next_reg hloc_le omega omega ∙ res3.4 next_reg hloc_le omega omega ∙ res2.4 next_reg hloc_le omega omega ∙ res1.3 in
+  let hget_b : get_elem? res4.0 (next_reg + 1) ≡ Some rb.0 =
+    res4.4 (next_reg + 1) omega omega omega ∙ res3.4 (next_reg + 1) omega omega omega ∙ res2.3 ∙ ap (λ p. Some p.0) hrb_eq in
+  let hget_c : get_elem? res4.0 (next_reg + 2) ≡ Some rc.0 =
+    res4.4 (next_reg + 2) omega omega omega ∙ res3.3 ∙ ap (λ p. Some p.0) hrc_eq in
+  let hget_d : get_elem? res4.0 (next_reg + 3) ≡ Some rd.0 =
+    res4.3 ∙ ap (λ p. Some p.0) hrd_eq in
+  let regs_out = set res4.0 dst (f ra.0 rb.0 rc.0 rd.0) in
+  let hget_ins : get_elem? code5 pc4 ≡ Some ins =
+    grind (hcode5, hpc4, at_back code4 [ ins ] pc4 0 omega) in
+  let hst = hstep ctx max_regs res4.0 ra.0 rb.0 rc.0 rd.0 hmax res4.1 hget_a hget_b hget_c hget_d in
+  let hag45 : code_agrees code4 code5 pc0 pc4 =
+    grind (hcode5, hpc4, code_agrees-push code4 ins pc0 pc4 omega) in
+  let hag15 : code_agrees code1 code5 pc0 pc1 =
+    code_agrees-trans code1 code4 code5 pc0 pc1 hag14
+      (code_agrees-sub code4 code5 pc0 pc4 pc0 pc1 omega omega hag45) in
+  let hag25 : code_agrees code2 code5 pc1 pc2 =
+    code_agrees-trans code2 code4 code5 pc1 pc2 hag24
+      (code_agrees-sub code4 code5 pc0 pc4 pc1 pc2 omega omega hag45) in
+  let hag35 : code_agrees code3 code5 pc2 pc3 =
+    code_agrees-trans code3 code4 code5 pc2 pc3 hag34
+      (code_agrees-sub code4 code5 pc0 pc4 pc2 pc3 omega omega hag45) in
+  let hag45_seg : code_agrees code4 code5 pc3 pc4 =
+    code_agrees-sub code4 code5 pc0 pc4 pc3 pc4 omega omega hag45 in
+  let hex02 : ExecSegment code5 max_regs pc0 pc2 ctx regs_in res2.0 =
+    exec_seq code5 max_regs pc0 pc1 pc2 ctx regs_in res1.0 res2.0 h01 h12
+      (exec_mono code1 code5 max_regs pc0 pc1 ctx regs_in res1.0 hag15 res1.5)
+      (exec_mono code2 code5 max_regs pc1 pc2 ctx res1.0 res2.0 hag25 res2.5) in
+  let hex03 : ExecSegment code5 max_regs pc0 pc3 ctx regs_in res3.0 =
+    exec_seq code5 max_regs pc0 pc2 pc3 ctx regs_in res2.0 res3.0 omega h23
+      hex02 (exec_mono code3 code5 max_regs pc2 pc3 ctx res2.0 res3.0 hag35 res3.5) in
+  let hex04 : ExecSegment code5 max_regs pc0 pc4 ctx regs_in res4.0 =
+    exec_seq code5 max_regs pc0 pc3 pc4 ctx regs_in res3.0 res4.0 omega h34
+      hex03 (exec_mono code4 code5 max_regs pc3 pc4 ctx res3.0 res4.0 hag45_seg res4.5) in
+  ( regs_out
+  , grind (res4.1, lengths)
+  , take-set_of_le ast.max_locals res4.0 dst (f ra.0 rb.0 rc.0 rd.0) hdst_ge
+      ∙ res4.2 ∙ ap (λ p. p.1) hrd_eq ∙ sym (ap (λ p. p.1) hdn)
+  , at_set_same res4.0 dst (f ra.0 rb.0 rc.0 rd.0) omega ∙ sym (ap (λ p. Some p.0) hdn)
+  , λ r hlo hhi hne.
+      at_set_other res4.0 dst r (f ra.0 rb.0 rc.0 rd.0) hne
+        ∙ res4.4 r hlo omega omega
+        ∙ res3.4 r hlo omega omega
+        ∙ res2.4 r hlo omega omega
+        ∙ res1.4 r hlo omega omega
+  , exec_seq code5 max_regs pc0 pc4 (pc4 + 1) ctx regs_in res4.0 regs_out omega omega hex04
+      (exec_step code5 max_regs pc4 (pc4 + 1) ctx res4.0 regs_out ins omega hget_ins hst)
+  )
+
+pub cc_if :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id c t e pc0 pc1 pc2 pc3 min1 min2 min3 : ℕ)
+  (n : typecheck-TypedNode)
+  (code_c code_t code_e code_final : List bytecode-Instr) →
+  depth < 128 →
+  get_elem? ast.nodes node_id ≡ Some n →
+  n.kind ≡ typecheck-TypedKind.If c t e →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min1 ≤ min2 →
+  min2 ≤ min3 →
+  next_reg < min3 →
+  pc0 ≤ pc1 →
+  pc1 + 1 ≤ pc2 →
+  pc2 + 1 ≤ pc3 →
+  code_agrees code_c code_final pc0 pc1 →
+  get_elem? code_final pc1 ≡ Some (bytecode-Instr.JumpIfFalse next_reg (pc2 + 1)) →
+  code_agrees code_t code_final (pc1 + 1) pc2 →
+  get_elem? code_final pc2 ≡ Some (bytecode-Instr.Jump pc3) →
+  code_agrees code_e code_final (pc2 + 1) pc3 →
+  CompileCorrect ast (next_reg + 1) next_reg (depth + 1) c code_c min1 pc0 pc1 →
+  CompileCorrect ast next_reg dst (depth + 1) t code_t min2 (pc1 + 1) pc2 →
+  CompileCorrect ast next_reg dst (depth + 1) e code_e min3 (pc2 + 1) pc3 →
+  CompileCorrect ast next_reg dst depth node_id code_final min3 pc0 pc3
+cc_if ast next_reg dst depth node_id c t e pc0 pc1 pc2 pc3 min1 min2 min3 n code_c code_t code_e code_final hdepth hget hk hloc_le hdst_ge hdst_lt hm12 hm23 hnext_lt h01 h12 h23 hag_c hjmp_e hag_t hjmp_end hag_e hc ht he ctx max_regs regs_in hmax hlen =
+  let rc = denote_node ast ctx (128 - (depth + 1)) c (take ast.max_locals regs_in) in
+  let hden_if : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                ≡ denote_node ast ctx (128 - (depth + 1)) (cond (spec_as_bool rc.0) t e) rc.1 =
+    let h1 = denote_node-if ast ctx (128 - depth) node_id c t e (take ast.max_locals regs_in) n omega hget hk in
+    let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+    grind (h1, hsub) in
+  let res_c = hc ctx max_regs regs_in omega hlen in
+  let hrg_c : reg_get res_c.0 next_reg ≡ rc.0 = reg_get-some res_c.0 next_reg rc.0 res_c.3 in
+  let hex_c : ExecSegment code_final max_regs pc0 pc1 ctx regs_in res_c.0 =
+    exec_mono code_c code_final max_regs pc0 pc1 ctx regs_in res_c.0 hag_c res_c.5 in
+  elim (bool_cases (spec_as_bool rc.0)) [
+    inl htrue ↦
+      let hden_t : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                   ≡ denote_node ast ctx (128 - (depth + 1)) t (take ast.max_locals res_c.0) =
+        grind (hden_if, htrue, res_c.2) in
+      let res_t = ht ctx max_regs res_c.0 omega res_c.1 in
+      let hst_jif : step_vm max_regs ctx pc1 res_c.0 (bytecode-Instr.JumpIfFalse next_reg (pc2 + 1))
+                    ≡ inr (pc1 + 1, res_c.0) =
+        grind (hrg_c, htrue, ltb-true next_reg max_regs omega) in
+      let hst_jmp : step_vm max_regs ctx pc2 res_t.0 (bytecode-Instr.Jump pc3)
+                    ≡ inr (pc3, res_t.0) =
+        grind (ltb-true pc2 pc3 omega) in
+      let hex_jif = exec_step code_final max_regs pc1 (pc1 + 1) ctx res_c.0 res_c.0
+        (bytecode-Instr.JumpIfFalse next_reg (pc2 + 1)) omega hjmp_e hst_jif in
+      let hex_t = exec_mono code_t code_final max_regs (pc1 + 1) pc2 ctx res_c.0 res_t.0 hag_t res_t.5 in
+      let hex_jmp = exec_step code_final max_regs pc2 pc3 ctx res_t.0 res_t.0
+        (bytecode-Instr.Jump pc3) omega hjmp_end hst_jmp in
+      let hex_0 = exec_seq code_final max_regs pc0 pc1 (pc1 + 1) ctx regs_in res_c.0 res_c.0 h01 omega hex_c hex_jif in
+      let hex_1 = exec_seq code_final max_regs pc0 (pc1 + 1) pc2 ctx regs_in res_c.0 res_t.0 omega h12 hex_0 hex_t in
+      let hex_2 = exec_seq code_final max_regs pc0 pc2 pc3 ctx regs_in res_t.0 res_t.0 omega omega hex_1 hex_jmp in
+      ( res_t.0
+      , res_t.1
+      , res_t.2 ∙ sym (ap (λ p. p.1) hden_t)
+      , res_t.3 ∙ sym (ap (λ p. Some p.0) hden_t)
+      , λ r hlo hhi hne. res_t.4 r hlo hhi hne ∙ res_c.4 r hlo omega omega
+      , hex_2
+      )
+    | inr hfalse ↦
+      let hden_e : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                   ≡ denote_node ast ctx (128 - (depth + 1)) e (take ast.max_locals res_c.0) =
+        grind (hden_if, hfalse, res_c.2) in
+      let res_e = he ctx max_regs res_c.0 hmax res_c.1 in
+      let hst_jif : step_vm max_regs ctx pc1 res_c.0 (bytecode-Instr.JumpIfFalse next_reg (pc2 + 1))
+                    ≡ inr (pc2 + 1, res_c.0) =
+        grind (hrg_c, hfalse, ltb-true next_reg max_regs omega, ltb-true pc1 (pc2 + 1) omega) in
+      let hex_jif = exec_step code_final max_regs pc1 (pc2 + 1) ctx res_c.0 res_c.0
+        (bytecode-Instr.JumpIfFalse next_reg (pc2 + 1)) omega hjmp_e hst_jif in
+      let hex_e = exec_mono code_e code_final max_regs (pc2 + 1) pc3 ctx res_c.0 res_e.0 hag_e res_e.5 in
+      let hex_0 = exec_seq code_final max_regs pc0 pc1 (pc2 + 1) ctx regs_in res_c.0 res_c.0 h01 omega hex_c hex_jif in
+      let hex_1 = exec_seq code_final max_regs pc0 (pc2 + 1) pc3 ctx regs_in res_c.0 res_e.0 omega h23 hex_0 hex_e in
+      ( res_e.0
+      , res_e.1
+      , res_e.2 ∙ sym (ap (λ p. p.1) hden_e)
+      , res_e.3 ∙ sym (ap (λ p. Some p.0) hden_e)
+      , λ r hlo hhi hne. res_e.4 r hlo hhi hne ∙ res_c.4 r hlo omega omega
+      , hex_1
+      )
+  ]
+
+pub cc_and :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id lhs rhs pc0 pc1 pc2 min1 min2 : ℕ)
+  (n : typecheck-TypedNode)
+  (code_l code_r code_final : List bytecode-Instr) →
+  depth < 128 →
+  get_elem? ast.nodes node_id ≡ Some n →
+  n.kind ≡ typecheck-TypedKind.Binary types-BinaryOp.And lhs rhs →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min1 ≤ min2 →
+  dst < min2 →
+  pc0 ≤ pc1 →
+  pc1 + 1 ≤ pc2 →
+  code_agrees code_l code_final pc0 pc1 →
+  get_elem? code_final pc1 ≡ Some (bytecode-Instr.JumpIfFalse dst (pc2 + 2)) →
+  code_agrees code_r code_final (pc1 + 1) pc2 →
+  get_elem? code_final pc2 ≡ Some (bytecode-Instr.ToBool dst dst) →
+  get_elem? code_final (pc2 + 1) ≡ Some (bytecode-Instr.Jump (pc2 + 3)) →
+  get_elem? code_final (pc2 + 2) ≡ Some (bytecode-Instr.LoadConst dst (types-Value.Bool false)) →
+  CompileCorrect ast next_reg dst (depth + 1) lhs code_l min1 pc0 pc1 →
+  CompileCorrect ast next_reg dst (depth + 1) rhs code_r min2 (pc1 + 1) pc2 →
+  CompileCorrect ast next_reg dst depth node_id code_final min2 pc0 (pc2 + 3)
+cc_and ast next_reg dst depth node_id lhs rhs pc0 pc1 pc2 min1 min2 n code_l code_r code_final hdepth hget hk hloc_le hdst_ge hdst_lt hm12 hdst_lt_m h01 h12 hag_l hjmp_f hag_r htobool hjmp_end hload_f hl hr ctx max_regs regs_in hmax hlen =
+  let rl = denote_node ast ctx (128 - (depth + 1)) lhs (take ast.max_locals regs_in) in
+  let hden_bin = denote_node-binary ast ctx (128 - depth) node_id lhs rhs types-BinaryOp.And (take ast.max_locals regs_in) n omega hget hk in
+  let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+  let res_l = hl ctx max_regs regs_in omega hlen in
+  let hrg_l : reg_get res_l.0 dst ≡ rl.0 = reg_get-some res_l.0 dst rl.0 res_l.3 in
+  let hex_l : ExecSegment code_final max_regs pc0 pc1 ctx regs_in res_l.0 =
+    exec_mono code_l code_final max_regs pc0 pc1 ctx regs_in res_l.0 hag_l res_l.5 in
+  elim (bool_cases (spec_as_bool rl.0)) [
+    inl htrue ↦
+      let rr = denote_node ast ctx (128 - (depth + 1)) rhs (take ast.max_locals res_l.0) in
+      let hden_t : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                   ≡ (types-Value.Bool (spec_as_bool rr.0), rr.1) =
+        grind (hden_bin, hsub, htrue, res_l.2) in
+      let res_r = hr ctx max_regs res_l.0 hmax res_l.1 in
+      let hrg_r : reg_get res_r.0 dst ≡ rr.0 = reg_get-some res_r.0 dst rr.0 res_r.3 in
+      let regs_out = set res_r.0 dst (types-Value.Bool (spec_as_bool rr.0)) in
+      let hst_jif : step_vm max_regs ctx pc1 res_l.0 (bytecode-Instr.JumpIfFalse dst (pc2 + 2))
+                    ≡ inr (pc1 + 1, res_l.0) =
+        grind (hrg_l, htrue, ltb-true dst max_regs omega) in
+      let hst_tb : step_vm max_regs ctx pc2 res_r.0 (bytecode-Instr.ToBool dst dst)
+                   ≡ inr (pc2 + 1, regs_out) =
+        grind (hrg_r, ltb-true dst max_regs omega) in
+      let hst_jmp : step_vm max_regs ctx (pc2 + 1) regs_out (bytecode-Instr.Jump (pc2 + 3))
+                    ≡ inr (pc2 + 3, regs_out) =
+        grind (ltb-true (pc2 + 1) (pc2 + 3) omega) in
+      let hex_jif = exec_step code_final max_regs pc1 (pc1 + 1) ctx res_l.0 res_l.0
+        (bytecode-Instr.JumpIfFalse dst (pc2 + 2)) omega hjmp_f hst_jif in
+      let hex_r = exec_mono code_r code_final max_regs (pc1 + 1) pc2 ctx res_l.0 res_r.0 hag_r res_r.5 in
+      let hex_tb = exec_step code_final max_regs pc2 (pc2 + 1) ctx res_r.0 regs_out
+        (bytecode-Instr.ToBool dst dst) omega htobool hst_tb in
+      let hex_jmp = exec_step code_final max_regs (pc2 + 1) (pc2 + 3) ctx regs_out regs_out
+        (bytecode-Instr.Jump (pc2 + 3)) omega hjmp_end hst_jmp in
+      let hex_0 = exec_seq code_final max_regs pc0 pc1 (pc1 + 1) ctx regs_in res_l.0 res_l.0 h01 omega hex_l hex_jif in
+      let hex_1 = exec_seq code_final max_regs pc0 (pc1 + 1) pc2 ctx regs_in res_l.0 res_r.0 omega h12 hex_0 hex_r in
+      let hex_2 = exec_seq code_final max_regs pc0 pc2 (pc2 + 1) ctx regs_in res_r.0 regs_out omega omega hex_1 hex_tb in
+      let hex_3 = exec_seq code_final max_regs pc0 (pc2 + 1) (pc2 + 3) ctx regs_in regs_out regs_out omega omega hex_2 hex_jmp in
+      ( regs_out
+      , grind (res_r.1, lengths)
+      , take-set_of_le ast.max_locals res_r.0 dst (types-Value.Bool (spec_as_bool rr.0)) hdst_ge
+          ∙ res_r.2 ∙ sym (ap (λ p. p.1) hden_t)
+      , at_set_same res_r.0 dst (types-Value.Bool (spec_as_bool rr.0)) omega
+          ∙ sym (ap (λ p. Some p.0) hden_t)
+      , λ r hlo hhi hne.
+          at_set_other res_r.0 dst r (types-Value.Bool (spec_as_bool rr.0)) hne
+            ∙ res_r.4 r hlo hhi hne ∙ res_l.4 r hlo hhi hne
+      , hex_3
+      )
+    | inr hfalse ↦
+      let hden_f : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                   ≡ (types-Value.Bool false, rl.1) =
+        grind (hden_bin, hsub, hfalse) in
+      let regs_out = set res_l.0 dst (types-Value.Bool false) in
+      let hst_jif : step_vm max_regs ctx pc1 res_l.0 (bytecode-Instr.JumpIfFalse dst (pc2 + 2))
+                    ≡ inr (pc2 + 2, res_l.0) =
+        grind (hrg_l, hfalse, ltb-true dst max_regs omega, ltb-true pc1 (pc2 + 2) omega) in
+      let hst_lc : step_vm max_regs ctx (pc2 + 2) res_l.0 (bytecode-Instr.LoadConst dst (types-Value.Bool false))
+                   ≡ inr (pc2 + 3, regs_out) =
+        grind (ltb-true dst max_regs omega) in
+      let hex_jif = exec_step code_final max_regs pc1 (pc2 + 2) ctx res_l.0 res_l.0
+        (bytecode-Instr.JumpIfFalse dst (pc2 + 2)) omega hjmp_f hst_jif in
+      let hex_lc = exec_step code_final max_regs (pc2 + 2) (pc2 + 3) ctx res_l.0 regs_out
+        (bytecode-Instr.LoadConst dst (types-Value.Bool false)) omega hload_f hst_lc in
+      let hex_0 = exec_seq code_final max_regs pc0 pc1 (pc2 + 2) ctx regs_in res_l.0 res_l.0 h01 omega hex_l hex_jif in
+      let hex_1 = exec_seq code_final max_regs pc0 (pc2 + 2) (pc2 + 3) ctx regs_in res_l.0 regs_out omega omega hex_0 hex_lc in
+      ( regs_out
+      , grind (res_l.1, lengths)
+      , take-set_of_le ast.max_locals res_l.0 dst (types-Value.Bool false) hdst_ge
+          ∙ res_l.2 ∙ sym (ap (λ p. p.1) hden_f)
+      , at_set_same res_l.0 dst (types-Value.Bool false) omega
+          ∙ sym (ap (λ p. Some p.0) hden_f)
+      , λ r hlo hhi hne.
+          at_set_other res_l.0 dst r (types-Value.Bool false) hne ∙ res_l.4 r hlo hhi hne
+      , hex_1
+      )
+  ]
+
+pub cc_or :
+  (ast : typecheck-TypedAst) (next_reg dst depth node_id lhs rhs pc0 pc1 pc2 min1 min2 : ℕ)
+  (n : typecheck-TypedNode)
+  (code_l code_r code_final : List bytecode-Instr) →
+  depth < 128 →
+  get_elem? ast.nodes node_id ≡ Some n →
+  n.kind ≡ typecheck-TypedKind.Binary types-BinaryOp.Or lhs rhs →
+  ast.max_locals ≤ next_reg →
+  ast.max_locals ≤ dst →
+  dst < next_reg →
+  min1 ≤ min2 →
+  dst < min2 →
+  pc0 ≤ pc1 →
+  pc1 + 3 ≤ pc2 →
+  code_agrees code_l code_final pc0 pc1 →
+  get_elem? code_final pc1 ≡ Some (bytecode-Instr.JumpIfFalse dst (pc1 + 3)) →
+  get_elem? code_final (pc1 + 1) ≡ Some (bytecode-Instr.LoadConst dst (types-Value.Bool true)) →
+  get_elem? code_final (pc1 + 2) ≡ Some (bytecode-Instr.Jump (pc2 + 1)) →
+  code_agrees code_r code_final (pc1 + 3) pc2 →
+  get_elem? code_final pc2 ≡ Some (bytecode-Instr.ToBool dst dst) →
+  CompileCorrect ast next_reg dst (depth + 1) lhs code_l min1 pc0 pc1 →
+  CompileCorrect ast next_reg dst (depth + 1) rhs code_r min2 (pc1 + 3) pc2 →
+  CompileCorrect ast next_reg dst depth node_id code_final min2 pc0 (pc2 + 1)
+cc_or ast next_reg dst depth node_id lhs rhs pc0 pc1 pc2 min1 min2 n code_l code_r code_final hdepth hget hk hloc_le hdst_ge hdst_lt hm12 hdst_lt_m h01 h12 hag_l hjmp_r hload_t hjmp_end hag_r htobool hl hr ctx max_regs regs_in hmax hlen =
+  let rl = denote_node ast ctx (128 - (depth + 1)) lhs (take ast.max_locals regs_in) in
+  let hden_bin = denote_node-binary ast ctx (128 - depth) node_id lhs rhs types-BinaryOp.Or (take ast.max_locals regs_in) n omega hget hk in
+  let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+  let res_l = hl ctx max_regs regs_in omega hlen in
+  let hrg_l : reg_get res_l.0 dst ≡ rl.0 = reg_get-some res_l.0 dst rl.0 res_l.3 in
+  let hex_l : ExecSegment code_final max_regs pc0 pc1 ctx regs_in res_l.0 =
+    exec_mono code_l code_final max_regs pc0 pc1 ctx regs_in res_l.0 hag_l res_l.5 in
+  elim (bool_cases (spec_as_bool rl.0)) [
+    inl htrue ↦
+      let hden_t : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                   ≡ (types-Value.Bool true, rl.1) =
+        grind (hden_bin, hsub, htrue) in
+      let regs_out = set res_l.0 dst (types-Value.Bool true) in
+      let hst_jif : step_vm max_regs ctx pc1 res_l.0 (bytecode-Instr.JumpIfFalse dst (pc1 + 3))
+                    ≡ inr (pc1 + 1, res_l.0) =
+        grind (hrg_l, htrue, ltb-true dst max_regs omega) in
+      let hst_lc : step_vm max_regs ctx (pc1 + 1) res_l.0 (bytecode-Instr.LoadConst dst (types-Value.Bool true))
+                   ≡ inr (pc1 + 2, regs_out) =
+        grind (ltb-true dst max_regs omega) in
+      let hst_jmp : step_vm max_regs ctx (pc1 + 2) regs_out (bytecode-Instr.Jump (pc2 + 1))
+                    ≡ inr (pc2 + 1, regs_out) =
+        grind (ltb-true (pc1 + 2) (pc2 + 1) omega) in
+      let hex_jif = exec_step code_final max_regs pc1 (pc1 + 1) ctx res_l.0 res_l.0
+        (bytecode-Instr.JumpIfFalse dst (pc1 + 3)) omega hjmp_r hst_jif in
+      let hex_lc = exec_step code_final max_regs (pc1 + 1) (pc1 + 2) ctx res_l.0 regs_out
+        (bytecode-Instr.LoadConst dst (types-Value.Bool true)) omega hload_t hst_lc in
+      let hex_jmp = exec_step code_final max_regs (pc1 + 2) (pc2 + 1) ctx regs_out regs_out
+        (bytecode-Instr.Jump (pc2 + 1)) omega hjmp_end hst_jmp in
+      let hex_0 = exec_seq code_final max_regs pc0 pc1 (pc1 + 1) ctx regs_in res_l.0 res_l.0 h01 omega hex_l hex_jif in
+      let hex_1 = exec_seq code_final max_regs pc0 (pc1 + 1) (pc1 + 2) ctx regs_in res_l.0 regs_out omega omega hex_0 hex_lc in
+      let hex_2 = exec_seq code_final max_regs pc0 (pc1 + 2) (pc2 + 1) ctx regs_in regs_out regs_out omega omega hex_1 hex_jmp in
+      ( regs_out
+      , grind (res_l.1, lengths)
+      , take-set_of_le ast.max_locals res_l.0 dst (types-Value.Bool true) hdst_ge
+          ∙ res_l.2 ∙ sym (ap (λ p. p.1) hden_t)
+      , at_set_same res_l.0 dst (types-Value.Bool true) omega
+          ∙ sym (ap (λ p. Some p.0) hden_t)
+      , λ r hlo hhi hne.
+          at_set_other res_l.0 dst r (types-Value.Bool true) hne ∙ res_l.4 r hlo hhi hne
+      , hex_2
+      )
+    | inr hfalse ↦
+      let rr = denote_node ast ctx (128 - (depth + 1)) rhs (take ast.max_locals res_l.0) in
+      let hden_f : denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)
+                   ≡ (types-Value.Bool (spec_as_bool rr.0), rr.1) =
+        grind (hden_bin, hsub, hfalse, res_l.2) in
+      let res_r = hr ctx max_regs res_l.0 hmax res_l.1 in
+      let hrg_r : reg_get res_r.0 dst ≡ rr.0 = reg_get-some res_r.0 dst rr.0 res_r.3 in
+      let regs_out = set res_r.0 dst (types-Value.Bool (spec_as_bool rr.0)) in
+      let hst_jif : step_vm max_regs ctx pc1 res_l.0 (bytecode-Instr.JumpIfFalse dst (pc1 + 3))
+                    ≡ inr (pc1 + 3, res_l.0) =
+        grind (hrg_l, hfalse, ltb-true dst max_regs omega, ltb-true pc1 (pc1 + 3) omega) in
+      let hst_tb : step_vm max_regs ctx pc2 res_r.0 (bytecode-Instr.ToBool dst dst)
+                   ≡ inr (pc2 + 1, regs_out) =
+        grind (hrg_r, ltb-true dst max_regs omega) in
+      let hex_jif = exec_step code_final max_regs pc1 (pc1 + 3) ctx res_l.0 res_l.0
+        (bytecode-Instr.JumpIfFalse dst (pc1 + 3)) omega hjmp_r hst_jif in
+      let hex_r = exec_mono code_r code_final max_regs (pc1 + 3) pc2 ctx res_l.0 res_r.0 hag_r res_r.5 in
+      let hex_tb = exec_step code_final max_regs pc2 (pc2 + 1) ctx res_r.0 regs_out
+        (bytecode-Instr.ToBool dst dst) omega htobool hst_tb in
+      let hex_0 = exec_seq code_final max_regs pc0 pc1 (pc1 + 3) ctx regs_in res_l.0 res_l.0 h01 omega hex_l hex_jif in
+      let hex_1 = exec_seq code_final max_regs pc0 (pc1 + 3) pc2 ctx regs_in res_l.0 res_r.0 omega h12 hex_0 hex_r in
+      let hex_2 = exec_seq code_final max_regs pc0 pc2 (pc2 + 1) ctx regs_in res_r.0 regs_out omega omega hex_1 hex_tb in
+      ( regs_out
+      , grind (res_r.1, lengths)
+      , take-set_of_le ast.max_locals res_r.0 dst (types-Value.Bool (spec_as_bool rr.0)) hdst_ge
+          ∙ res_r.2 ∙ sym (ap (λ p. p.1) hden_f)
+      , at_set_same res_r.0 dst (types-Value.Bool (spec_as_bool rr.0)) omega
+          ∙ sym (ap (λ p. Some p.0) hden_f)
+      , λ r hlo hhi hne.
+          at_set_other res_r.0 dst r (types-Value.Bool (spec_as_bool rr.0)) hne
+            ∙ res_r.4 r hlo hhi hne ∙ res_l.4 r hlo hhi hne
+      , hex_2
+      )
+  ]
+
+pub compile_finish :
+  (ast : typecheck-TypedAst) (max_regs ret_pc : ℕ)
+  (code1 final_code : List bytecode-Instr) →
+  ast.max_locals < max_regs →
+  ret_pc ≡ length code1 →
+  final_code ≡ code1 ++ [ bytecode-Instr.Return ast.max_locals ] →
+  CompileCorrect ast (ast.max_locals + 1) ast.max_locals 0 ast.root code1 max_regs 0 ret_pc →
+  (ctx : types-FragCtx) →
+  denote_vm (record { max_regs = max_regs; code = final_code }) ctx ≡ denote_ast ast ctx
+compile_finish ast max_regs ret_pc code1 final_code hloc hret hcode hcc ctx =
+  let regs_in = zero_values max_regs in
+  let hlen_in : length regs_in ≡ max_regs = zero_values-len max_regs in
+  let htake_in : take ast.max_locals regs_in ≡ zero_values ast.max_locals =
+    zero_values-take ast.max_locals max_regs omega in
+  let res = hcc ctx max_regs regs_in omega hlen_in in
+  let hag : code_agrees code1 final_code 0 ret_pc =
+    grind (hcode, hret, code_agrees-push code1 (bytecode-Instr.Return ast.max_locals) 0 ret_pc omega) in
+  let hlen_final : length final_code ≡ ret_pc + 1 = grind (hcode, hret, lengths) in
+  let run_res = res.5 final_code (length final_code) omega hag omega in
+  let hget_ret : get_elem? final_code ret_pc ≡ Some (bytecode-Instr.Return ast.max_locals) =
+    grind (hcode, hret, at_back code1 [ bytecode-Instr.Return ast.max_locals ] ret_pc 0 omega) in
+  let hroot_val : get_elem? res.0 ast.max_locals
+                  ≡ Some (denote_node ast ctx 128 ast.root (zero_values ast.max_locals)).0 =
+    grind (res.3, htake_in) in
+  let hrg_ret : reg_get res.0 ast.max_locals
+                ≡ (denote_node ast ctx 128 ast.root (zero_values ast.max_locals)).0 =
+    reg_get-some res.0 ast.max_locals (denote_node ast ctx 128 ast.root (zero_values ast.max_locals)).0 hroot_val in
+  let hunfold = run_vm_steps-unfold final_code max_regs ctx run_res.0 ret_pc res.0
+    (bytecode-Instr.Return ast.max_locals) omega hget_ret in
+  let hltb : ltb ast.max_locals max_regs ≡ true = ltb-true ast.max_locals max_regs hloc in
+  grind (run_res.2, hunfold, hrg_ret, hltb)
+
+pub denote_non_let-binary-other :
+  (ctx : types-FragCtx) (eval_sub : ℕ → List types-Value → types-Value × List types-Value)
+  (op : types-BinaryOp) (lhs rhs : ℕ) (locals : List types-Value) →
+  op ≢ types-BinaryOp.And →
+  op ≢ types-BinaryOp.Or →
+  let rl = eval_sub lhs locals in
+  let rr = eval_sub rhs rl.1 in
+  denote_non_let ctx eval_sub (typecheck-TypedKind.Binary op lhs rhs) locals
+    ≡ (spec_eval_binary op rl.0 rr.0, rr.1)
+denote_non_let-binary-other _ _ types-BinaryOp.And _ _ _ h _ = grind h
+denote_non_let-binary-other _ _ types-BinaryOp.Or _ _ _ _ h = grind h
+denote_non_let-binary-other _ _ types-BinaryOp.Add _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Sub _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Mul _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Div _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Lt _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Le _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Gt _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Ge _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Eq _ _ _ _ _ = refl
+denote_non_let-binary-other _ _ types-BinaryOp.Ne _ _ _ _ _ = refl
+
+pub cc_cast_full :
+  (ast : typecheck-TypedAst) (nr1 nr2 d1 d2 depth nid s1 s2 e1 e2 m1 m2 : ℕ)
+  (c1 c2 : List bytecode-Instr) →
+  nr1 ≡ nr2 → d1 ≡ d2 → s1 ≡ s2 → e1 ≡ e2 → m1 ≡ m2 → c1 ≡ c2 →
+  CompileCorrect ast nr1 d1 depth nid c1 m1 s1 e1 →
+  CompileCorrect ast nr2 d2 depth nid c2 m2 s2 e2
+cc_cast_full ast nr1 nr2 d1 d2 depth nid s1 s2 e1 e2 m1 m2 c1 c2 hnr hd hs he hm hc h =
+  let h1 = subst (λ x. CompileCorrect ast x d1 depth nid c1 m1 s1 e1) hnr h in
+  let h2 = subst (λ x. CompileCorrect ast nr2 x depth nid c1 m1 s1 e1) hd h1 in
+  let h3 = subst (λ x. CompileCorrect ast nr2 d2 depth nid c1 m1 x e1) hs h2 in
+  let h4 = subst (λ x. CompileCorrect ast nr2 d2 depth nid c1 m1 s2 x) he h3 in
+  let h5 = subst (λ x. CompileCorrect ast nr2 d2 depth nid c1 x s2 e2) hm h4 in
+  subst (λ x. CompileCorrect ast nr2 d2 depth nid x m2 s2 e2) hc h5
+
+pub let_chain_cast :
+  (ast : typecheck-TypedAst) (nr dst depth nid0 nid1 pc0 pc1 pc1' m1 m2 : ℕ)
+  (c1 c2 : List bytecode-Instr) →
+  pc1 ≡ pc1' → m1 ≡ m2 → c1 ≡ c2 →
+  LetChainCorrect ast nr dst depth nid0 nid1 c1 m1 pc0 pc1 →
+  LetChainCorrect ast nr dst depth nid0 nid1 c2 m2 pc0 pc1'
+let_chain_cast ast nr dst depth nid0 nid1 pc0 pc1 pc1' m1 m2 c1 c2 hpc hm hc h =
+  let h1 = subst (λ x. LetChainCorrect ast nr dst depth nid0 nid1 c1 m1 pc0 x) hpc h in
+  let h2 = subst (λ x. LetChainCorrect ast nr dst depth nid0 nid1 c1 x pc0 pc1') hm h1 in
+  subst (λ x. LetChainCorrect ast nr dst depth nid0 nid1 x m2 pc0 pc1') hc h2
+
+pub code_agrees-of-push :
+  {ins : bytecode-Instr} (c1 c2 : List bytecode-Instr) (lo hi : ℕ) →
+  hi ≤ length c1 →
+  c2 ≡ c1 ++ [ ins ] →
+  code_agrees c1 c2 lo hi
+code_agrees-of-push {ins} c1 c2 lo hi hhi heq =
+  subst (λ xs. code_agrees c1 xs lo hi) (sym heq) (code_agrees-push c1 ins lo hi hhi)
+
+pub code_agrees-of-set-out :
+  {ins : bytecode-Instr} (c1 c2 : List bytecode-Instr) (idx lo hi : ℕ) →
+  (idx < lo) ⊎ (hi ≤ idx) →
+  c2 ≡ set c1 idx ins →
+  code_agrees c1 c2 lo hi
+code_agrees-of-set-out {ins} c1 c2 idx lo hi hout heq =
+  subst (λ xs. code_agrees c1 xs lo hi) (sym heq) (code_agrees-set-outside c1 idx ins lo hi hout)
+
+pub prefix-of-push :
+  {ins : bytecode-Instr} (c0 c1 c2 : List bytecode-Instr) →
+  length c0 ≤ length c1 →
+  take (length c0) c1 ≡ c0 →
+  c2 ≡ c1 ++ [ ins ] →
+  take (length c0) c2 ≡ c0
+prefix-of-push {ins} c0 c1 c2 hle hp heq =
+  subst (λ xs. take (length c0) xs ≡ c0) (sym heq) (prefix-step-push c0 c1 ins hle hp)
+
+pub prefix-of-set :
+  {ins : bytecode-Instr} (c0 c1 c2 : List bytecode-Instr) (idx : ℕ) →
+  length c0 ≤ idx →
+  take (length c0) c1 ≡ c0 →
+  c2 ≡ set c1 idx ins →
+  take (length c0) c2 ≡ c0
+prefix-of-set {ins} c0 c1 c2 idx hle hp heq =
+  subst (λ xs. take (length c0) xs ≡ c0) (sym heq) (prefix-step-set c0 c1 idx ins hle hp)
+
+pub bytecode-impl-Compiler-compile_into-returns-then-depth-ge128-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-then-depth-ge128-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-then-depth-ge128-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid = known.args.node_id in
+  let c0 = known.args.self.old.code in
+  let c1 = known.args.self.new.code in
+  let m1 = known.args.self.new.max_regs in
+  let hcc = cc_write_dst ast nr dst depth nid (length c0) m1 c0 c1
+    (bytecode-Instr.LoadConst dst (types-Value.Float f32_zero))
+    known.requires.dst_ge_locals (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.emit.ensures.max_same))
+    refl known.emit.ensures.code_push
+    (λ ctx max_regs regs_in hmax hlen.
+      let h0 = denote_node-zero ast ctx (128 - depth) nid (take ast.max_locals regs_in)
+        (omega (known.if-depth-ge128.is)) in
+      (grind h0, grind (h0, ltb-true dst max_regs omega))) in
+  cc_cast_full ast nr nr dst dst depth nid (length c0) (length c0) (length c0 + 1) (length c1) m1 m1 c1 c1
+    refl refl refl (sym known.emit.ensures.len) refl refl hcc
+
+pub bytecode-impl-Compiler-compile_into-loop-node_id-init {𝓁} :
+  bytecode-impl-Compiler-compile_into-loop-node_id-init-goal {𝓁}
+bytecode-impl-Compiler-compile_into-loop-node_id-init known =
+  ( omega
+  , prefix-refl known.args.self.old.code
+  , refl
+  , omega
+  , known.requires.code_ok
+  , let_chain_refl known.args.ast.now known.args.self.old.next_reg known.args.dst
+      known.args.depth known.args.node_id known.args.self.old.code
+      known.args.self.old.max_regs (length known.args.self.old.code)
+  )
+
+pub bytecode-impl-Compiler-compile_into-returns-then-node_id-len-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-then-node_id-len-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-then-node_id-len-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let c1 = known.args.self.new.code in
+  let m1 = known.args.self.new.max_regs in
+  let hbody = cc_write_dst ast nr dst depth nid (length s0.code) m1 s0.code c1
+    (bytecode-Instr.LoadConst dst (types-Value.Float f32_zero))
+    known.requires.dst_ge_locals (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.loop-node_id.invariant.3, known.emit-then-node_id-len.ensures.max_same))
+    refl known.emit-then-node_id-len.ensures.code_push
+    (λ ctx max_regs regs_in hmax hlen.
+      let h0 = denote_node-oob ast ctx (128 - depth) nid (take ast.max_locals regs_in)
+        (omega (known.if-node_id-len.is, known.len.ensures.value)) in
+      (grind h0, grind (h0, ltb-true dst max_regs omega))) in
+  let hag : code_agrees s0.code c1 (length known.args.self.old.code) (length s0.code) =
+    grind (known.emit-then-node_id-len.ensures.code_push,
+      code_agrees-push s0.code (bytecode-Instr.LoadConst dst (types-Value.Float f32_zero)) (length known.args.self.old.code) (length s0.code) omega) in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code c1 s0.max_regs m1
+    (length known.args.self.old.code) (length s0.code) (length s0.code + 1)
+    (omega (known.emit-then-node_id-len.ensures.max_same)) known.loop-node_id.invariant.0 omega hag
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s0.code + 1) (length c1) m1 m1 c1 c1
+    refl refl refl (sym known.emit-then-node_id-len.ensures.len) refl refl hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-LitConst-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-LitConst-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-LitConst-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let c1 = known.args.self.new.code in
+  let m1 = known.args.self.new.max_regs in
+  let v = known.in-LitConst.field-0 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.LitConst v =
+    grind (known.in-LitConst.is) in
+  let hbody = cc_write_dst ast nr dst depth nid (length s0.code) m1 s0.code c1
+    (bytecode-Instr.LoadConst dst v)
+    known.requires.dst_ge_locals (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.loop-node_id.invariant.3, known.emit-in-LitConst.ensures.max_same))
+    refl known.emit-in-LitConst.ensures.code_push
+    (λ ctx max_regs regs_in hmax hlen.
+      let h0 = denote_node-lit ast ctx (128 - depth) nid v (take ast.max_locals regs_in)
+        known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      (grind h0, grind (h0, ltb-true dst max_regs omega))) in
+  let hag : code_agrees s0.code c1 (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s0.code c1 (length known.args.self.old.code) (length s0.code) omega known.emit-in-LitConst.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code c1 s0.max_regs m1
+    (length known.args.self.old.code) (length s0.code) (length s0.code + 1)
+    (omega (known.emit-in-LitConst.ensures.max_same)) known.loop-node_id.invariant.0 omega hag
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s0.code + 1) (length c1) m1 m1 c1 c1
+    refl refl refl (sym known.emit-in-LitConst.ensures.len) refl refl hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-LoadInput-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-LoadInput-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-LoadInput-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let c1 = known.args.self.new.code in
+  let m1 = known.args.self.new.max_regs in
+  let inp = known.in-LoadInput.field-0 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.LoadInput inp =
+    grind (known.in-LoadInput.is) in
+  let hbody = cc_write_dst ast nr dst depth nid (length s0.code) m1 s0.code c1
+    (bytecode-Instr.LoadInput dst inp)
+    known.requires.dst_ge_locals (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.loop-node_id.invariant.3, known.emit-in-LoadInput.ensures.max_same))
+    refl known.emit-in-LoadInput.ensures.code_push
+    (λ ctx max_regs regs_in hmax hlen.
+      let h0 = denote_node-input ast ctx (128 - depth) nid inp (take ast.max_locals regs_in)
+        known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      (grind h0, grind (h0, ltb-true dst max_regs omega))) in
+  let hag : code_agrees s0.code c1 (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s0.code c1 (length known.args.self.old.code) (length s0.code) omega known.emit-in-LoadInput.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code c1 s0.max_regs m1
+    (length known.args.self.old.code) (length s0.code) (length s0.code + 1)
+    (omega (known.emit-in-LoadInput.ensures.max_same)) known.loop-node_id.invariant.0 omega hag
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s0.code + 1) (length c1) m1 m1 c1 c1
+    refl refl refl (sym known.emit-in-LoadInput.ensures.len) refl refl hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-LoadLocal-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-LoadLocal-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-LoadLocal-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let c1 = known.args.self.new.code in
+  let m1 = known.args.self.new.max_regs in
+  let slot = known.in-LoadLocal.field-0 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.LoadLocal slot =
+    grind (known.in-LoadLocal.is) in
+  let hslot : slot < ast.max_locals =
+    grind (known.requires.ast_ok.1 nid known.element-value.value hget, hk) in
+  let hbody = cc_write_dst ast nr dst depth nid (length s0.code) m1 s0.code c1
+    (bytecode-Instr.Copy dst slot)
+    known.requires.dst_ge_locals (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.loop-node_id.invariant.3, known.emit-in-LoadLocal.ensures.max_same))
+    refl known.emit-in-LoadLocal.ensures.code_push
+    (λ ctx max_regs regs_in hmax hlen.
+      let h0 = denote_node-local ast ctx (128 - depth) nid slot (take ast.max_locals regs_in)
+        known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hge : get_elem? (take ast.max_locals regs_in) slot ≡ get_elem? regs_in slot =
+        at_take regs_in ast.max_locals slot hslot in
+      let hrg : reg_get (take ast.max_locals regs_in) slot ≡ reg_get regs_in slot = grind hge in
+      (grind h0, grind (h0, hrg, ltb-true dst max_regs omega, ltb-true slot max_regs omega))) in
+  let hag : code_agrees s0.code c1 (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s0.code c1 (length known.args.self.old.code) (length s0.code) omega known.emit-in-LoadLocal.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code c1 s0.max_regs m1
+    (length known.args.self.old.code) (length s0.code) (length s0.code + 1)
+    (omega (known.emit-in-LoadLocal.ensures.max_same)) known.loop-node_id.invariant.0 omega hag
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s0.code + 1) (length c1) m1 m1 c1 c1
+    refl refl refl (sym known.emit-in-LoadLocal.ensures.len) refl refl hfin
+
+pub bytecode-impl-Compiler-compile_into-loop-node_id-preserved {𝓁} :
+  bytecode-impl-Compiler-compile_into-loop-node_id-preserved-goal {𝓁}
+bytecode-impl-Compiler-compile_into-loop-node_id-preserved known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg.new in
+  let s2 = known.borrow-compile_into.new in
+  let s3 = known.borrow-emit-in-Let.new in
+  let s4 = known.borrow-free_reg.new in
+  let slot = known.in-Let.slot in
+  let init = known.in-Let.init in
+  let body = known.in-Let.body in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Let slot init body =
+    grind (known.in-Let.is) in
+  let hc01 : s1.code ≡ s0.code = known.alloc_reg-tmp.ensures.code_same in
+  let hl01 : length s1.code ≡ length s0.code = ap length hc01 in
+  let hc34 : s4.code ≡ s3.code = known.free_reg.ensures.code_same in
+  let hl34 : length s4.code ≡ length s3.code = ap length hc34 in
+  let hm34 : s4.max_regs ≡ s3.max_regs = known.free_reg.ensures.max_same in
+  let hm23 : s3.max_regs ≡ s2.max_regs = known.emit-in-Let.ensures.max_same in
+  let hpref_init : take (length s0.code) s2.code ≡ s0.code =
+    grind (hc01, known.compile_into.ensures.code_prefix) in
+  let hpref_02 : take (length known.args.self.old.code) s2.code ≡ known.args.self.old.code =
+    prefix-trans known.args.self.old.code s0.code s2.code known.loop-node_id.invariant.0
+      known.loop-node_id.invariant.1 hpref_init in
+  let hpref_03 : take (length known.args.self.old.code) s3.code ≡ known.args.self.old.code =
+    prefix-of-push known.args.self.old.code s2.code s3.code
+      (omega (known.loop-node_id.invariant.0, known.compile_into.ensures.code_grows, hl01))
+      hpref_02 known.emit-in-Let.ensures.code_push in
+  let hag02 : code_agrees s0.code s2.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s2.code (length known.args.self.old.code) (length s0.code) omega hpref_init in
+  let hinit : CompileCorrect ast (nr + 1) nr (depth + 1) init s2.code s2.max_regs (length s0.code) (length s2.code) =
+    cc_cast_full ast s1.next_reg (nr + 1) known.alloc_reg-tmp.result nr (depth + 1) init
+      (length s1.code) (length s0.code) (length s2.code) (length s2.code) s2.max_regs s2.max_regs s2.code s2.code
+      (grind (known.alloc_reg-tmp.ensures.next, known.loop-node_id.invariant.2))
+      (grind (known.alloc_reg-tmp.ensures.eq, known.loop-node_id.invariant.2))
+      hl01 refl refl refl known.compile_into.ensures.correct in
+  let hstep : LetChainCorrect ast nr dst depth nid0 body s3.code s2.max_regs
+    (length known.args.self.old.code) (length s2.code + 1) =
+    let_chain_step ast nr dst depth nid0 nid slot init body known.element-value.value
+      s0.code s2.code s3.code s0.max_regs s2.max_regs
+      (length known.args.self.old.code) (length s0.code) (length s2.code)
+      known.requires.ast_ok (omega (known.if-depth-ge128.is)) hget hk
+      known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+      (omega (known.alloc_reg-tmp.ensures.max_grows, known.compile_into.ensures.max_grows))
+      (omega (known.alloc_reg-tmp.ensures.next, known.alloc_reg-tmp.ensures.max_ge, known.compile_into.ensures.max_grows, known.loop-node_id.invariant.2))
+      known.loop-node_id.invariant.0 (omega (known.compile_into.ensures.code_grows, hl01))
+      refl hag02
+      (grind (known.emit-in-Let.ensures.code_push, known.alloc_reg-tmp.ensures.eq, known.loop-node_id.invariant.2))
+      known.loop-node_id.invariant.5 hinit in
+  ( omega (known.loop-node_id.invariant.0, known.compile_into.ensures.code_grows, hl01, known.emit-in-Let.ensures.len, hl34)
+  , grind (hc34, hpref_03)
+  , grind (known.loop-node_id.invariant.2, known.alloc_reg-tmp.ensures.next, known.compile_into.ensures.reg_same, known.emit-in-Let.ensures.next_same, known.free_reg.ensures.next_dec)
+  , omega (known.loop-node_id.invariant.3, known.alloc_reg-tmp.ensures.max_grows, known.compile_into.ensures.max_grows, hm23, hm34)
+  , grind (known.emit-in-Let.ensures.code_ok, hc34, hm34)
+  , let_chain_cast ast nr dst depth nid0 body (length known.args.self.old.code) (length s2.code + 1) (length s4.code)
+      s2.max_regs s4.max_regs s3.code s4.code
+      (grind (known.emit-in-Let.ensures.len, hl34)) (grind (hm23, hm34)) (sym hc34) hstep
+  )
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Unary-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Unary-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Unary-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg-in-Unary.new in
+  let s2 = known.borrow-compile_into-in-Unary.new in
+  let s3 = known.borrow-emit-in-Unary.new in
+  let s4 = known.args.self.new in
+  let op = known.in-Unary.op in
+  let operand = known.in-Unary.operand in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Unary op operand =
+    grind (known.in-Unary.is) in
+  let hc01 : s1.code ≡ s0.code = known.alloc_reg-r_a.ensures.code_same in
+  let hl01 : length s1.code ≡ length s0.code = ap length hc01 in
+  let hc34 : s4.code ≡ s3.code = known.free_reg-in-Unary.ensures.code_same in
+  let ha : CompileCorrect ast (nr + 1) nr (depth + 1) operand s2.code s2.max_regs (length s0.code) (length s2.code) =
+    cc_cast_full ast s1.next_reg (nr + 1) known.alloc_reg-r_a.result nr (depth + 1) operand
+      (length s1.code) (length s0.code) (length s2.code) (length s2.code) s2.max_regs s2.max_regs s2.code s2.code
+      (grind (known.alloc_reg-r_a.ensures.next, known.loop-node_id.invariant.2))
+      (grind (known.alloc_reg-r_a.ensures.eq, known.loop-node_id.invariant.2))
+      hl01 refl refl refl known.compile_into-in-Unary.ensures.correct in
+  let ins = bytecode-Instr.UnOp dst op nr in
+  let hbody = cc_1arg ast nr dst depth nid operand (length s0.code) (length s2.code) s2.max_regs
+    s2.code s3.code ins (spec_eval_unary op)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    (omega (known.alloc_reg-r_a.ensures.next, known.alloc_reg-r_a.ensures.max_ge, known.compile_into-in-Unary.ensures.max_grows, known.loop-node_id.invariant.2))
+    (omega (known.compile_into-in-Unary.ensures.code_grows, hl01)) refl
+    (grind (known.emit-in-Unary.ensures.code_push, known.alloc_reg-r_a.ensures.eq, known.loop-node_id.invariant.2))
+    ha
+    (λ ctx loc.
+      let h1 = denote_node-unary ast ctx (128 - depth) nid operand op loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, hsub))
+    (λ ctx max_regs regs1 va hmax hlen hget_a.
+      grind (reg_get-some regs1 nr va hget_a, ltb-true dst max_regs omega, ltb-true nr max_regs omega)) in
+  let hpref02 : take (length s0.code) s2.code ≡ s0.code = grind (hc01, known.compile_into-in-Unary.ensures.code_prefix) in
+  let hag02 : code_agrees s0.code s2.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s2.code (length known.args.self.old.code) (length s0.code) omega hpref02 in
+  let hag23 : code_agrees s2.code s3.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s2.code s3.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in-Unary.ensures.code_grows, hl01)) known.emit-in-Unary.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s3.code s0.max_regs s2.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s2.code + 1)
+    (omega (known.alloc_reg-r_a.ensures.max_grows, known.compile_into-in-Unary.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in-Unary.ensures.code_grows, hl01))
+    (code_agrees-trans s0.code s2.code s3.code (length known.args.self.old.code) (length s0.code) hag02 hag23)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s2.code + 1) (length s4.code) s2.max_regs s4.max_regs s3.code s4.code
+    refl refl refl (grind (known.emit-in-Unary.ensures.len, hc34))
+    (grind (known.emit-in-Unary.ensures.max_same, known.free_reg-in-Unary.ensures.max_same)) (sym hc34) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Swizzle-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Swizzle-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Swizzle-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg-in-Swizzle.new in
+  let s2 = known.borrow-compile_into-in-Swizzle.new in
+  let s3 = known.borrow-emit-in-Swizzle.new in
+  let s4 = known.args.self.new in
+  let target = known.in-Swizzle.target in
+  let comp = known.in-Swizzle.comp in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Swizzle target comp =
+    grind (known.in-Swizzle.is) in
+  let hc01 : s1.code ≡ s0.code = known.alloc_reg-r_t.ensures.code_same in
+  let hl01 : length s1.code ≡ length s0.code = ap length hc01 in
+  let hc34 : s4.code ≡ s3.code = known.free_reg-in-Swizzle.ensures.code_same in
+  let ha : CompileCorrect ast (nr + 1) nr (depth + 1) target s2.code s2.max_regs (length s0.code) (length s2.code) =
+    cc_cast_full ast s1.next_reg (nr + 1) known.alloc_reg-r_t.result nr (depth + 1) target
+      (length s1.code) (length s0.code) (length s2.code) (length s2.code) s2.max_regs s2.max_regs s2.code s2.code
+      (grind (known.alloc_reg-r_t.ensures.next, known.loop-node_id.invariant.2))
+      (grind (known.alloc_reg-r_t.ensures.eq, known.loop-node_id.invariant.2))
+      hl01 refl refl refl known.compile_into-in-Swizzle.ensures.correct in
+  let ins = bytecode-Instr.Swizzle dst nr comp in
+  let hbody = cc_1arg ast nr dst depth nid target (length s0.code) (length s2.code) s2.max_regs
+    s2.code s3.code ins (λ v. spec_eval_swizzle v comp)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    (omega (known.alloc_reg-r_t.ensures.next, known.alloc_reg-r_t.ensures.max_ge, known.compile_into-in-Swizzle.ensures.max_grows, known.loop-node_id.invariant.2))
+    (omega (known.compile_into-in-Swizzle.ensures.code_grows, hl01)) refl
+    (grind (known.emit-in-Swizzle.ensures.code_push, known.alloc_reg-r_t.ensures.eq, known.loop-node_id.invariant.2))
+    ha
+    (λ ctx loc.
+      let h1 = denote_node-swizzle ast ctx (128 - depth) nid target comp loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, hsub))
+    (λ ctx max_regs regs1 va hmax hlen hget_a.
+      grind (reg_get-some regs1 nr va hget_a, ltb-true dst max_regs omega, ltb-true nr max_regs omega)) in
+  let hpref02 : take (length s0.code) s2.code ≡ s0.code = grind (hc01, known.compile_into-in-Swizzle.ensures.code_prefix) in
+  let hag02 : code_agrees s0.code s2.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s2.code (length known.args.self.old.code) (length s0.code) omega hpref02 in
+  let hag23 : code_agrees s2.code s3.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s2.code s3.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in-Swizzle.ensures.code_grows, hl01)) known.emit-in-Swizzle.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s3.code s0.max_regs s2.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s2.code + 1)
+    (omega (known.alloc_reg-r_t.ensures.max_grows, known.compile_into-in-Swizzle.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in-Swizzle.ensures.code_grows, hl01))
+    (code_agrees-trans s0.code s2.code s3.code (length known.args.self.old.code) (length s0.code) hag02 hag23)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s2.code + 1) (length s4.code) s2.max_regs s4.max_regs s3.code s4.code
+    refl refl refl (grind (known.emit-in-Swizzle.ensures.len, hc34))
+    (grind (known.emit-in-Swizzle.ensures.max_same, known.free_reg-in-Swizzle.ensures.max_same)) (sym hc34) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Call1-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Call1-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Call1-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg-in-Call1.new in
+  let s2 = known.borrow-compile_into-in-Call1.new in
+  let s3 = known.borrow-emit-in-Call1.new in
+  let s4 = known.args.self.new in
+  let b = known.in-Call1.field-0 in
+  let a = known.in-Call1.field-1 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Call1 b a =
+    grind (known.in-Call1.is) in
+  let hc01 : s1.code ≡ s0.code = known.alloc_reg-r_a-in-Call1.ensures.code_same in
+  let hl01 : length s1.code ≡ length s0.code = ap length hc01 in
+  let hc34 : s4.code ≡ s3.code = known.free_reg-in-Call1.ensures.code_same in
+  let ha : CompileCorrect ast (nr + 1) nr (depth + 1) a s2.code s2.max_regs (length s0.code) (length s2.code) =
+    cc_cast_full ast s1.next_reg (nr + 1) known.alloc_reg-r_a-in-Call1.result nr (depth + 1) a
+      (length s1.code) (length s0.code) (length s2.code) (length s2.code) s2.max_regs s2.max_regs s2.code s2.code
+      (grind (known.alloc_reg-r_a-in-Call1.ensures.next, known.loop-node_id.invariant.2))
+      (grind (known.alloc_reg-r_a-in-Call1.ensures.eq, known.loop-node_id.invariant.2))
+      hl01 refl refl refl known.compile_into-in-Call1.ensures.correct in
+  let ins = bytecode-Instr.Call1 dst b nr in
+  let hbody = cc_1arg ast nr dst depth nid a (length s0.code) (length s2.code) s2.max_regs
+    s2.code s3.code ins (spec_eval_builtin1 b)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    (omega (known.alloc_reg-r_a-in-Call1.ensures.next, known.alloc_reg-r_a-in-Call1.ensures.max_ge, known.compile_into-in-Call1.ensures.max_grows, known.loop-node_id.invariant.2))
+    (omega (known.compile_into-in-Call1.ensures.code_grows, hl01)) refl
+    (grind (known.emit-in-Call1.ensures.code_push, known.alloc_reg-r_a-in-Call1.ensures.eq, known.loop-node_id.invariant.2))
+    ha
+    (λ ctx loc.
+      let h1 = denote_node-call1 ast ctx (128 - depth) nid a b loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, hsub))
+    (λ ctx max_regs regs1 va hmax hlen hget_a.
+      grind (reg_get-some regs1 nr va hget_a, ltb-true dst max_regs omega, ltb-true nr max_regs omega)) in
+  let hpref02 : take (length s0.code) s2.code ≡ s0.code = grind (hc01, known.compile_into-in-Call1.ensures.code_prefix) in
+  let hag02 : code_agrees s0.code s2.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s2.code (length known.args.self.old.code) (length s0.code) omega hpref02 in
+  let hag23 : code_agrees s2.code s3.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s2.code s3.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in-Call1.ensures.code_grows, hl01)) known.emit-in-Call1.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s3.code s0.max_regs s2.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s2.code + 1)
+    (omega (known.alloc_reg-r_a-in-Call1.ensures.max_grows, known.compile_into-in-Call1.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in-Call1.ensures.code_grows, hl01))
+    (code_agrees-trans s0.code s2.code s3.code (length known.args.self.old.code) (length s0.code) hag02 hag23)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s2.code + 1) (length s4.code) s2.max_regs s4.max_regs s3.code s4.code
+    refl refl refl (grind (known.emit-in-Call1.ensures.len, hc34))
+    (grind (known.emit-in-Call1.ensures.max_same, known.free_reg-in-Call1.ensures.max_same)) (sym hc34) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in_default-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in_default-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in_default-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg-in_default.new in
+  let s2 = known.borrow-alloc_reg-in_default-2.new in
+  let s3 = known.borrow-compile_into-in_default.new in
+  let s4 = known.borrow-compile_into-in_default-2.new in
+  let s5 = known.borrow-emit-in_default.new in
+  let s6 = known.borrow-free_reg-in_default.new in
+  let s7 = known.args.self.new in
+  let op = known.in-Binary.op in
+  let lhs = known.in-Binary.lhs in
+  let rhs = known.in-Binary.rhs in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Binary op lhs rhs =
+    grind (known.in-Binary.is) in
+  let hc02 : s2.code ≡ s0.code = grind (known.alloc_reg-r_l.ensures.code_same, known.alloc_reg-r_r.ensures.code_same) in
+  let hl02 : length s2.code ≡ length s0.code = ap length hc02 in
+  let hc57 : s7.code ≡ s5.code = grind (known.free_reg-in_default.ensures.code_same, known.free_reg-in_default-2.ensures.code_same) in
+  let hnr2 : s2.next_reg ≡ nr + 2 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_l.ensures.next, known.alloc_reg-r_r.ensures.next) in
+  let hrl : known.alloc_reg-r_l.result ≡ nr = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_l.ensures.eq) in
+  let hrr : known.alloc_reg-r_r.result ≡ nr + 1 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_l.ensures.next, known.alloc_reg-r_r.ensures.eq) in
+  let ha : CompileCorrect ast (nr + 2) nr (depth + 1) lhs s3.code s3.max_regs (length s0.code) (length s3.code) =
+    cc_cast_full ast s2.next_reg (nr + 2) known.alloc_reg-r_l.result nr (depth + 1) lhs
+      (length s2.code) (length s0.code) (length s3.code) (length s3.code) s3.max_regs s3.max_regs s3.code s3.code
+      hnr2 hrl hl02 refl refl refl known.compile_into-in_default.ensures.correct in
+  let hb : CompileCorrect ast (nr + 2) (nr + 1) (depth + 1) rhs s4.code s4.max_regs (length s3.code) (length s4.code) =
+    cc_cast_full ast s3.next_reg (nr + 2) known.alloc_reg-r_r.result (nr + 1) (depth + 1) rhs
+      (length s3.code) (length s3.code) (length s4.code) (length s4.code) s4.max_regs s4.max_regs s4.code s4.code
+      (grind (known.compile_into-in_default.ensures.reg_same, hnr2)) hrr refl refl refl refl
+      known.compile_into-in_default-2.ensures.correct in
+  let hag34 : code_agrees s3.code s4.code (length s0.code) (length s3.code) =
+    code_agrees-of-prefix s3.code s4.code (length s0.code) (length s3.code) omega known.compile_into-in_default-2.ensures.code_prefix in
+  let ins = bytecode-Instr.BinOp dst op nr (nr + 1) in
+  let hbody = cc_2arg ast nr dst depth nid lhs rhs (length s0.code) (length s3.code) (length s4.code)
+    s3.max_regs s4.max_regs s3.code s4.code s5.code ins (spec_eval_binary op)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    known.compile_into-in_default-2.ensures.max_grows
+    (omega (hnr2, known.alloc_reg-r_r.ensures.max_ge, known.compile_into-in_default.ensures.max_grows, known.compile_into-in_default-2.ensures.max_grows))
+    (omega (known.compile_into-in_default.ensures.code_grows, hl02)) known.compile_into-in_default-2.ensures.code_grows refl hag34
+    (grind (known.emit-in_default.ensures.code_push, hrl, hrr))
+    ha hb
+    (λ ctx loc.
+      let h1 = denote_node-binary ast ctx (128 - depth) nid lhs rhs op loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let h2 = denote_non_let-binary-other ctx (λ nid' loc'. denote_node ast ctx ((128 - depth) - 1) nid' loc') op lhs rhs loc
+        (grind known.in_default) (grind known.in_default) in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, h2, hsub))
+    (λ ctx max_regs regs2 va vb hmax hlen hga hgb.
+      grind (reg_get-some regs2 nr va hga, reg_get-some regs2 (nr + 1) vb hgb,
+        ltb-true dst max_regs omega, ltb-true nr max_regs omega, ltb-true (nr + 1) max_regs omega)) in
+  let hpref03 : take (length s0.code) s3.code ≡ s0.code = grind (hc02, known.compile_into-in_default.ensures.code_prefix) in
+  let hpref04 : take (length s0.code) s4.code ≡ s0.code =
+    prefix-trans s0.code s3.code s4.code (omega (known.compile_into-in_default.ensures.code_grows, hl02))
+      hpref03 known.compile_into-in_default-2.ensures.code_prefix in
+  let hag04 : code_agrees s0.code s4.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s4.code (length known.args.self.old.code) (length s0.code) omega hpref04 in
+  let hag45 : code_agrees s4.code s5.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s4.code s5.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in_default.ensures.code_grows, known.compile_into-in_default-2.ensures.code_grows, hl02))
+      known.emit-in_default.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s5.code s0.max_regs s4.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s4.code + 1)
+    (omega (known.alloc_reg-r_l.ensures.max_grows, known.alloc_reg-r_r.ensures.max_grows, known.compile_into-in_default.ensures.max_grows, known.compile_into-in_default-2.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in_default.ensures.code_grows, known.compile_into-in_default-2.ensures.code_grows, hl02))
+    (code_agrees-trans s0.code s4.code s5.code (length known.args.self.old.code) (length s0.code) hag04 hag45)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s4.code + 1) (length s7.code) s4.max_regs s7.max_regs s5.code s7.code
+    refl refl refl (grind (known.emit-in_default.ensures.len, hc57))
+    (grind (known.emit-in_default.ensures.max_same, known.free_reg-in_default.ensures.max_same, known.free_reg-in_default-2.ensures.max_same)) (sym hc57) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Call2-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Call2-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Call2-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg-in-Call2.new in
+  let s2 = known.borrow-alloc_reg-in-Call2-2.new in
+  let s3 = known.borrow-compile_into-in-Call2.new in
+  let s4 = known.borrow-compile_into-in-Call2-2.new in
+  let s5 = known.borrow-emit-in-Call2.new in
+  let s7 = known.args.self.new in
+  let b = known.in-Call2.field-0 in
+  let a = known.in-Call2.field-1 in
+  let b_id = known.in-Call2.field-2 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Call2 b a b_id =
+    grind (known.in-Call2.is) in
+  let hc02 : s2.code ≡ s0.code = grind (known.alloc_reg-r_a-in-Call2.ensures.code_same, known.alloc_reg-r_b.ensures.code_same) in
+  let hl02 : length s2.code ≡ length s0.code = ap length hc02 in
+  let hc57 : s7.code ≡ s5.code = grind (known.free_reg-in-Call2.ensures.code_same, known.free_reg-in-Call2-2.ensures.code_same) in
+  let hnr2 : s2.next_reg ≡ nr + 2 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call2.ensures.next, known.alloc_reg-r_b.ensures.next) in
+  let hra : known.alloc_reg-r_a-in-Call2.result ≡ nr = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call2.ensures.eq) in
+  let hrb : known.alloc_reg-r_b.result ≡ nr + 1 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call2.ensures.next, known.alloc_reg-r_b.ensures.eq) in
+  let ha : CompileCorrect ast (nr + 2) nr (depth + 1) a s3.code s3.max_regs (length s0.code) (length s3.code) =
+    cc_cast_full ast s2.next_reg (nr + 2) known.alloc_reg-r_a-in-Call2.result nr (depth + 1) a
+      (length s2.code) (length s0.code) (length s3.code) (length s3.code) s3.max_regs s3.max_regs s3.code s3.code
+      hnr2 hra hl02 refl refl refl known.compile_into-in-Call2.ensures.correct in
+  let hb : CompileCorrect ast (nr + 2) (nr + 1) (depth + 1) b_id s4.code s4.max_regs (length s3.code) (length s4.code) =
+    cc_cast_full ast s3.next_reg (nr + 2) known.alloc_reg-r_b.result (nr + 1) (depth + 1) b_id
+      (length s3.code) (length s3.code) (length s4.code) (length s4.code) s4.max_regs s4.max_regs s4.code s4.code
+      (grind (known.compile_into-in-Call2.ensures.reg_same, hnr2)) hrb refl refl refl refl
+      known.compile_into-in-Call2-2.ensures.correct in
+  let hag34 : code_agrees s3.code s4.code (length s0.code) (length s3.code) =
+    code_agrees-of-prefix s3.code s4.code (length s0.code) (length s3.code) omega known.compile_into-in-Call2-2.ensures.code_prefix in
+  let ins = bytecode-Instr.Call2 dst b nr (nr + 1) in
+  let hbody = cc_2arg ast nr dst depth nid a b_id (length s0.code) (length s3.code) (length s4.code)
+    s3.max_regs s4.max_regs s3.code s4.code s5.code ins (spec_eval_builtin2 b)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    known.compile_into-in-Call2-2.ensures.max_grows
+    (omega (hnr2, known.alloc_reg-r_b.ensures.max_ge, known.compile_into-in-Call2.ensures.max_grows, known.compile_into-in-Call2-2.ensures.max_grows))
+    (omega (known.compile_into-in-Call2.ensures.code_grows, hl02)) known.compile_into-in-Call2-2.ensures.code_grows refl hag34
+    (grind (known.emit-in-Call2.ensures.code_push, hra, hrb))
+    ha hb
+    (λ ctx loc.
+      let h1 = denote_node-call2 ast ctx (128 - depth) nid a b_id b loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, hsub))
+    (λ ctx max_regs regs2 va vb hmax hlen hga hgb.
+      grind (reg_get-some regs2 nr va hga, reg_get-some regs2 (nr + 1) vb hgb,
+        ltb-true dst max_regs omega, ltb-true nr max_regs omega, ltb-true (nr + 1) max_regs omega)) in
+  let hpref03 : take (length s0.code) s3.code ≡ s0.code = grind (hc02, known.compile_into-in-Call2.ensures.code_prefix) in
+  let hpref04 : take (length s0.code) s4.code ≡ s0.code =
+    prefix-trans s0.code s3.code s4.code (omega (known.compile_into-in-Call2.ensures.code_grows, hl02))
+      hpref03 known.compile_into-in-Call2-2.ensures.code_prefix in
+  let hag04 : code_agrees s0.code s4.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s4.code (length known.args.self.old.code) (length s0.code) omega hpref04 in
+  let hag45 : code_agrees s4.code s5.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s4.code s5.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in-Call2.ensures.code_grows, known.compile_into-in-Call2-2.ensures.code_grows, hl02))
+      known.emit-in-Call2.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s5.code s0.max_regs s4.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s4.code + 1)
+    (omega (known.alloc_reg-r_a-in-Call2.ensures.max_grows, known.alloc_reg-r_b.ensures.max_grows, known.compile_into-in-Call2.ensures.max_grows, known.compile_into-in-Call2-2.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in-Call2.ensures.code_grows, known.compile_into-in-Call2-2.ensures.code_grows, hl02))
+    (code_agrees-trans s0.code s4.code s5.code (length known.args.self.old.code) (length s0.code) hag04 hag45)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s4.code + 1) (length s7.code) s4.max_regs s7.max_regs s5.code s7.code
+    refl refl refl (grind (known.emit-in-Call2.ensures.len, hc57))
+    (grind (known.emit-in-Call2.ensures.max_same, known.free_reg-in-Call2.ensures.max_same, known.free_reg-in-Call2-2.ensures.max_same)) (sym hc57) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Call3-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Call3-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Call3-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s3 = known.borrow-alloc_reg-in-Call3-3.new in
+  let s4 = known.borrow-compile_into-in-Call3.new in
+  let s5 = known.borrow-compile_into-in-Call3-2.new in
+  let s6 = known.borrow-compile_into-in-Call3-3.new in
+  let s7 = known.borrow-emit-in-Call3.new in
+  let s10 = known.args.self.new in
+  let b = known.in-Call3.field-0 in
+  let a = known.in-Call3.field-1 in
+  let b_id = known.in-Call3.field-2 in
+  let c = known.in-Call3.field-3 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Call3 b a b_id c =
+    grind (known.in-Call3.is) in
+  let hc03 : s3.code ≡ s0.code = grind (known.alloc_reg-r_a-in-Call3.ensures.code_same, known.alloc_reg-r_b-in-Call3.ensures.code_same, known.alloc_reg-r_c.ensures.code_same) in
+  let hl03 : length s3.code ≡ length s0.code = ap length hc03 in
+  let hc710 : s10.code ≡ s7.code = grind (known.free_reg-in-Call3.ensures.code_same, known.free_reg-in-Call3-2.ensures.code_same, known.free_reg-in-Call3-3.ensures.code_same) in
+  let hnr3 : s3.next_reg ≡ nr + 3 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call3.ensures.next, known.alloc_reg-r_b-in-Call3.ensures.next, known.alloc_reg-r_c.ensures.next) in
+  let hra : known.alloc_reg-r_a-in-Call3.result ≡ nr = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call3.ensures.eq) in
+  let hrb : known.alloc_reg-r_b-in-Call3.result ≡ nr + 1 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call3.ensures.next, known.alloc_reg-r_b-in-Call3.ensures.eq) in
+  let hrc : known.alloc_reg-r_c.result ≡ nr + 2 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call3.ensures.next, known.alloc_reg-r_b-in-Call3.ensures.next, known.alloc_reg-r_c.ensures.eq) in
+  let ha : CompileCorrect ast (nr + 3) nr (depth + 1) a s4.code s4.max_regs (length s0.code) (length s4.code) =
+    cc_cast_full ast s3.next_reg (nr + 3) known.alloc_reg-r_a-in-Call3.result nr (depth + 1) a
+      (length s3.code) (length s0.code) (length s4.code) (length s4.code) s4.max_regs s4.max_regs s4.code s4.code
+      hnr3 hra hl03 refl refl refl known.compile_into-in-Call3.ensures.correct in
+  let hb : CompileCorrect ast (nr + 3) (nr + 1) (depth + 1) b_id s5.code s5.max_regs (length s4.code) (length s5.code) =
+    cc_cast_full ast s4.next_reg (nr + 3) known.alloc_reg-r_b-in-Call3.result (nr + 1) (depth + 1) b_id
+      (length s4.code) (length s4.code) (length s5.code) (length s5.code) s5.max_regs s5.max_regs s5.code s5.code
+      (grind (known.compile_into-in-Call3.ensures.reg_same, hnr3)) hrb refl refl refl refl
+      known.compile_into-in-Call3-2.ensures.correct in
+  let hc : CompileCorrect ast (nr + 3) (nr + 2) (depth + 1) c s6.code s6.max_regs (length s5.code) (length s6.code) =
+    cc_cast_full ast s5.next_reg (nr + 3) known.alloc_reg-r_c.result (nr + 2) (depth + 1) c
+      (length s5.code) (length s5.code) (length s6.code) (length s6.code) s6.max_regs s6.max_regs s6.code s6.code
+      (grind (known.compile_into-in-Call3.ensures.reg_same, known.compile_into-in-Call3-2.ensures.reg_same, hnr3)) hrc refl refl refl refl
+      known.compile_into-in-Call3-3.ensures.correct in
+  let hpref46 : take (length s4.code) s6.code ≡ s4.code =
+    prefix-trans s4.code s5.code s6.code known.compile_into-in-Call3-2.ensures.code_grows
+      known.compile_into-in-Call3-2.ensures.code_prefix known.compile_into-in-Call3-3.ensures.code_prefix in
+  let hag46 : code_agrees s4.code s6.code (length s0.code) (length s4.code) =
+    code_agrees-of-prefix s4.code s6.code (length s0.code) (length s4.code) omega hpref46 in
+  let hag56 : code_agrees s5.code s6.code (length s4.code) (length s5.code) =
+    code_agrees-of-prefix s5.code s6.code (length s4.code) (length s5.code) omega known.compile_into-in-Call3-3.ensures.code_prefix in
+  let ins = bytecode-Instr.Call3 dst b nr (nr + 1) (nr + 2) in
+  let hbody = cc_3arg ast nr dst depth nid a b_id c (length s0.code) (length s4.code) (length s5.code) (length s6.code)
+    s4.max_regs s5.max_regs s6.max_regs s4.code s5.code s6.code s7.code ins (spec_eval_builtin3 b)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    known.compile_into-in-Call3-2.ensures.max_grows known.compile_into-in-Call3-3.ensures.max_grows
+    (omega (hnr3, known.alloc_reg-r_c.ensures.max_ge, known.compile_into-in-Call3.ensures.max_grows, known.compile_into-in-Call3-2.ensures.max_grows, known.compile_into-in-Call3-3.ensures.max_grows))
+    (omega (known.compile_into-in-Call3.ensures.code_grows, hl03)) known.compile_into-in-Call3-2.ensures.code_grows known.compile_into-in-Call3-3.ensures.code_grows refl
+    hag46 hag56 (grind (known.emit-in-Call3.ensures.code_push, hra, hrb, hrc))
+    ha hb hc
+    (λ ctx loc.
+      let h1 = denote_node-call3 ast ctx (128 - depth) nid a b_id c b loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, hsub))
+    (λ ctx max_regs regs3 va vb vc hmax hlen hga hgb hgc.
+      grind (reg_get-some regs3 nr va hga, reg_get-some regs3 (nr + 1) vb hgb, reg_get-some regs3 (nr + 2) vc hgc,
+        ltb-true dst max_regs omega, ltb-true nr max_regs omega, ltb-true (nr + 1) max_regs omega, ltb-true (nr + 2) max_regs omega)) in
+  let hpref04 : take (length s0.code) s4.code ≡ s0.code = grind (hc03, known.compile_into-in-Call3.ensures.code_prefix) in
+  let hpref06 : take (length s0.code) s6.code ≡ s0.code =
+    prefix-trans s0.code s4.code s6.code (omega (known.compile_into-in-Call3.ensures.code_grows, hl03)) hpref04 hpref46 in
+  let hag06 : code_agrees s0.code s6.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s6.code (length known.args.self.old.code) (length s0.code) omega hpref06 in
+  let hag67 : code_agrees s6.code s7.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s6.code s7.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in-Call3.ensures.code_grows, known.compile_into-in-Call3-2.ensures.code_grows, known.compile_into-in-Call3-3.ensures.code_grows, hl03))
+      known.emit-in-Call3.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s7.code s0.max_regs s6.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s6.code + 1)
+    (omega (known.alloc_reg-r_a-in-Call3.ensures.max_grows, known.alloc_reg-r_b-in-Call3.ensures.max_grows, known.alloc_reg-r_c.ensures.max_grows, known.compile_into-in-Call3.ensures.max_grows, known.compile_into-in-Call3-2.ensures.max_grows, known.compile_into-in-Call3-3.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in-Call3.ensures.code_grows, known.compile_into-in-Call3-2.ensures.code_grows, known.compile_into-in-Call3-3.ensures.code_grows, hl03))
+    (code_agrees-trans s0.code s6.code s7.code (length known.args.self.old.code) (length s0.code) hag06 hag67)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s6.code + 1) (length s10.code) s6.max_regs s10.max_regs s7.code s10.code
+    refl refl refl (grind (known.emit-in-Call3.ensures.len, hc710))
+    (grind (known.emit-in-Call3.ensures.max_same, known.free_reg-in-Call3.ensures.max_same, known.free_reg-in-Call3-2.ensures.max_same, known.free_reg-in-Call3-3.ensures.max_same)) (sym hc710) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Call4-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Call4-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Call4-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s4 = known.borrow-alloc_reg-in-Call4-4.new in
+  let s5 = known.borrow-compile_into-in-Call4.new in
+  let s6 = known.borrow-compile_into-in-Call4-2.new in
+  let s7 = known.borrow-compile_into-in-Call4-3.new in
+  let s8 = known.borrow-compile_into-in-Call4-4.new in
+  let s9 = known.borrow-emit-in-Call4.new in
+  let s13 = known.args.self.new in
+  let b = known.in-Call4.field-0 in
+  let a = known.in-Call4.field-1 in
+  let b_id = known.in-Call4.field-2 in
+  let c = known.in-Call4.field-3 in
+  let d = known.in-Call4.field-4 in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Call4 b a b_id c d =
+    grind (known.in-Call4.is) in
+  let hc04 : s4.code ≡ s0.code = grind (known.alloc_reg-r_a-in-Call4.ensures.code_same, known.alloc_reg-r_b-in-Call4.ensures.code_same, known.alloc_reg-r_c-in-Call4.ensures.code_same, known.alloc_reg-r_d.ensures.code_same) in
+  let hl04 : length s4.code ≡ length s0.code = ap length hc04 in
+  let hc913 : s13.code ≡ s9.code = grind (known.free_reg-in-Call4.ensures.code_same, known.free_reg-in-Call4-2.ensures.code_same, known.free_reg-in-Call4-3.ensures.code_same, known.free_reg-in-Call4-4.ensures.code_same) in
+  let hnr4 : s4.next_reg ≡ nr + 4 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call4.ensures.next, known.alloc_reg-r_b-in-Call4.ensures.next, known.alloc_reg-r_c-in-Call4.ensures.next, known.alloc_reg-r_d.ensures.next) in
+  let hra : known.alloc_reg-r_a-in-Call4.result ≡ nr = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call4.ensures.eq) in
+  let hrb : known.alloc_reg-r_b-in-Call4.result ≡ nr + 1 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call4.ensures.next, known.alloc_reg-r_b-in-Call4.ensures.eq) in
+  let hrc : known.alloc_reg-r_c-in-Call4.result ≡ nr + 2 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call4.ensures.next, known.alloc_reg-r_b-in-Call4.ensures.next, known.alloc_reg-r_c-in-Call4.ensures.eq) in
+  let hrd : known.alloc_reg-r_d.result ≡ nr + 3 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_a-in-Call4.ensures.next, known.alloc_reg-r_b-in-Call4.ensures.next, known.alloc_reg-r_c-in-Call4.ensures.next, known.alloc_reg-r_d.ensures.eq) in
+  let ha : CompileCorrect ast (nr + 4) nr (depth + 1) a s5.code s5.max_regs (length s0.code) (length s5.code) =
+    cc_cast_full ast s4.next_reg (nr + 4) known.alloc_reg-r_a-in-Call4.result nr (depth + 1) a
+      (length s4.code) (length s0.code) (length s5.code) (length s5.code) s5.max_regs s5.max_regs s5.code s5.code
+      hnr4 hra hl04 refl refl refl known.compile_into-in-Call4.ensures.correct in
+  let hb : CompileCorrect ast (nr + 4) (nr + 1) (depth + 1) b_id s6.code s6.max_regs (length s5.code) (length s6.code) =
+    cc_cast_full ast s5.next_reg (nr + 4) known.alloc_reg-r_b-in-Call4.result (nr + 1) (depth + 1) b_id
+      (length s5.code) (length s5.code) (length s6.code) (length s6.code) s6.max_regs s6.max_regs s6.code s6.code
+      (grind (known.compile_into-in-Call4.ensures.reg_same, hnr4)) hrb refl refl refl refl
+      known.compile_into-in-Call4-2.ensures.correct in
+  let hc : CompileCorrect ast (nr + 4) (nr + 2) (depth + 1) c s7.code s7.max_regs (length s6.code) (length s7.code) =
+    cc_cast_full ast s6.next_reg (nr + 4) known.alloc_reg-r_c-in-Call4.result (nr + 2) (depth + 1) c
+      (length s6.code) (length s6.code) (length s7.code) (length s7.code) s7.max_regs s7.max_regs s7.code s7.code
+      (grind (known.compile_into-in-Call4.ensures.reg_same, known.compile_into-in-Call4-2.ensures.reg_same, hnr4)) hrc refl refl refl refl
+      known.compile_into-in-Call4-3.ensures.correct in
+  let hd : CompileCorrect ast (nr + 4) (nr + 3) (depth + 1) d s8.code s8.max_regs (length s7.code) (length s8.code) =
+    cc_cast_full ast s7.next_reg (nr + 4) known.alloc_reg-r_d.result (nr + 3) (depth + 1) d
+      (length s7.code) (length s7.code) (length s8.code) (length s8.code) s8.max_regs s8.max_regs s8.code s8.code
+      (grind (known.compile_into-in-Call4.ensures.reg_same, known.compile_into-in-Call4-2.ensures.reg_same, known.compile_into-in-Call4-3.ensures.reg_same, hnr4)) hrd refl refl refl refl
+      known.compile_into-in-Call4-4.ensures.correct in
+  let hpref68 : take (length s6.code) s8.code ≡ s6.code =
+    prefix-trans s6.code s7.code s8.code known.compile_into-in-Call4-3.ensures.code_grows
+      known.compile_into-in-Call4-3.ensures.code_prefix known.compile_into-in-Call4-4.ensures.code_prefix in
+  let hpref58 : take (length s5.code) s8.code ≡ s5.code =
+    prefix-trans s5.code s6.code s8.code known.compile_into-in-Call4-2.ensures.code_grows
+      known.compile_into-in-Call4-2.ensures.code_prefix hpref68 in
+  let hag58 : code_agrees s5.code s8.code (length s0.code) (length s5.code) =
+    code_agrees-of-prefix s5.code s8.code (length s0.code) (length s5.code) omega hpref58 in
+  let hag68 : code_agrees s6.code s8.code (length s5.code) (length s6.code) =
+    code_agrees-of-prefix s6.code s8.code (length s5.code) (length s6.code) omega hpref68 in
+  let hag78 : code_agrees s7.code s8.code (length s6.code) (length s7.code) =
+    code_agrees-of-prefix s7.code s8.code (length s6.code) (length s7.code) omega known.compile_into-in-Call4-4.ensures.code_prefix in
+  let ins = bytecode-Instr.Call4 dst b nr (nr + 1) (nr + 2) (nr + 3) in
+  let hbody = cc_4arg ast nr dst depth nid a b_id c d (length s0.code) (length s5.code) (length s6.code) (length s7.code) (length s8.code)
+    s5.max_regs s6.max_regs s7.max_regs s8.max_regs s5.code s6.code s7.code s8.code s9.code ins (spec_eval_builtin4 b)
+    (omega (known.if-depth-ge128.is)) known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    known.compile_into-in-Call4-2.ensures.max_grows known.compile_into-in-Call4-3.ensures.max_grows known.compile_into-in-Call4-4.ensures.max_grows
+    (omega (hnr4, known.alloc_reg-r_d.ensures.max_ge, known.compile_into-in-Call4.ensures.max_grows, known.compile_into-in-Call4-2.ensures.max_grows, known.compile_into-in-Call4-3.ensures.max_grows, known.compile_into-in-Call4-4.ensures.max_grows))
+    (omega (known.compile_into-in-Call4.ensures.code_grows, hl04)) known.compile_into-in-Call4-2.ensures.code_grows known.compile_into-in-Call4-3.ensures.code_grows known.compile_into-in-Call4-4.ensures.code_grows refl
+    hag58 hag68 hag78 (grind (known.emit-in-Call4.ensures.code_push, hra, hrb, hrc, hrd))
+    ha hb hc hd
+    (λ ctx loc.
+      let h1 = denote_node-call4 ast ctx (128 - depth) nid a b_id c d b loc known.element-value.value (omega (known.if-depth-ge128.is)) hget hk in
+      let hsub : (128 - depth) - 1 ≡ 128 - (depth + 1) = omega in
+      grind (h1, hsub))
+    (λ ctx max_regs regs4 va vb vc vd hmax hlen hga hgb hgc hgd.
+      grind (reg_get-some regs4 nr va hga, reg_get-some regs4 (nr + 1) vb hgb, reg_get-some regs4 (nr + 2) vc hgc, reg_get-some regs4 (nr + 3) vd hgd,
+        ltb-true dst max_regs omega, ltb-true nr max_regs omega, ltb-true (nr + 1) max_regs omega, ltb-true (nr + 2) max_regs omega, ltb-true (nr + 3) max_regs omega)) in
+  let hpref05 : take (length s0.code) s5.code ≡ s0.code = grind (hc04, known.compile_into-in-Call4.ensures.code_prefix) in
+  let hpref08 : take (length s0.code) s8.code ≡ s0.code =
+    prefix-trans s0.code s5.code s8.code (omega (known.compile_into-in-Call4.ensures.code_grows, hl04)) hpref05 hpref58 in
+  let hag08 : code_agrees s0.code s8.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-prefix s0.code s8.code (length known.args.self.old.code) (length s0.code) omega hpref08 in
+  let hag89 : code_agrees s8.code s9.code (length known.args.self.old.code) (length s0.code) =
+    code_agrees-of-push s8.code s9.code (length known.args.self.old.code) (length s0.code)
+      (omega (known.compile_into-in-Call4.ensures.code_grows, known.compile_into-in-Call4-2.ensures.code_grows, known.compile_into-in-Call4-3.ensures.code_grows, known.compile_into-in-Call4-4.ensures.code_grows, hl04))
+      known.emit-in-Call4.ensures.code_push in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s9.code s0.max_regs s8.max_regs
+    (length known.args.self.old.code) (length s0.code) (length s8.code + 1)
+    (omega (known.alloc_reg-r_a-in-Call4.ensures.max_grows, known.alloc_reg-r_b-in-Call4.ensures.max_grows, known.alloc_reg-r_c-in-Call4.ensures.max_grows, known.alloc_reg-r_d.ensures.max_grows, known.compile_into-in-Call4.ensures.max_grows, known.compile_into-in-Call4-2.ensures.max_grows, known.compile_into-in-Call4-3.ensures.max_grows, known.compile_into-in-Call4-4.ensures.max_grows))
+    known.loop-node_id.invariant.0 (omega (known.compile_into-in-Call4.ensures.code_grows, known.compile_into-in-Call4-2.ensures.code_grows, known.compile_into-in-Call4-3.ensures.code_grows, known.compile_into-in-Call4-4.ensures.code_grows, hl04))
+    (code_agrees-trans s0.code s8.code s9.code (length known.args.self.old.code) (length s0.code) hag08 hag89)
+    known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (length s8.code + 1) (length s13.code) s8.max_regs s13.max_regs s9.code s13.code
+    refl refl refl (grind (known.emit-in-Call4.ensures.len, hc913))
+    (grind (known.emit-in-Call4.ensures.max_same, known.free_reg-in-Call4.ensures.max_same, known.free_reg-in-Call4-2.ensures.max_same, known.free_reg-in-Call4-3.ensures.max_same, known.free_reg-in-Call4-4.ensures.max_same)) (sym hc913) hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-If-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-If-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-If-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-alloc_reg-in-If.new in
+  let s2 = known.borrow-compile_into-in-If.new in
+  let s3 = known.borrow-emit-in-If.new in
+  let s4 = known.borrow-free_reg-in-If.new in
+  let s5 = known.borrow-compile_into-in-If-2.new in
+  let s6 = known.borrow-emit-in-If-2.new in
+  let s7 = known.borrow-patch_at.new in
+  let s8 = known.borrow-compile_into-in-If-3.new in
+  let s9 = known.args.self.new in
+  let c = known.in-If.cond in
+  let t = known.in-If.then_br in
+  let e = known.in-If.else_br in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.If c t e =
+    grind (known.in-If.is) in
+  let hc01 : s1.code ≡ s0.code = known.alloc_reg-r_cond.ensures.code_same in
+  let hl01 : length s1.code ≡ length s0.code = ap length hc01 in
+  let hc34 : s4.code ≡ s3.code = known.free_reg-in-If.ensures.code_same in
+  let hrc : known.alloc_reg-r_cond.result ≡ nr = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_cond.ensures.eq) in
+  let hnr1 : s1.next_reg ≡ nr + 1 = grind (known.loop-node_id.invariant.2, known.alloc_reg-r_cond.ensures.next) in
+  let hnr4 : s4.next_reg ≡ nr = grind (hnr1, known.compile_into-in-If.ensures.reg_same, known.emit-jmp_else.ensures.next_same, known.free_reg-in-If.ensures.next_dec) in
+  let pc0 = length s0.code in
+  let pc1 = length s2.code in
+  let pc2 = length s5.code in
+  let pc3 = length s8.code in
+  let hlen3 : length s3.code ≡ pc1 + 1 = known.emit-jmp_else.ensures.len in
+  let hlen4 : length s4.code ≡ pc1 + 1 = grind (hc34, hlen3) in
+  let hlen6 : length s6.code ≡ pc2 + 1 = known.emit-jmp_end.ensures.len in
+  let hlen7 : length s7.code ≡ pc2 + 1 = grind (known.patch_at.ensures.len_same, hlen6) in
+  let hlen9 : length s9.code ≡ pc3 = known.patch_at-in-If.ensures.len_same in
+  let h01 : pc0 ≤ pc1 = omega (known.compile_into-in-If.ensures.code_grows, hl01) in
+  let h12 : pc1 + 1 ≤ pc2 = omega (known.compile_into-in-If-2.ensures.code_grows, hlen4) in
+  let h23 : pc2 + 1 ≤ pc3 = omega (known.compile_into-in-If-3.ensures.code_grows, hlen7) in
+  let hag23 : code_agrees s2.code s3.code 0 pc1 =
+    code_agrees-of-push s2.code s3.code 0 pc1 omega known.emit-jmp_else.ensures.code_push in
+  let hag35 : code_agrees s3.code s5.code 0 (pc1 + 1) =
+    subst (λ xs. code_agrees xs s5.code 0 (pc1 + 1)) hc34
+      (code_agrees-of-prefix s4.code s5.code 0 (pc1 + 1) (omega hlen4) known.compile_into-in-If-2.ensures.code_prefix) in
+  let hag56 : code_agrees s5.code s6.code 0 pc2 =
+    code_agrees-of-push s5.code s6.code 0 pc2 omega known.emit-jmp_end.ensures.code_push in
+  let hag67_lo : code_agrees s6.code s7.code 0 pc1 =
+    code_agrees-of-set-out s6.code s7.code known.emit-jmp_else.result 0 pc1
+      (inr (omega (known.emit-jmp_else.ensures.id))) known.patch_at.ensures.code_set in
+  let hag67_mid : code_agrees s6.code s7.code (pc1 + 1) pc2 =
+    code_agrees-of-set-out s6.code s7.code known.emit-jmp_else.result (pc1 + 1) pc2
+      (inl (omega (known.emit-jmp_else.ensures.id))) known.patch_at.ensures.code_set in
+  let hag78 : code_agrees s7.code s8.code 0 (pc2 + 1) =
+    code_agrees-of-prefix s7.code s8.code 0 (pc2 + 1) (omega hlen7) known.compile_into-in-If-3.ensures.code_prefix in
+  let hag89_lo : code_agrees s8.code s9.code 0 pc2 =
+    code_agrees-of-set-out s8.code s9.code known.emit-jmp_end.result 0 pc2
+      (inr (omega (known.emit-jmp_end.ensures.id))) known.patch_at-in-If.ensures.code_set in
+  let hag89_hi : code_agrees s8.code s9.code (pc2 + 1) pc3 =
+    code_agrees-of-set-out s8.code s9.code known.emit-jmp_end.result (pc2 + 1) pc3
+      (inl (omega (known.emit-jmp_end.ensures.id))) known.patch_at-in-If.ensures.code_set in
+  let hag25 : code_agrees s2.code s5.code 0 pc1 =
+    code_agrees-trans s2.code s3.code s5.code 0 pc1 hag23 (code_agrees-sub s3.code s5.code 0 (pc1 + 1) 0 pc1 omega omega hag35) in
+  let hag26 : code_agrees s2.code s6.code 0 pc1 =
+    code_agrees-trans s2.code s5.code s6.code 0 pc1 hag25 (code_agrees-sub s5.code s6.code 0 pc2 0 pc1 omega omega hag56) in
+  let hag27 : code_agrees s2.code s7.code 0 pc1 = code_agrees-trans s2.code s6.code s7.code 0 pc1 hag26 hag67_lo in
+  let hag28 : code_agrees s2.code s8.code 0 pc1 =
+    code_agrees-trans s2.code s7.code s8.code 0 pc1 hag27 (code_agrees-sub s7.code s8.code 0 (pc2 + 1) 0 pc1 omega omega hag78) in
+  let hag29 : code_agrees s2.code s9.code 0 pc1 =
+    code_agrees-trans s2.code s8.code s9.code 0 pc1 hag28 (code_agrees-sub s8.code s9.code 0 pc2 0 pc1 omega omega hag89_lo) in
+  let hag57 : code_agrees s5.code s7.code (pc1 + 1) pc2 =
+    code_agrees-trans s5.code s6.code s7.code (pc1 + 1) pc2 (code_agrees-sub s5.code s6.code 0 pc2 (pc1 + 1) pc2 omega omega hag56) hag67_mid in
+  let hag58 : code_agrees s5.code s8.code (pc1 + 1) pc2 =
+    code_agrees-trans s5.code s7.code s8.code (pc1 + 1) pc2 hag57 (code_agrees-sub s7.code s8.code 0 (pc2 + 1) (pc1 + 1) pc2 omega omega hag78) in
+  let hag59 : code_agrees s5.code s9.code (pc1 + 1) pc2 =
+    code_agrees-trans s5.code s8.code s9.code (pc1 + 1) pc2 hag58 (code_agrees-sub s8.code s9.code 0 pc2 (pc1 + 1) pc2 omega omega hag89_lo) in
+  let hjmp_e7 : get_elem? s7.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse nr (pc2 + 1)) =
+    grind (known.patch_at.ensures.code_set, known.emit-jmp_else.ensures.id, known.len-else_pc.ensures.value, hlen6, hrc,
+      at_set_same s6.code pc1 (bytecode-Instr.JumpIfFalse known.alloc_reg-r_cond.result known.len-else_pc.result) omega) in
+  let hjmp_e8 : get_elem? s8.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse nr (pc2 + 1)) =
+    sym (hag78 pc1 omega omega) ∙ hjmp_e7 in
+  let hjmp_e9 : get_elem? s9.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse nr (pc2 + 1)) =
+    sym (hag89_lo pc1 omega omega) ∙ hjmp_e8 in
+  let hjmp_end9 : get_elem? s9.code pc2 ≡ Some (bytecode-Instr.Jump pc3) =
+    grind (known.patch_at-in-If.ensures.code_set, known.emit-jmp_end.ensures.id, known.len-end_pc.ensures.value,
+      at_set_same s8.code pc2 (bytecode-Instr.Jump known.len-end_pc.result) omega) in
+  let hcc_c : CompileCorrect ast (nr + 1) nr (depth + 1) c s2.code s2.max_regs pc0 pc1 =
+    cc_cast_full ast s1.next_reg (nr + 1) known.alloc_reg-r_cond.result nr (depth + 1) c
+      (length s1.code) pc0 pc1 pc1 s2.max_regs s2.max_regs s2.code s2.code
+      hnr1 hrc hl01 refl refl refl known.compile_into-in-If.ensures.correct in
+  let hcc_t : CompileCorrect ast nr dst (depth + 1) t s5.code s5.max_regs (pc1 + 1) pc2 =
+    cc_cast_full ast s4.next_reg nr dst dst (depth + 1) t
+      (length s4.code) (pc1 + 1) pc2 pc2 s5.max_regs s5.max_regs s5.code s5.code
+      hnr4 refl hlen4 refl refl refl known.compile_into-in-If-2.ensures.correct in
+  let hcc_e : CompileCorrect ast nr dst (depth + 1) e s8.code s8.max_regs (pc2 + 1) pc3 =
+    cc_cast_full ast s7.next_reg nr dst dst (depth + 1) e
+      (length s7.code) (pc2 + 1) pc3 pc3 s8.max_regs s8.max_regs s8.code s8.code
+      (grind (hnr4, known.compile_into-in-If-2.ensures.reg_same, known.emit-jmp_end.ensures.next_same, known.patch_at.ensures.next_same))
+      refl hlen7 refl refl refl known.compile_into-in-If-3.ensures.correct in
+  let hbody = cc_if ast nr dst depth nid c t e pc0 pc1 pc2 pc3 s2.max_regs s5.max_regs s8.max_regs
+    known.element-value.value s2.code s5.code s8.code s9.code
+    (omega (known.if-depth-ge128.is)) hget hk
+    known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    (omega (known.emit-jmp_else.ensures.max_same, known.free_reg-in-If.ensures.max_same, known.compile_into-in-If-2.ensures.max_grows))
+    (omega (known.emit-jmp_end.ensures.max_same, known.patch_at.ensures.max_same, known.compile_into-in-If-3.ensures.max_grows))
+    (omega (hnr1, known.alloc_reg-r_cond.ensures.max_ge, known.compile_into-in-If.ensures.max_grows, known.emit-jmp_else.ensures.max_same, known.free_reg-in-If.ensures.max_same, known.compile_into-in-If-2.ensures.max_grows, known.emit-jmp_end.ensures.max_same, known.patch_at.ensures.max_same, known.compile_into-in-If-3.ensures.max_grows))
+    h01 h12 h23
+    (code_agrees-sub s2.code s9.code 0 pc1 pc0 pc1 omega omega hag29) hjmp_e9 hag59 hjmp_end9 hag89_hi
+    hcc_c hcc_t hcc_e in
+  let hpref02 : take pc0 s2.code ≡ s0.code = grind (hc01, known.compile_into-in-If.ensures.code_prefix) in
+  let hag02 : code_agrees s0.code s2.code (length known.args.self.old.code) pc0 =
+    code_agrees-of-prefix s0.code s2.code (length known.args.self.old.code) pc0 omega hpref02 in
+  let hag09 : code_agrees s0.code s9.code (length known.args.self.old.code) pc0 =
+    code_agrees-trans s0.code s2.code s9.code (length known.args.self.old.code) pc0 hag02
+      (code_agrees-sub s2.code s9.code 0 pc1 (length known.args.self.old.code) pc0 omega omega hag29) in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s9.code s0.max_regs s8.max_regs
+    (length known.args.self.old.code) pc0 pc3
+    (omega (known.alloc_reg-r_cond.ensures.max_grows, known.compile_into-in-If.ensures.max_grows, known.emit-jmp_else.ensures.max_same, known.free_reg-in-If.ensures.max_same, known.compile_into-in-If-2.ensures.max_grows, known.emit-jmp_end.ensures.max_same, known.patch_at.ensures.max_same, known.compile_into-in-If-3.ensures.max_grows))
+    known.loop-node_id.invariant.0 omega hag09 known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    pc3 (length s9.code) s8.max_regs s9.max_regs s9.code s9.code
+    refl refl refl (sym hlen9) (sym known.patch_at-in-If.ensures.max_same) refl hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-And-clause-code_prefix {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-And-clause-code_prefix-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-And-clause-code_prefix known =
+  let c0 = known.args.self.old.code in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-compile_into-in-And.new in
+  let s2 = known.borrow-emit-in-And.new in
+  let s3 = known.borrow-compile_into-in-And-2.new in
+  let s4 = known.borrow-emit-in-And-2.new in
+  let s5 = known.borrow-emit-in-And-3.new in
+  let s6 = known.borrow-patch_at-in-And.new in
+  let s7 = known.borrow-emit-in-And-4.new in
+  let s8 = known.args.self.new in
+  let h0 = known.loop-node_id.invariant.0 in
+  let hp01 = prefix-trans c0 s0.code s1.code h0 known.loop-node_id.invariant.1 known.compile_into-in-And.ensures.code_prefix in
+  let hp02 = prefix-of-push c0 s1.code s2.code (omega (h0, known.compile_into-in-And.ensures.code_grows)) hp01 known.emit-jmp_false.ensures.code_push in
+  let hp03 = prefix-trans c0 s2.code s3.code
+    (omega (h0, known.compile_into-in-And.ensures.code_grows, known.emit-jmp_false.ensures.len))
+    hp02 known.compile_into-in-And-2.ensures.code_prefix in
+  let hp04 = prefix-of-push c0 s3.code s4.code
+    (omega (h0, known.compile_into-in-And.ensures.code_grows, known.emit-jmp_false.ensures.len, known.compile_into-in-And-2.ensures.code_grows))
+    hp03 known.emit-in-And.ensures.code_push in
+  let hp05 = prefix-of-push c0 s4.code s5.code
+    (omega (h0, known.compile_into-in-And.ensures.code_grows, known.emit-jmp_false.ensures.len, known.compile_into-in-And-2.ensures.code_grows, known.emit-in-And.ensures.len))
+    hp04 known.emit-jmp_end-in-And.ensures.code_push in
+  let hp06 = prefix-of-set c0 s5.code s6.code known.emit-jmp_false.result
+    (omega (h0, known.compile_into-in-And.ensures.code_grows, known.emit-jmp_false.ensures.id))
+    hp05 known.patch_at-in-And.ensures.code_set in
+  let hp07 = prefix-of-push c0 s6.code s7.code
+    (omega (h0, known.compile_into-in-And.ensures.code_grows, known.emit-jmp_false.ensures.len, known.compile_into-in-And-2.ensures.code_grows, known.emit-in-And.ensures.len, known.emit-jmp_end-in-And.ensures.len, known.patch_at-in-And.ensures.len_same))
+    hp06 known.emit-in-And-2.ensures.code_push in
+  prefix-of-set c0 s7.code s8.code known.emit-jmp_end-in-And.result
+    (omega (h0, known.compile_into-in-And.ensures.code_grows, known.emit-jmp_false.ensures.len, known.compile_into-in-And-2.ensures.code_grows, known.emit-in-And.ensures.len, known.emit-jmp_end-in-And.ensures.id))
+    hp07 known.patch_at-in-And-2.ensures.code_set
+
+pub bytecode-impl-Compiler-compile_into-returns-in-And-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-And-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-And-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-compile_into-in-And.new in
+  let s2 = known.borrow-emit-in-And.new in
+  let s3 = known.borrow-compile_into-in-And-2.new in
+  let s4 = known.borrow-emit-in-And-2.new in
+  let s5 = known.borrow-emit-in-And-3.new in
+  let s6 = known.borrow-patch_at-in-And.new in
+  let s7 = known.borrow-emit-in-And-4.new in
+  let s8 = known.args.self.new in
+  let lhs = known.in-Binary.lhs in
+  let rhs = known.in-Binary.rhs in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Binary types-BinaryOp.And lhs rhs =
+    grind (known.in-Binary.is, known.in-And.is) in
+  let pc0 = length s0.code in
+  let pc1 = length s1.code in
+  let pc2 = length s3.code in
+  let hlen2 : length s2.code ≡ pc1 + 1 = known.emit-jmp_false.ensures.len in
+  let hlen4 : length s4.code ≡ pc2 + 1 = known.emit-in-And.ensures.len in
+  let hlen5 : length s5.code ≡ pc2 + 2 = grind (known.emit-jmp_end-in-And.ensures.len, hlen4) in
+  let hlen6 : length s6.code ≡ pc2 + 2 = grind (known.patch_at-in-And.ensures.len_same, hlen5) in
+  let hlen7 : length s7.code ≡ pc2 + 3 = grind (known.emit-in-And-2.ensures.len, hlen6) in
+  let hlen8 : length s8.code ≡ pc2 + 3 = grind (known.patch_at-in-And-2.ensures.len_same, hlen7) in
+  let h01 : pc0 ≤ pc1 = known.compile_into-in-And.ensures.code_grows in
+  let h12 : pc1 + 1 ≤ pc2 = omega (known.compile_into-in-And-2.ensures.code_grows, hlen2) in
+  let hag12 : code_agrees s1.code s2.code 0 pc1 =
+    code_agrees-of-push s1.code s2.code 0 pc1 omega known.emit-jmp_false.ensures.code_push in
+  let hag23 : code_agrees s2.code s3.code 0 (pc1 + 1) =
+    code_agrees-of-prefix s2.code s3.code 0 (pc1 + 1) (omega hlen2) known.compile_into-in-And-2.ensures.code_prefix in
+  let hag34 : code_agrees s3.code s4.code 0 pc2 =
+    code_agrees-of-push s3.code s4.code 0 pc2 omega known.emit-in-And.ensures.code_push in
+  let hag45 : code_agrees s4.code s5.code 0 (pc2 + 1) =
+    code_agrees-of-push s4.code s5.code 0 (pc2 + 1) (omega hlen4) known.emit-jmp_end-in-And.ensures.code_push in
+  let hag56_lo : code_agrees s5.code s6.code 0 pc1 =
+    code_agrees-of-set-out s5.code s6.code known.emit-jmp_false.result 0 pc1
+      (inr (omega (known.emit-jmp_false.ensures.id))) known.patch_at-in-And.ensures.code_set in
+  let hag56_hi : code_agrees s5.code s6.code (pc1 + 1) (pc2 + 2) =
+    code_agrees-of-set-out s5.code s6.code known.emit-jmp_false.result (pc1 + 1) (pc2 + 2)
+      (inl (omega (known.emit-jmp_false.ensures.id))) known.patch_at-in-And.ensures.code_set in
+  let hag67 : code_agrees s6.code s7.code 0 (pc2 + 2) =
+    code_agrees-of-push s6.code s7.code 0 (pc2 + 2) (omega hlen6) known.emit-in-And-2.ensures.code_push in
+  let hag78_lo : code_agrees s7.code s8.code 0 (pc2 + 1) =
+    code_agrees-of-set-out s7.code s8.code known.emit-jmp_end-in-And.result 0 (pc2 + 1)
+      (inr (omega (known.emit-jmp_end-in-And.ensures.id, hlen4))) known.patch_at-in-And-2.ensures.code_set in
+  let hag78_hi : code_agrees s7.code s8.code (pc2 + 2) (pc2 + 3) =
+    code_agrees-of-set-out s7.code s8.code known.emit-jmp_end-in-And.result (pc2 + 2) (pc2 + 3)
+      (inl (omega (known.emit-jmp_end-in-And.ensures.id, hlen4))) known.patch_at-in-And-2.ensures.code_set in
+  let hag13 = code_agrees-trans s1.code s2.code s3.code 0 pc1 hag12 (code_agrees-sub s2.code s3.code 0 (pc1 + 1) 0 pc1 omega omega hag23) in
+  let hag14 = code_agrees-trans s1.code s3.code s4.code 0 pc1 hag13 (code_agrees-sub s3.code s4.code 0 pc2 0 pc1 omega omega hag34) in
+  let hag15 = code_agrees-trans s1.code s4.code s5.code 0 pc1 hag14 (code_agrees-sub s4.code s5.code 0 (pc2 + 1) 0 pc1 omega omega hag45) in
+  let hag16 = code_agrees-trans s1.code s5.code s6.code 0 pc1 hag15 hag56_lo in
+  let hag17 = code_agrees-trans s1.code s6.code s7.code 0 pc1 hag16 (code_agrees-sub s6.code s7.code 0 (pc2 + 2) 0 pc1 omega omega hag67) in
+  let hag18 = code_agrees-trans s1.code s7.code s8.code 0 pc1 hag17 (code_agrees-sub s7.code s8.code 0 (pc2 + 1) 0 pc1 omega omega hag78_lo) in
+  let hag35 = code_agrees-trans s3.code s4.code s5.code (pc1 + 1) pc2
+    (code_agrees-sub s3.code s4.code 0 pc2 (pc1 + 1) pc2 omega omega hag34)
+    (code_agrees-sub s4.code s5.code 0 (pc2 + 1) (pc1 + 1) pc2 omega omega hag45) in
+  let hag36 = code_agrees-trans s3.code s5.code s6.code (pc1 + 1) pc2 hag35 (code_agrees-sub s5.code s6.code (pc1 + 1) (pc2 + 2) (pc1 + 1) pc2 omega omega hag56_hi) in
+  let hag37 = code_agrees-trans s3.code s6.code s7.code (pc1 + 1) pc2 hag36 (code_agrees-sub s6.code s7.code 0 (pc2 + 2) (pc1 + 1) pc2 omega omega hag67) in
+  let hag38 = code_agrees-trans s3.code s7.code s8.code (pc1 + 1) pc2 hag37 (code_agrees-sub s7.code s8.code 0 (pc2 + 1) (pc1 + 1) pc2 omega omega hag78_lo) in
+  let hjmp_f6 : get_elem? s6.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse dst (pc2 + 2)) =
+    grind (known.patch_at-in-And.ensures.code_set, known.emit-jmp_false.ensures.id, known.len-false_pc.ensures.value, hlen5,
+      at_set_same s5.code pc1 (bytecode-Instr.JumpIfFalse dst known.len-false_pc.result) omega) in
+  let hjmp_f8 : get_elem? s8.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse dst (pc2 + 2)) =
+    sym (hag78_lo pc1 omega omega) ∙ sym (hag67 pc1 omega omega) ∙ hjmp_f6 in
+  let htb4 : get_elem? s4.code pc2 ≡ Some (bytecode-Instr.ToBool dst dst) =
+    grind (known.emit-in-And.ensures.code_push, at_back s3.code [ bytecode-Instr.ToBool dst dst ] pc2 0 omega) in
+  let htb8 : get_elem? s8.code pc2 ≡ Some (bytecode-Instr.ToBool dst dst) =
+    sym (hag78_lo pc2 omega omega) ∙ sym (hag67 pc2 omega omega) ∙ sym (hag56_hi pc2 omega omega) ∙ sym (hag45 pc2 omega omega) ∙ htb4 in
+  let hjmp_end8 : get_elem? s8.code (pc2 + 1) ≡ Some (bytecode-Instr.Jump (pc2 + 3)) =
+    grind (known.patch_at-in-And-2.ensures.code_set, known.emit-jmp_end-in-And.ensures.id, hlen4, known.len-end_pc-in-And.ensures.value, hlen7,
+      at_set_same s7.code (pc2 + 1) (bytecode-Instr.Jump known.len-end_pc-in-And.result) omega) in
+  let hlc7 : get_elem? s7.code (pc2 + 2) ≡ Some (bytecode-Instr.LoadConst dst (types-Value.Bool false)) =
+    grind (known.emit-in-And-2.ensures.code_push, hlen6, at_back s6.code [ bytecode-Instr.LoadConst dst (types-Value.Bool false) ] (pc2 + 2) 0 omega) in
+  let hlc8 : get_elem? s8.code (pc2 + 2) ≡ Some (bytecode-Instr.LoadConst dst (types-Value.Bool false)) =
+    sym (hag78_hi (pc2 + 2) omega omega) ∙ hlc7 in
+  let hcc_l : CompileCorrect ast nr dst (depth + 1) lhs s1.code s1.max_regs pc0 pc1 =
+    cc_cast_full ast s0.next_reg nr dst dst (depth + 1) lhs pc0 pc0 pc1 pc1 s1.max_regs s1.max_regs s1.code s1.code
+      known.loop-node_id.invariant.2 refl refl refl refl refl known.compile_into-in-And.ensures.correct in
+  let hcc_r : CompileCorrect ast nr dst (depth + 1) rhs s3.code s3.max_regs (pc1 + 1) pc2 =
+    cc_cast_full ast s2.next_reg nr dst dst (depth + 1) rhs (length s2.code) (pc1 + 1) pc2 pc2 s3.max_regs s3.max_regs s3.code s3.code
+      (grind (known.loop-node_id.invariant.2, known.compile_into-in-And.ensures.reg_same, known.emit-jmp_false.ensures.next_same))
+      refl hlen2 refl refl refl known.compile_into-in-And-2.ensures.correct in
+  let hbody = cc_and ast nr dst depth nid lhs rhs pc0 pc1 pc2 s1.max_regs s3.max_regs
+    known.element-value.value s1.code s3.code s8.code
+    (omega (known.if-depth-ge128.is)) hget hk
+    known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    (omega (known.emit-jmp_false.ensures.max_same, known.compile_into-in-And-2.ensures.max_grows))
+    (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.loop-node_id.invariant.3, known.compile_into-in-And.ensures.max_grows, known.emit-jmp_false.ensures.max_same, known.compile_into-in-And-2.ensures.max_grows))
+    h01 h12
+    (code_agrees-sub s1.code s8.code 0 pc1 pc0 pc1 omega omega hag18) hjmp_f8 hag38 htb8 hjmp_end8 hlc8
+    hcc_l hcc_r in
+  let hag01 = code_agrees-of-prefix s0.code s1.code (length known.args.self.old.code) pc0 omega known.compile_into-in-And.ensures.code_prefix in
+  let hag08 = code_agrees-trans s0.code s1.code s8.code (length known.args.self.old.code) pc0 hag01
+    (code_agrees-sub s1.code s8.code 0 pc1 (length known.args.self.old.code) pc0 omega omega hag18) in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s8.code s0.max_regs s3.max_regs
+    (length known.args.self.old.code) pc0 (pc2 + 3)
+    (omega (known.compile_into-in-And.ensures.max_grows, known.emit-jmp_false.ensures.max_same, known.compile_into-in-And-2.ensures.max_grows))
+    known.loop-node_id.invariant.0 omega hag08 known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (pc2 + 3) (length s8.code) s3.max_regs s8.max_regs s8.code s8.code
+    refl refl refl (sym hlen8)
+    (grind (known.emit-in-And.ensures.max_same, known.emit-jmp_end-in-And.ensures.max_same, known.patch_at-in-And.ensures.max_same, known.emit-in-And-2.ensures.max_same, known.patch_at-in-And-2.ensures.max_same))
+    refl hfin
+
+pub bytecode-impl-Compiler-compile_into-returns-in-Or-clause-correct {𝓁} :
+  bytecode-impl-Compiler-compile_into-returns-in-Or-clause-correct-goal {𝓁}
+bytecode-impl-Compiler-compile_into-returns-in-Or-clause-correct known =
+  let ast = known.args.ast.now in
+  let nr = known.args.self.old.next_reg in
+  let dst = known.args.dst in
+  let depth = known.args.depth in
+  let nid0 = known.args.node_id in
+  let nid = known.loop-node_id.node_id in
+  let s0 = known.loop-node_id.self in
+  let s1 = known.borrow-compile_into-in-Or.new in
+  let s2 = known.borrow-emit-in-Or.new in
+  let s3 = known.borrow-emit-in-Or-2.new in
+  let s4 = known.borrow-emit-in-Or-3.new in
+  let s5 = known.borrow-patch_at-in-Or.new in
+  let s6 = known.borrow-compile_into-in-Or-2.new in
+  let s7 = known.borrow-emit-in-Or-4.new in
+  let s8 = known.args.self.new in
+  let lhs = known.in-Binary.lhs in
+  let rhs = known.in-Binary.rhs in
+  let hget : get_elem? ast.nodes nid ≡ Some known.element-value.value =
+    grind (known.deref-kind.ensures.value, known.element-value.is) in
+  let hk : known.element-value.value.kind ≡ typecheck-TypedKind.Binary types-BinaryOp.Or lhs rhs =
+    grind (known.in-Binary.is, known.in-Or.is) in
+  let pc0 = length s0.code in
+  let pc1 = length s1.code in
+  let pc2 = length s6.code in
+  let hlen2 : length s2.code ≡ pc1 + 1 = known.emit-jmp_rhs.ensures.len in
+  let hlen3 : length s3.code ≡ pc1 + 2 = grind (known.emit-in-Or.ensures.len, hlen2) in
+  let hlen4 : length s4.code ≡ pc1 + 3 = grind (known.emit-jmp_end-in-Or.ensures.len, hlen3) in
+  let hlen5 : length s5.code ≡ pc1 + 3 = grind (known.patch_at-in-Or.ensures.len_same, hlen4) in
+  let hlen7 : length s7.code ≡ pc2 + 1 = known.emit-in-Or-2.ensures.len in
+  let hlen8 : length s8.code ≡ pc2 + 1 = grind (known.patch_at-in-Or-2.ensures.len_same, hlen7) in
+  let h01 : pc0 ≤ pc1 = known.compile_into-in-Or.ensures.code_grows in
+  let h12 : pc1 + 3 ≤ pc2 = omega (known.compile_into-in-Or-2.ensures.code_grows, hlen5) in
+  let hag12 : code_agrees s1.code s2.code 0 pc1 =
+    code_agrees-of-push s1.code s2.code 0 pc1 omega known.emit-jmp_rhs.ensures.code_push in
+  let hag23 : code_agrees s2.code s3.code 0 (pc1 + 1) =
+    code_agrees-of-push s2.code s3.code 0 (pc1 + 1) (omega hlen2) known.emit-in-Or.ensures.code_push in
+  let hag34 : code_agrees s3.code s4.code 0 (pc1 + 2) =
+    code_agrees-of-push s3.code s4.code 0 (pc1 + 2) (omega hlen3) known.emit-jmp_end-in-Or.ensures.code_push in
+  let hag45_lo : code_agrees s4.code s5.code 0 pc1 =
+    code_agrees-of-set-out s4.code s5.code known.emit-jmp_rhs.result 0 pc1
+      (inr (omega (known.emit-jmp_rhs.ensures.id))) known.patch_at-in-Or.ensures.code_set in
+  let hag45_hi : code_agrees s4.code s5.code (pc1 + 1) (pc1 + 3) =
+    code_agrees-of-set-out s4.code s5.code known.emit-jmp_rhs.result (pc1 + 1) (pc1 + 3)
+      (inl (omega (known.emit-jmp_rhs.ensures.id))) known.patch_at-in-Or.ensures.code_set in
+  let hag56 : code_agrees s5.code s6.code 0 (pc1 + 3) =
+    code_agrees-of-prefix s5.code s6.code 0 (pc1 + 3) (omega hlen5) known.compile_into-in-Or-2.ensures.code_prefix in
+  let hag67 : code_agrees s6.code s7.code 0 pc2 =
+    code_agrees-of-push s6.code s7.code 0 pc2 omega known.emit-in-Or-2.ensures.code_push in
+  let hag78_lo : code_agrees s7.code s8.code 0 (pc1 + 2) =
+    code_agrees-of-set-out s7.code s8.code known.emit-jmp_end-in-Or.result 0 (pc1 + 2)
+      (inr (omega (known.emit-jmp_end-in-Or.ensures.id, hlen3))) known.patch_at-in-Or-2.ensures.code_set in
+  let hag78_hi : code_agrees s7.code s8.code (pc1 + 3) (pc2 + 1) =
+    code_agrees-of-set-out s7.code s8.code known.emit-jmp_end-in-Or.result (pc1 + 3) (pc2 + 1)
+      (inl (omega (known.emit-jmp_end-in-Or.ensures.id, hlen3))) known.patch_at-in-Or-2.ensures.code_set in
+  let hag13 = code_agrees-trans s1.code s2.code s3.code 0 pc1 hag12 (code_agrees-sub s2.code s3.code 0 (pc1 + 1) 0 pc1 omega omega hag23) in
+  let hag14 = code_agrees-trans s1.code s3.code s4.code 0 pc1 hag13 (code_agrees-sub s3.code s4.code 0 (pc1 + 2) 0 pc1 omega omega hag34) in
+  let hag15 = code_agrees-trans s1.code s4.code s5.code 0 pc1 hag14 hag45_lo in
+  let hag16 = code_agrees-trans s1.code s5.code s6.code 0 pc1 hag15 (code_agrees-sub s5.code s6.code 0 (pc1 + 3) 0 pc1 omega omega hag56) in
+  let hag17 = code_agrees-trans s1.code s6.code s7.code 0 pc1 hag16 (code_agrees-sub s6.code s7.code 0 pc2 0 pc1 omega omega hag67) in
+  let hag18 = code_agrees-trans s1.code s7.code s8.code 0 pc1 hag17 (code_agrees-sub s7.code s8.code 0 (pc1 + 2) 0 pc1 omega omega hag78_lo) in
+  let hag68 : code_agrees s6.code s8.code (pc1 + 3) pc2 =
+    code_agrees-trans s6.code s7.code s8.code (pc1 + 3) pc2
+      (code_agrees-sub s6.code s7.code 0 pc2 (pc1 + 3) pc2 omega omega hag67)
+      (code_agrees-sub s7.code s8.code (pc1 + 3) (pc2 + 1) (pc1 + 3) pc2 omega omega hag78_hi) in
+  let hjmp_r5 : get_elem? s5.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse dst (pc1 + 3)) =
+    grind (known.patch_at-in-Or.ensures.code_set, known.emit-jmp_rhs.ensures.id, known.len-rhs_pc.ensures.value, hlen4,
+      at_set_same s4.code pc1 (bytecode-Instr.JumpIfFalse dst known.len-rhs_pc.result) omega) in
+  let hjmp_r8 : get_elem? s8.code pc1 ≡ Some (bytecode-Instr.JumpIfFalse dst (pc1 + 3)) =
+    sym (hag78_lo pc1 omega omega) ∙ sym (hag67 pc1 omega omega) ∙ sym (hag56 pc1 omega omega) ∙ hjmp_r5 in
+  let hlc3 : get_elem? s3.code (pc1 + 1) ≡ Some (bytecode-Instr.LoadConst dst (types-Value.Bool true)) =
+    grind (known.emit-in-Or.ensures.code_push, hlen2, at_back s2.code [ bytecode-Instr.LoadConst dst (types-Value.Bool true) ] (pc1 + 1) 0 omega) in
+  let hlc8 : get_elem? s8.code (pc1 + 1) ≡ Some (bytecode-Instr.LoadConst dst (types-Value.Bool true)) =
+    sym (hag78_lo (pc1 + 1) omega omega) ∙ sym (hag67 (pc1 + 1) omega omega) ∙ sym (hag56 (pc1 + 1) omega omega) ∙ sym (hag45_hi (pc1 + 1) omega omega) ∙ sym (hag34 (pc1 + 1) omega omega) ∙ hlc3 in
+  let hjmp_end8 : get_elem? s8.code (pc1 + 2) ≡ Some (bytecode-Instr.Jump (pc2 + 1)) =
+    grind (known.patch_at-in-Or-2.ensures.code_set, known.emit-jmp_end-in-Or.ensures.id, hlen3, known.len-end_pc-in-Or.ensures.value, hlen7,
+      at_set_same s7.code (pc1 + 2) (bytecode-Instr.Jump known.len-end_pc-in-Or.result) omega) in
+  let htb7 : get_elem? s7.code pc2 ≡ Some (bytecode-Instr.ToBool dst dst) =
+    grind (known.emit-in-Or-2.ensures.code_push, at_back s6.code [ bytecode-Instr.ToBool dst dst ] pc2 0 omega) in
+  let htb8 : get_elem? s8.code pc2 ≡ Some (bytecode-Instr.ToBool dst dst) =
+    sym (hag78_hi pc2 omega omega) ∙ htb7 in
+  let hcc_l : CompileCorrect ast nr dst (depth + 1) lhs s1.code s1.max_regs pc0 pc1 =
+    cc_cast_full ast s0.next_reg nr dst dst (depth + 1) lhs pc0 pc0 pc1 pc1 s1.max_regs s1.max_regs s1.code s1.code
+      known.loop-node_id.invariant.2 refl refl refl refl refl known.compile_into-in-Or.ensures.correct in
+  let hcc_r : CompileCorrect ast nr dst (depth + 1) rhs s6.code s6.max_regs (pc1 + 3) pc2 =
+    cc_cast_full ast s5.next_reg nr dst dst (depth + 1) rhs (length s5.code) (pc1 + 3) pc2 pc2 s6.max_regs s6.max_regs s6.code s6.code
+      (grind (known.loop-node_id.invariant.2, known.compile_into-in-Or.ensures.reg_same, known.emit-jmp_rhs.ensures.next_same, known.emit-in-Or.ensures.next_same, known.emit-jmp_end-in-Or.ensures.next_same, known.patch_at-in-Or.ensures.next_same))
+      refl hlen5 refl refl refl known.compile_into-in-Or-2.ensures.correct in
+  let hbody = cc_or ast nr dst depth nid lhs rhs pc0 pc1 pc2 s1.max_regs s6.max_regs
+    known.element-value.value s1.code s6.code s8.code
+    (omega (known.if-depth-ge128.is)) hget hk
+    known.requires.locals_le_next known.requires.dst_ge_locals known.requires.dst_lt_next
+    (omega (known.emit-jmp_rhs.ensures.max_same, known.emit-in-Or.ensures.max_same, known.emit-jmp_end-in-Or.ensures.max_same, known.patch_at-in-Or.ensures.max_same, known.compile_into-in-Or-2.ensures.max_grows))
+    (omega (known.requires.dst_lt_next, known.requires.next_le_max, known.loop-node_id.invariant.3, known.compile_into-in-Or.ensures.max_grows, known.emit-jmp_rhs.ensures.max_same, known.emit-in-Or.ensures.max_same, known.emit-jmp_end-in-Or.ensures.max_same, known.patch_at-in-Or.ensures.max_same, known.compile_into-in-Or-2.ensures.max_grows))
+    h01 h12
+    (code_agrees-sub s1.code s8.code 0 pc1 pc0 pc1 omega omega hag18) hjmp_r8 hlc8 hjmp_end8 hag68 htb8
+    hcc_l hcc_r in
+  let hag01 = code_agrees-of-prefix s0.code s1.code (length known.args.self.old.code) pc0 omega known.compile_into-in-Or.ensures.code_prefix in
+  let hag08 = code_agrees-trans s0.code s1.code s8.code (length known.args.self.old.code) pc0 hag01
+    (code_agrees-sub s1.code s8.code 0 pc1 (length known.args.self.old.code) pc0 omega omega hag18) in
+  let hfin = chain_finish ast nr dst depth nid0 nid s0.code s8.code s0.max_regs s6.max_regs
+    (length known.args.self.old.code) pc0 (pc2 + 1)
+    (omega (known.compile_into-in-Or.ensures.max_grows, known.emit-jmp_rhs.ensures.max_same, known.emit-in-Or.ensures.max_same, known.emit-jmp_end-in-Or.ensures.max_same, known.patch_at-in-Or.ensures.max_same, known.compile_into-in-Or-2.ensures.max_grows))
+    known.loop-node_id.invariant.0 omega hag08 known.loop-node_id.invariant.5 hbody in
+  cc_cast_full ast nr nr dst dst depth nid0 (length known.args.self.old.code) (length known.args.self.old.code)
+    (pc2 + 1) (length s8.code) s6.max_regs s8.max_regs s8.code s8.code
+    refl refl refl (sym hlen8)
+    (grind (known.emit-in-Or-2.ensures.max_same, known.patch_at-in-Or-2.ensures.max_same))
+    refl hfin
+
+pub bytecode-compile-returns-clause-equiv {𝓁} : bytecode-compile-returns-clause-equiv-goal {𝓁}
+bytecode-compile-returns-clause-equiv known ctx =
+  let ast = known.args.ast.now in
+  let s1 = known.borrow-alloc_reg.new in
+  let s2 = known.borrow-compile_into.new in
+  let s3 = known.borrow-emit.new in
+  let s4 = known.borrow-free_reg.new in
+  let hcc : CompileCorrect ast (ast.max_locals + 1) ast.max_locals 0 ast.root s2.code s2.max_regs 0 (length s2.code) =
+    cc_cast_full ast s1.next_reg (ast.max_locals + 1) known.alloc_reg-r_root.result ast.max_locals 0 ast.root
+      (length s1.code) 0 (length s2.code) (length s2.code) s2.max_regs s2.max_regs s2.code s2.code
+      (grind (known.new-compiler.ensures.next_eq, known.alloc_reg-r_root.ensures.next))
+      (grind (known.new-compiler.ensures.next_eq, known.alloc_reg-r_root.ensures.eq))
+      (grind (known.new-compiler.ensures.code_empty, known.alloc_reg-r_root.ensures.code_same))
+      refl refl refl known.compile_into.ensures.correct in
+  let hfin = compile_finish ast s2.max_regs (length s2.code) s2.code s3.code
+    (omega (known.new-compiler.ensures.next_eq, known.alloc_reg-r_root.ensures.next, known.alloc_reg-r_root.ensures.max_ge, known.compile_into.ensures.max_grows))
+    refl
+    (grind (known.emit.ensures.code_push, known.new-compiler.ensures.next_eq, known.alloc_reg-r_root.ensures.eq))
+    hcc ctx in
+  grind (hfin, known.emit.ensures.max_same, known.free_reg.ensures.max_same, known.free_reg.ensures.code_same)

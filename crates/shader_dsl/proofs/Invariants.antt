@@ -1,9 +1,13 @@
 from RattleGenerated.Prelude use ThisTarget
 mod invariants ⦃this_target : ThisTarget⦄ where
 
-from Rattle.shader_dsl.specs use valid_code, valid_typed_kind
+from Rattle.shader_dsl.specs use
+    LetChainCorrect, denote_node, denote_vm, run_vm_steps, valid_code, valid_typed_kind,
+    zero_values
 from Rattle.shader_dsl.crate.given use
-    bytecode-impl-Compiler-compile_into-given, eval_vm-eval_vm-given, lexer-tokenize-given,
+    bytecode-impl-Compiler-compile_into-given, bytecode-impl-Compiler-compile_into-size-type,
+    eval_ast-eval_ast-given, eval_ast-eval_node-given, eval_ast-eval_node-size-type,
+    eval_vm-eval_vm-given, lexer-tokenize-given,
     parser-impl-Parser-a-parse_additive-given, parser-impl-Parser-a-parse_cmp-given,
     parser-impl-Parser-a-parse_equality-given, parser-impl-Parser-a-parse_logic_and-given,
     parser-impl-Parser-a-parse_logic_or-given, parser-impl-Parser-a-parse_mult-given,
@@ -18,19 +22,50 @@ from RattleGenerated.Prelude use
 
 abbrev pub eval_vm-eval_vm {𝓁} : eval_vm-eval_vm-given {𝓁, _}
 eval_vm-eval_vm = record {
-  loop-regs = λ now. length now.regs ≤ now.max_regs;
+  loop-regs = λ now.
+    (length now.regs ≤ now.max_regs)
+    × (now.regs ≡ zero_values (length now.regs));
   loop-regs-measure = λ now. now.max_regs - length now.regs;
-  loop-pc = λ now. (length now.regs ≡ now.max_regs) × (now.steps ≤ now.code_len);
+  loop-pc = λ now.
+    (length now.regs ≡ now.max_regs)
+    × (now.steps ≤ now.code_len)
+    × (run_vm_steps now.program.now.code now.max_regs now.ctx.now (now.code_len - now.steps) now.pc now.regs
+       ≡ denote_vm now.program.now now.ctx.now);
   loop-pc-measure = λ now. now.code_len - now.steps;
 }
+
+abbrev pub eval_ast-eval_ast {𝓁} : eval_ast-eval_ast-given {𝓁, _}
+eval_ast-eval_ast = record {
+  loop-locals = λ now.
+    (length now.locals ≤ now.ast.now.max_locals)
+    × (now.locals ≡ zero_values (length now.locals));
+  loop-locals-measure = λ now. now.ast.max_locals - length now.locals;
+}
+
+abbrev pub eval_ast-eval_node-size {𝓁} : eval_ast-eval_node-size-type {𝓁}
+eval_ast-eval_node-size ast node_id ctx locals depth = 128 - depth
+
+abbrev pub eval_ast-eval_node {𝓁} : eval_ast-eval_node-given {𝓁, _}
+eval_ast-eval_node = record {
+  loop-node_id = λ now.
+    denote_node now.ast.now now.ctx.now (128 - now.depth) now.node_id now.locals.old
+      ≡ denote_node now.ast.now now.ctx.now (128 - now.depth) now.node_id-initial now.locals-initial.old;
+  loop-node_id-measure = λ now. now.node_id;
+}
+
+abbrev pub bytecode-impl-Compiler-compile_into-size {𝓁} : bytecode-impl-Compiler-compile_into-size-type {𝓁}
+bytecode-impl-Compiler-compile_into-size self ast node_id dst depth = 128 - depth
 
 abbrev pub bytecode-impl-Compiler-compile_into {𝓁} : bytecode-impl-Compiler-compile_into-given {𝓁, _}
 bytecode-impl-Compiler-compile_into = record {
   loop-node_id = λ now.
     (length now.self-initial.old.code ≤ length now.self.old.code)
+    × (take (length now.self-initial.old.code) now.self.old.code ≡ now.self-initial.old.code)
     × (now.self.old.next_reg ≡ now.self-initial.old.next_reg)
     × (now.self-initial.old.max_regs ≤ now.self.old.max_regs)
-    × (valid_code now.self.old.max_regs now.self.old.code);
+    × (valid_code now.self.old.max_regs now.self.old.code)
+    × (LetChainCorrect now.ast.now now.self-initial.old.next_reg now.dst now.depth now.node_id-initial now.node_id now.self.old.code now.self.old.max_regs (length now.self-initial.old.code) (length now.self.old.code));
+  loop-node_id-measure = λ now. now.node_id;
 }
 
 abbrev pub lexer-tokenize {𝓁} : lexer-tokenize-given {𝓁, _}
@@ -90,7 +125,9 @@ typecheck-impl-Checker-a-check_call = record {
     × (now.self-initial.old.max_locals ≤ now.self.old.max_locals)
     × (now.self.old.ast ≡ now.self-initial.old.ast)
     × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
-    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals n.kind);
+    × (length now.self-initial.old.nodes ≤ length now.self.old.nodes)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals i n.kind)
+    × ((j : ℕ) → j < now.i → (a : ℕ) → get_elem? now.arg_ids j ≡ Some a → a < length now.self.old.nodes);
 }
 
 abbrev pub typecheck-impl-Checker-a-check_node {𝓁} : typecheck-impl-Checker-a-check_node-given {𝓁, _}
@@ -100,13 +137,16 @@ typecheck-impl-Checker-a-check_node = record {
     × (now.self-initial.old.max_locals ≤ now.self.old.max_locals)
     × (now.self.old.ast ≡ now.self-initial.old.ast)
     × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
-    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals n.kind)
-    × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → l.slot < now.self.old.max_locals);
+    × (length now.self-initial.old.nodes ≤ length now.self.old.nodes)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals i n.kind)
+    × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → (l.slot < now.self.old.max_locals) × (l.init < length now.self.old.nodes));
   loop-lets = λ now.
     (now.self.old.max_locals ≤ 16384)
     × (now.self-initial.old.max_locals ≤ now.self.old.max_locals)
     × (now.self.old.ast ≡ now.self-initial.old.ast)
     × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
-    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals n.kind)
-    × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → l.slot < now.self.old.max_locals);
+    × (length now.self-initial.old.nodes ≤ length now.self.old.nodes)
+    × (now.body_id < length now.self.old.nodes)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals i n.kind)
+    × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → (l.slot < now.self.old.max_locals) × (l.init < length now.self.old.nodes));
 }

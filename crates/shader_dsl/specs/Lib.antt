@@ -1,10 +1,17 @@
+pub mod Primitives
+pub mod Semantics
+
+pub from Semantics use
+    CompileCorrect, ExecSegment, LetChainCorrect, code_agrees, denote_ast, denote_chain,
+    denote_node, denote_non_let, denote_vm, reg_get, run_vm_steps, step_vm, zero_values
+
 from Prim.Native.Nat use suc, zero
 from Rattle.core.specs.Numbers.F64.Plain use is_finite
 from RattleIeee.Float use Float
 from Rattle.shader_dsl.types use
-    BinOp, Call1, Call2, Call3, Call4, Copy, Jump, JumpIfFalse, Let, LoadConst, LoadInput,
-    LoadLocal, Return, Swizzle, UnOp, bytecode-Instr, bytecode-Program,
-    typecheck-TypedAst, typecheck-TypedKind, typecheck-TypedNode, types-Rgb
+    BinOp, Binary, Call1, Call2, Call3, Call4, Copy, If, Jump, JumpIfFalse, Let, LitConst,
+    LoadConst, LoadInput, LoadLocal, Return, Swizzle, ToBool, UnOp, Unary, bytecode-Instr,
+    bytecode-Program, typecheck-TypedAst, typecheck-TypedKind, typecheck-TypedNode, types-Rgb
 from RattleGenerated.Prelude use
     Bool, Err, List, None, Ok, Option, Result, Some, [], bit_and, bit_or, bit_xor, cond, drop, eqb, false,
     inl, inr, leb, length, ltb, max, min, not, pos, refl, take, true, ℕ, ℤ, ⊤, ◌%◌, ◌&&◌, ◌*◌, ◌*ℤ◌, ◌++◌,
@@ -21,6 +28,7 @@ abbrev pub valid_instr : ℕ → ℕ → ℕ → bytecode-Instr → Type 0
 valid_instr max_regs _ _ (LoadConst dst _) = dst < max_regs
 valid_instr max_regs _ _ (LoadInput dst _) = dst < max_regs
 valid_instr max_regs _ _ (Copy dst src) = (dst < max_regs) × (src < max_regs)
+valid_instr max_regs _ _ (ToBool dst src) = (dst < max_regs) × (src < max_regs)
 valid_instr max_regs _ _ (UnOp dst _ src) = (dst < max_regs) × (src < max_regs)
 valid_instr max_regs _ _ (BinOp dst _ lhs rhs) = (dst < max_regs) × (lhs < max_regs) × (rhs < max_regs)
 valid_instr max_regs _ _ (Call1 dst _ a) = (dst < max_regs) × (a < max_regs)
@@ -41,12 +49,21 @@ valid_code max_regs code =
 abbrev pub valid_program : bytecode-Program → Type 0
 valid_program p = valid_code p.max_regs p.code
 
-abbrev pub valid_typed_kind : ℕ → typecheck-TypedKind → Type 0
-valid_typed_kind max_locals (Let slot _ _) = slot < max_locals
-valid_typed_kind max_locals (LoadLocal slot) = slot < max_locals
-valid_typed_kind _ _ = ⊤
+abbrev pub valid_typed_kind : ℕ → ℕ → typecheck-TypedKind → Type 0
+valid_typed_kind _ _ (LitConst _) = ⊤
+valid_typed_kind _ _ (LoadInput _) = ⊤
+valid_typed_kind max_locals _ (LoadLocal slot) = slot < max_locals
+valid_typed_kind max_locals idx (Let slot init body) = (slot < max_locals) × (init < idx) × (body < idx)
+valid_typed_kind _ idx (If cond then_br else_br) = (cond < idx) × (then_br < idx) × (else_br < idx)
+valid_typed_kind _ idx (Unary _ operand) = operand < idx
+valid_typed_kind _ idx (Binary _ lhs rhs) = (lhs < idx) × (rhs < idx)
+valid_typed_kind _ idx (Swizzle target _) = target < idx
+valid_typed_kind _ idx (Call1 _ a) = a < idx
+valid_typed_kind _ idx (Call2 _ a b) = (a < idx) × (b < idx)
+valid_typed_kind _ idx (Call3 _ a b c) = (a < idx) × (b < idx) × (c < idx)
+valid_typed_kind _ idx (Call4 _ a b c d) = (a < idx) × (b < idx) × (c < idx) × (d < idx)
 
 abbrev pub valid_typed_ast : typecheck-TypedAst → Type 0
 valid_typed_ast a =
   (a.max_locals ≤ 16384)
-  × ((i : ℕ) → (n : typecheck-TypedNode) → get_elem? a.nodes i ≡ Some n → valid_typed_kind a.max_locals n.kind)
+  × ((i : ℕ) → (n : typecheck-TypedNode) → get_elem? a.nodes i ≡ Some n → valid_typed_kind a.max_locals i n.kind)

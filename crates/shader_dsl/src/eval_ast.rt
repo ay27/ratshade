@@ -10,13 +10,17 @@ use crate::types::{
     eval_builtin3, eval_builtin4, eval_swizzle, eval_unary, load_input, sanitize_rgb,
 };
 
+#[total]
 fn eval_node(
     ast: &TypedAst,
     mut node_id: usize,
     ctx: &FragCtx,
     locals: &mut Vec<Value>,
     depth: usize,
-) -> Value {
+) -> Value
+    requires ast_ok { specs.valid_typed_ast ast.now }
+    ensures denotes { (result, locals.new) ≡ specs.denote_node ast.now ctx.now (128 - depth) node_id locals.old }
+{
     if depth >= MAX_DEPTH {
         return Value::Float(0.0);
     }
@@ -109,8 +113,11 @@ fn eval_node(
 }
 
 /// Evaluate a type-checked shader AST against a fragment context, clamping output RGB to `[0.0, 1.0]`.
+#[total]
 pub fn eval_ast(ast: &TypedAst, ctx: &FragCtx) -> Rgb
+    requires ast_ok { specs.valid_typed_ast ast.now }
     ensures finite { specs.is_finite_rgb result }
+    ensures denotes { result ≡ specs.denote_ast ast.now ctx.now }
 {
     let mut locals: Vec<Value> = Vec::with_capacity(ast.max_locals);
     while locals.len() < ast.max_locals {

@@ -11,10 +11,129 @@ use crate::types::{
     eval_builtin3, eval_builtin4, eval_swizzle, eval_unary, load_input, sanitize_rgb,
 };
 
+#[inline]
+#[total]
+fn exec_instr(
+    instr: Instr,
+    max_regs: usize,
+    code_len: usize,
+    ctx: &FragCtx,
+    pc: usize,
+    regs: &mut Vec<Value>,
+) -> Result<usize, Rgb>
+    requires pc_ok { pc < code_len }
+    requires regs_len { length regs.old ≡ max_regs }
+    ensures regs_len { length regs.new ≡ max_regs }
+    ensures finite { (rgb : _) → result ≡ Err rgb → specs.is_finite_rgb rgb }
+    ensures step_ok { (next_pc : ℕ) → result ≡ Ok next_pc → specs.step_vm max_regs ctx.now pc regs.old instr ≡ inr (next_pc, regs.new) }
+    ensures step_ret { (rgb : _) → result ≡ Err rgb → specs.step_vm max_regs ctx.now pc regs.old instr ≡ inl rgb }
+{
+    match instr {
+        Instr::LoadConst(dst, val) => {
+            if dst < max_regs {
+                regs[dst] = val;
+            }
+            Ok(pc + 1)
+        }
+        Instr::LoadInput(dst, input) => {
+            if dst < max_regs {
+                regs[dst] = load_input(input, ctx);
+            }
+            Ok(pc + 1)
+        }
+        Instr::Copy(dst, src) => {
+            if dst < max_regs && src < max_regs {
+                regs[dst] = regs[src];
+            }
+            Ok(pc + 1)
+        }
+        Instr::ToBool(dst, src) => {
+            if dst < max_regs && src < max_regs {
+                regs[dst] = Value::Bool(as_bool(regs[src]));
+            }
+            Ok(pc + 1)
+        }
+        Instr::UnOp(dst, op, src) => {
+            if dst < max_regs && src < max_regs {
+                regs[dst] = eval_unary(op, regs[src]);
+            }
+            Ok(pc + 1)
+        }
+        Instr::BinOp(dst, op, lhs, rhs) => {
+            if dst < max_regs && lhs < max_regs && rhs < max_regs {
+                regs[dst] = eval_binary(op, regs[lhs], regs[rhs]);
+            }
+            Ok(pc + 1)
+        }
+        Instr::Call1(dst, b, a) => {
+            if dst < max_regs && a < max_regs {
+                regs[dst] = eval_builtin1(b, regs[a]);
+            }
+            Ok(pc + 1)
+        }
+        Instr::Call2(dst, b, a, b_reg) => {
+            if dst < max_regs && a < max_regs && b_reg < max_regs {
+                regs[dst] = eval_builtin2(b, regs[a], regs[b_reg]);
+            }
+            Ok(pc + 1)
+        }
+        Instr::Call3(dst, b, a, b_reg, c) => {
+            if dst < max_regs && a < max_regs && b_reg < max_regs && c < max_regs {
+                regs[dst] = eval_builtin3(b, regs[a], regs[b_reg], regs[c]);
+            }
+            Ok(pc + 1)
+        }
+        Instr::Call4(dst, b, a, b_reg, c, d) => {
+            if dst < max_regs
+                && a < max_regs
+                && b_reg < max_regs
+                && c < max_regs
+                && d < max_regs
+            {
+                regs[dst] = eval_builtin4(b, regs[a], regs[b_reg], regs[c], regs[d]);
+            }
+            Ok(pc + 1)
+        }
+        Instr::Swizzle(dst, src, comp) => {
+            if dst < max_regs && src < max_regs {
+                regs[dst] = eval_swizzle(regs[src], comp);
+            }
+            Ok(pc + 1)
+        }
+        Instr::JumpIfFalse(cond, target) => {
+            if cond < max_regs && !as_bool(regs[cond]) && target > pc {
+                Ok(target)
+            } else {
+                Ok(pc + 1)
+            }
+        }
+        Instr::Jump(target) => {
+            if target > pc {
+                Ok(target)
+            } else {
+                Ok(pc + 1)
+            }
+        }
+        Instr::Return(src) => {
+            if src < max_regs {
+                let (r, g, b) = as_vec3(regs[src]);
+                Err(sanitize_rgb(r, g, b))
+            } else {
+                Err(Rgb {
+                    r: 0.0,
+                    g: 0.0,
+                    b: 0.0,
+                })
+            }
+        }
+    }
+}
+
 /// Execute a compiled `.rsl` bytecode program against `ctx`, returning finite RGB in `[0.0, 1.0]`.
 #[total]
 pub fn eval_vm(program: &Program, ctx: &FragCtx) -> Rgb
     ensures finite { specs.is_finite_rgb result }
+    ensures denotes { result ≡ specs.denote_vm program.now ctx.now }
 {
     let max_regs = program.max_regs;
     let code_len = program.code.len();
@@ -29,98 +148,11 @@ pub fn eval_vm(program: &Program, ctx: &FragCtx) -> Rgb
     while pc < code_len && steps < code_len {
         steps += 1;
         let instr = program.code[pc];
-        match instr {
-            Instr::LoadConst(dst, val) => {
-                if dst < max_regs {
-                    regs[dst] = val;
-                }
-                pc += 1;
+        match exec_instr(instr, max_regs, code_len, ctx, pc, &mut regs) {
+            Ok(next_pc) => {
+                pc = next_pc;
             }
-            Instr::LoadInput(dst, input) => {
-                if dst < max_regs {
-                    regs[dst] = load_input(input, ctx);
-                }
-                pc += 1;
-            }
-            Instr::Copy(dst, src) => {
-                if dst < max_regs && src < max_regs {
-                    regs[dst] = regs[src];
-                }
-                pc += 1;
-            }
-            Instr::UnOp(dst, op, src) => {
-                if dst < max_regs && src < max_regs {
-                    regs[dst] = eval_unary(op, regs[src]);
-                }
-                pc += 1;
-            }
-            Instr::BinOp(dst, op, lhs, rhs) => {
-                if dst < max_regs && lhs < max_regs && rhs < max_regs {
-                    regs[dst] = eval_binary(op, regs[lhs], regs[rhs]);
-                }
-                pc += 1;
-            }
-            Instr::Call1(dst, b, a) => {
-                if dst < max_regs && a < max_regs {
-                    regs[dst] = eval_builtin1(b, regs[a]);
-                }
-                pc += 1;
-            }
-            Instr::Call2(dst, b, a, b_reg) => {
-                if dst < max_regs && a < max_regs && b_reg < max_regs {
-                    regs[dst] = eval_builtin2(b, regs[a], regs[b_reg]);
-                }
-                pc += 1;
-            }
-            Instr::Call3(dst, b, a, b_reg, c) => {
-                if dst < max_regs && a < max_regs && b_reg < max_regs && c < max_regs {
-                    regs[dst] = eval_builtin3(b, regs[a], regs[b_reg], regs[c]);
-                }
-                pc += 1;
-            }
-            Instr::Call4(dst, b, a, b_reg, c, d) => {
-                if dst < max_regs
-                    && a < max_regs
-                    && b_reg < max_regs
-                    && c < max_regs
-                    && d < max_regs
-                {
-                    regs[dst] = eval_builtin4(b, regs[a], regs[b_reg], regs[c], regs[d]);
-                }
-                pc += 1;
-            }
-            Instr::Swizzle(dst, src, comp) => {
-                if dst < max_regs && src < max_regs {
-                    regs[dst] = eval_swizzle(regs[src], comp);
-                }
-                pc += 1;
-            }
-            Instr::JumpIfFalse(cond, target) => {
-                if cond < max_regs && !as_bool(regs[cond]) && target > pc {
-                    pc = target;
-                } else {
-                    pc += 1;
-                }
-            }
-            Instr::Jump(target) => {
-                if target > pc {
-                    pc = target;
-                } else {
-                    pc += 1;
-                }
-            }
-            Instr::Return(src) => {
-                if src < max_regs {
-                    let (r, g, b) = as_vec3(regs[src]);
-                    return sanitize_rgb(r, g, b);
-                } else {
-                    return Rgb {
-                        r: 0.0,
-                        g: 0.0,
-                        b: 0.0,
-                    };
-                }
-            }
+            Err(rgb) => return rgb,
         }
     }
 

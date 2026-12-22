@@ -105,12 +105,14 @@ impl<'a> Checker<'a> {
     }
 
     fn push_typed(&mut self, ty: Ty, kind: TypedKind) -> Result<usize, CompileError>
-        requires kind_ok { specs.valid_typed_kind self.old.max_locals kind }
-        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        requires kind_ok { specs.valid_typed_kind self.old.max_locals (length self.old.nodes) kind }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals i n.kind }
         ensures max_same { self.new.max_locals ≡ self.old.max_locals }
         ensures ast_same { self.new.ast ≡ self.old.ast }
         ensures scope_same { self.new.scope ≡ self.old.scope }
-        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+        ensures nodes_grow { length self.old.nodes ≤ length self.new.nodes }
+        ensures id_lt { (id : ℕ) → result ≡ Ok id → id < length self.new.nodes }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals i n.kind }
     {
         if self.nodes.len() >= MAX_NODES {
             return Err(CompileError::TypeError);
@@ -166,12 +168,14 @@ impl<'a> Checker<'a> {
     fn check_node(&mut self, mut node_id: usize, depth: usize) -> Result<(usize, Ty), CompileError>
         requires locals_ok { self.old.max_locals ≤ 16384 }
         requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
-        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals i n.kind }
         ensures locals_ok { self.new.max_locals ≤ 16384 }
         ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
         ensures ast_same { self.new.ast ≡ self.old.ast }
         ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
-        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+        ensures nodes_grow { length self.old.nodes ≤ length self.new.nodes }
+        ensures id_lt { (id : ℕ) (ty : _) → result ≡ Ok (id, ty) → id < length self.new.nodes }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals i n.kind }
     {
         if depth >= MAX_DEPTH {
             return Err(CompileError::TypeError);
@@ -249,12 +253,14 @@ impl<'a> Checker<'a> {
         requires depth_ok { depth < 128 }
         requires locals_ok { self.old.max_locals ≤ 16384 }
         requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
-        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals i n.kind }
         ensures locals_ok { self.new.max_locals ≤ 16384 }
         ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
         ensures ast_same { self.new.ast ≡ self.old.ast }
         ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
-        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+        ensures nodes_grow { length self.old.nodes ≤ length self.new.nodes }
+        ensures id_lt { (id : ℕ) (ty : _) → result ≡ Ok (id, ty) → id < length self.new.nodes }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals i n.kind }
     {
         match node {
             ExprNode::LitFloat(x) => {
@@ -371,12 +377,14 @@ impl<'a> Checker<'a> {
         requires depth_ok { depth < 128 }
         requires locals_ok { self.old.max_locals ≤ 16384 }
         requires scope_ok { (i : ℕ) → (b : _) → get_elem? self.old.scope i ≡ Some b → b.slot < self.old.max_locals }
-        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals n.kind }
+        requires nodes_ok { (i : ℕ) → (n : _) → get_elem? self.old.nodes i ≡ Some n → specs.valid_typed_kind self.old.max_locals i n.kind }
         ensures locals_ok { self.new.max_locals ≤ 16384 }
         ensures max_grows { self.old.max_locals ≤ self.new.max_locals }
         ensures ast_same { self.new.ast ≡ self.old.ast }
         ensures scope_ok { (i : ℕ) → (b : _) → get_elem? self.new.scope i ≡ Some b → b.slot < self.new.max_locals }
-        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals n.kind }
+        ensures nodes_grow { length self.old.nodes ≤ length self.new.nodes }
+        ensures id_lt { (id : ℕ) (ty : _) → result ≡ Ok (id, ty) → id < length self.new.nodes }
+        ensures nodes_ok { (i : ℕ) → (n : _) → get_elem? self.new.nodes i ≡ Some n → specs.valid_typed_kind self.new.max_locals i n.kind }
     {
         if args_start > self.ast.args.len() || args_len > self.ast.args.len() - args_start {
             return Err(CompileError::TypeError);

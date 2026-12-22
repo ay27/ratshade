@@ -1,0 +1,227 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.shader_dsl.specs.Primitives use
+    f32_zero, rgb_zero, spec_as_bool, spec_as_vec3, spec_eval_binary, spec_eval_builtin1,
+    spec_eval_builtin2, spec_eval_builtin3, spec_eval_builtin4, spec_eval_swizzle, spec_eval_unary,
+    spec_load_input, spec_sanitize_rgb
+from Rattle.shader_dsl.types use
+    bytecode-Instr, bytecode-Program, typecheck-TypedAst, typecheck-TypedKind, typecheck-TypedNode,
+    types-BinaryOp, types-FragCtx, types-Rgb, types-Value
+from RattleGenerated.Prelude use
+    Bool, List, None, Option, Some, [], cond, false, inl, inr, length, ltb, not, refl, take, true,
+    ℕ, ◌&&◌, ◌+◌, ◌-◌, ◌<◌, ◌∷◌, ◌≡◌, ◌≢◌, ◌≤◌, ◌⊎◌
+from native.List use get_elem?, set
+
+unfoldable pub zero_values : ℕ → List types-Value
+zero_values zero = []
+zero_values (suc n) = types-Value.Float f32_zero ∷ zero_values n
+
+abbrev pub reg_get : List types-Value → ℕ → types-Value
+reg_get xs i =
+  elim (get_elem? xs i) [
+    None ↦ types-Value.Float f32_zero
+    | Some v ↦ v
+  ]
+
+abbrev pub denote_non_let :
+  types-FragCtx →
+  (ℕ → List types-Value → types-Value × List types-Value) →
+  typecheck-TypedKind →
+  List types-Value →
+  types-Value × List types-Value
+denote_non_let _ _ (typecheck-TypedKind.LitConst v) locals = (v, locals)
+denote_non_let ctx _ (typecheck-TypedKind.LoadInput inp) locals = (spec_load_input inp ctx, locals)
+denote_non_let _ _ (typecheck-TypedKind.LoadLocal slot) locals = (reg_get locals slot, locals)
+denote_non_let _ eval_sub (typecheck-TypedKind.If c t e) locals =
+  let rc = eval_sub c locals in
+  let branch = cond (spec_as_bool rc.0) t e in
+  eval_sub branch rc.1
+denote_non_let _ eval_sub (typecheck-TypedKind.Unary op operand) locals =
+  let ro = eval_sub operand locals in
+  (spec_eval_unary op ro.0, ro.1)
+denote_non_let _ eval_sub (typecheck-TypedKind.Binary types-BinaryOp.And lhs rhs) locals =
+  let rl = eval_sub lhs locals in
+  cond (not (spec_as_bool rl.0))
+    (types-Value.Bool false, rl.1)
+    (let rr = eval_sub rhs rl.1 in (types-Value.Bool (spec_as_bool rr.0), rr.1))
+denote_non_let _ eval_sub (typecheck-TypedKind.Binary types-BinaryOp.Or lhs rhs) locals =
+  let rl = eval_sub lhs locals in
+  cond (spec_as_bool rl.0)
+    (types-Value.Bool true, rl.1)
+    (let rr = eval_sub rhs rl.1 in (types-Value.Bool (spec_as_bool rr.0), rr.1))
+denote_non_let _ eval_sub (typecheck-TypedKind.Binary op lhs rhs) locals =
+  let rl = eval_sub lhs locals in
+  let rr = eval_sub rhs rl.1 in
+  (spec_eval_binary op rl.0 rr.0, rr.1)
+denote_non_let _ eval_sub (typecheck-TypedKind.Swizzle target comp) locals =
+  let rt = eval_sub target locals in
+  (spec_eval_swizzle rt.0 comp, rt.1)
+denote_non_let _ eval_sub (typecheck-TypedKind.Call1 b a) locals =
+  let ra = eval_sub a locals in
+  (spec_eval_builtin1 b ra.0, ra.1)
+denote_non_let _ eval_sub (typecheck-TypedKind.Call2 b a b_id) locals =
+  let ra = eval_sub a locals in
+  let rb = eval_sub b_id ra.1 in
+  (spec_eval_builtin2 b ra.0 rb.0, rb.1)
+denote_non_let _ eval_sub (typecheck-TypedKind.Call3 b a b_id c) locals =
+  let ra = eval_sub a locals in
+  let rb = eval_sub b_id ra.1 in
+  let rc = eval_sub c rb.1 in
+  (spec_eval_builtin3 b ra.0 rb.0 rc.0, rc.1)
+denote_non_let _ eval_sub (typecheck-TypedKind.Call4 b a b_id c d) locals =
+  let ra = eval_sub a locals in
+  let rb = eval_sub b_id ra.1 in
+  let rc = eval_sub c rb.1 in
+  let rd = eval_sub d rc.1 in
+  (spec_eval_builtin4 b ra.0 rb.0 rc.0 rd.0, rd.1)
+denote_non_let _ _ (typecheck-TypedKind.Let _ _ _) locals = (types-Value.Float f32_zero, locals)
+
+unfoldable pub denote_chain :
+  typecheck-TypedAst →
+  types-FragCtx →
+  (ℕ → List types-Value → types-Value × List types-Value) →
+  ℕ → ℕ → List types-Value → types-Value × List types-Value
+denote_chain _ _ _ zero _ locals = (types-Value.Float f32_zero, locals)
+denote_chain ast ctx eval_sub (suc fuel) node_id locals =
+  elim (get_elem? ast.nodes node_id) [
+    None ↦ (types-Value.Float f32_zero, locals)
+    | Some node ↦
+      elim node.kind [
+        typecheck-TypedKind.Let slot init body ↦
+          let r = eval_sub init locals in
+          let locals1 = cond (ltb slot (length r.1)) (set r.1 slot r.0) r.1 in
+          denote_chain ast ctx eval_sub fuel body locals1
+        | typecheck-TypedKind.LitConst v ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.LitConst v) locals
+        | typecheck-TypedKind.LoadInput inp ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.LoadInput inp) locals
+        | typecheck-TypedKind.LoadLocal slot ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.LoadLocal slot) locals
+        | typecheck-TypedKind.If c t e ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.If c t e) locals
+        | typecheck-TypedKind.Unary op o ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Unary op o) locals
+        | typecheck-TypedKind.Binary op l r ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Binary op l r) locals
+        | typecheck-TypedKind.Swizzle t c ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Swizzle t c) locals
+        | typecheck-TypedKind.Call1 b a ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Call1 b a) locals
+        | typecheck-TypedKind.Call2 b a x ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Call2 b a x) locals
+        | typecheck-TypedKind.Call3 b a x y ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Call3 b a x y) locals
+        | typecheck-TypedKind.Call4 b a x y z ↦
+          denote_non_let ctx eval_sub (typecheck-TypedKind.Call4 b a x y z) locals
+      ]
+  ]
+
+unfoldable pub denote_node :
+  typecheck-TypedAst → types-FragCtx → ℕ → ℕ → List types-Value → types-Value × List types-Value
+denote_node _ _ zero _ locals = (types-Value.Float f32_zero, locals)
+denote_node ast ctx (suc d) node_id locals =
+  denote_chain ast ctx (λ nid loc. denote_node ast ctx d nid loc) (suc node_id) node_id locals
+
+abbrev pub denote_ast : typecheck-TypedAst → types-FragCtx → types-Rgb
+denote_ast ast ctx =
+  let r = denote_node ast ctx 128 ast.root (zero_values ast.max_locals) in
+  let rgb = spec_as_vec3 r.0 in
+  spec_sanitize_rgb rgb.0 rgb.1 rgb.2
+
+abbrev pub step_vm :
+  ℕ → types-FragCtx → ℕ → List types-Value → bytecode-Instr → types-Rgb ⊎ (ℕ × List types-Value)
+step_vm max_regs _ pc regs (bytecode-Instr.LoadConst dst val) =
+  inr (pc + 1, cond (ltb dst max_regs) (set regs dst val) regs)
+step_vm max_regs ctx pc regs (bytecode-Instr.LoadInput dst inp) =
+  inr (pc + 1, cond (ltb dst max_regs) (set regs dst (spec_load_input inp ctx)) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.Copy dst src) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb src max_regs) (set regs dst (reg_get regs src)) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.ToBool dst src) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb src max_regs) (set regs dst (types-Value.Bool (spec_as_bool (reg_get regs src)))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.UnOp dst op src) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb src max_regs) (set regs dst (spec_eval_unary op (reg_get regs src))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.BinOp dst op lhs rhs) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb lhs max_regs && ltb rhs max_regs) (set regs dst (spec_eval_binary op (reg_get regs lhs) (reg_get regs rhs))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.Call1 dst b a) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb a max_regs) (set regs dst (spec_eval_builtin1 b (reg_get regs a))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.Call2 dst b a b_reg) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb a max_regs && ltb b_reg max_regs) (set regs dst (spec_eval_builtin2 b (reg_get regs a) (reg_get regs b_reg))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.Call3 dst b a b_reg c) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb a max_regs && ltb b_reg max_regs && ltb c max_regs) (set regs dst (spec_eval_builtin3 b (reg_get regs a) (reg_get regs b_reg) (reg_get regs c))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.Call4 dst b a b_reg c d) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb a max_regs && ltb b_reg max_regs && ltb c max_regs && ltb d max_regs) (set regs dst (spec_eval_builtin4 b (reg_get regs a) (reg_get regs b_reg) (reg_get regs c) (reg_get regs d))) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.Swizzle dst src comp) =
+  inr (pc + 1, cond (ltb dst max_regs && ltb src max_regs) (set regs dst (spec_eval_swizzle (reg_get regs src) comp)) regs)
+step_vm max_regs _ pc regs (bytecode-Instr.JumpIfFalse cond_reg target) =
+  inr (cond (ltb cond_reg max_regs && not (spec_as_bool (reg_get regs cond_reg)) && ltb pc target) target (pc + 1), regs)
+step_vm _ _ pc regs (bytecode-Instr.Jump target) =
+  inr (cond (ltb pc target) target (pc + 1), regs)
+step_vm max_regs _ _ regs (bytecode-Instr.Return src) =
+  inl (cond (ltb src max_regs)
+    (let rgb = spec_as_vec3 (reg_get regs src) in spec_sanitize_rgb rgb.0 rgb.1 rgb.2)
+    rgb_zero)
+
+unfoldable pub run_vm_steps :
+  List bytecode-Instr → ℕ → types-FragCtx → ℕ → ℕ → List types-Value → types-Rgb
+run_vm_steps _ _ _ zero _ _ = rgb_zero
+run_vm_steps code max_regs ctx (suc fuel) pc regs =
+  elim (get_elem? code pc) [
+    None ↦ rgb_zero
+    | Some ins ↦
+      elim (step_vm max_regs ctx pc regs ins) [
+        inl rgb ↦ rgb
+        | inr next ↦ run_vm_steps code max_regs ctx fuel next.0 next.1
+      ]
+  ]
+
+abbrev pub denote_vm : bytecode-Program → types-FragCtx → types-Rgb
+denote_vm prog ctx =
+  run_vm_steps prog.code prog.max_regs ctx (length prog.code) 0 (zero_values prog.max_regs)
+
+abbrev pub code_agrees : List bytecode-Instr → List bytecode-Instr → ℕ → ℕ → Type 0
+code_agrees c1 c2 lo hi =
+  (pc : ℕ) → lo ≤ pc → pc < hi → get_elem? c1 pc ≡ get_elem? c2 pc
+
+abbrev pub ExecSegment :
+  List bytecode-Instr → ℕ → ℕ → ℕ → types-FragCtx → List types-Value → List types-Value → Type 0
+ExecSegment code max_regs start_pc end_pc ctx regs_in regs_out =
+  (full_code : List bytecode-Instr) →
+  (fuel : ℕ) →
+  (end_pc ≤ length full_code) →
+  (code_agrees code full_code start_pc end_pc) →
+  (length full_code - start_pc ≤ fuel) →
+  (fuel_after : ℕ)
+  × (length full_code - end_pc ≤ fuel_after)
+  × (run_vm_steps full_code max_regs ctx fuel start_pc regs_in
+     ≡ run_vm_steps full_code max_regs ctx fuel_after end_pc regs_out)
+
+abbrev pub CompileCorrect :
+  typecheck-TypedAst → ℕ → ℕ → ℕ → ℕ → List bytecode-Instr → ℕ → ℕ → ℕ → Type 0
+CompileCorrect ast next_reg dst depth node_id code min_regs start_pc end_pc =
+  (ctx : types-FragCtx) →
+  (max_regs : ℕ) →
+  (regs_in : List types-Value) →
+  (min_regs ≤ max_regs) →
+  (length regs_in ≡ max_regs) →
+  (regs_out : List types-Value)
+  × (length regs_out ≡ max_regs)
+  × (take ast.max_locals regs_out
+     ≡ (denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)).1)
+  × (get_elem? regs_out dst
+     ≡ Some (denote_node ast ctx (128 - depth) node_id (take ast.max_locals regs_in)).0)
+  × ((r : ℕ) → ast.max_locals ≤ r → r < next_reg → r ≢ dst → get_elem? regs_out r ≡ get_elem? regs_in r)
+  × (ExecSegment code max_regs start_pc end_pc ctx regs_in regs_out)
+
+abbrev pub LetChainCorrect :
+  typecheck-TypedAst → ℕ → ℕ → ℕ → ℕ → ℕ → List bytecode-Instr → ℕ → ℕ → ℕ → Type 0
+LetChainCorrect ast next_reg dst depth node_id0 cur_node_id code min_regs start_pc cur_pc =
+  (ctx : types-FragCtx) →
+  (max_regs : ℕ) →
+  (regs_in : List types-Value) →
+  (min_regs ≤ max_regs) →
+  (length regs_in ≡ max_regs) →
+  (regs_mid : List types-Value)
+  × (length regs_mid ≡ max_regs)
+  × (denote_node ast ctx (128 - depth) cur_node_id (take ast.max_locals regs_mid)
+     ≡ denote_node ast ctx (128 - depth) node_id0 (take ast.max_locals regs_in))
+  × ((r : ℕ) → ast.max_locals ≤ r → r < next_reg → r ≢ dst → get_elem? regs_mid r ≡ get_elem? regs_in r)
+  × (ExecSegment code max_regs start_pc cur_pc ctx regs_in regs_mid)

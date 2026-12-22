@@ -5,7 +5,7 @@ use crate::bytecode::{Instr, Program, compile};
 use crate::eval_ast::eval_ast;
 use crate::eval_vm::eval_vm;
 use crate::types::{CompileError, FragCtx, Rgb, safe_div, safe_pow, safe_sqrt, sanitize_rgb, smoothstep};
-use crate::{parse_and_compile, parse_and_typecheck};
+use crate::{eval_ast_vm_equiv, parse_and_compile, parse_and_typecheck};
 
 const CLAY_RSL: &[u8] = b"\
 // Studio three-point clay diagnostic shader (v0.1 .rsl)
@@ -335,7 +335,7 @@ fn assert_program_invariants(prog: &Program) {
             Instr::LoadConst(d, _) | Instr::LoadInput(d, _) | Instr::Return(d) => {
                 assert!(d < max_regs);
             }
-            Instr::Copy(d, s) | Instr::UnOp(d, _, s) | Instr::Swizzle(d, s, _) => {
+            Instr::Copy(d, s) | Instr::ToBool(d, s) | Instr::UnOp(d, _, s) | Instr::Swizzle(d, s, _) => {
                 assert!(d < max_regs && s < max_regs);
             }
             Instr::BinOp(d, _, a, b) | Instr::Call2(d, _, a, b) => {
@@ -376,9 +376,12 @@ fn verify_shader(src: &[u8]) {
     while i < ctxs.len() {
         let a = eval_ast(&typed, &ctxs[i]);
         let v = eval_vm(&prog, &ctxs[i]);
+        let (ea, ev) = eval_ast_vm_equiv(&typed, &ctxs[i]);
         assert_rgb_clamped(a);
         assert_rgb_clamped(v);
         assert_rgb_bits_eq(a, v);
+        assert_rgb_bits_eq(a, ea);
+        assert_rgb_bits_eq(ea, ev);
         i += 1;
     }
 }
@@ -445,6 +448,24 @@ fn all_builtins_shadowing_and_short_circuit() {
         if eqv { normal + lo * hi } else { vec3(0.0) }
     ";
     verify_shader(src);
+}
+
+#[test]
+fn short_circuit_and_or_edge_cases() {
+    let cases: [&[u8]; 7] = [
+        b"let b = false && true; if b { vec3(1.0) } else { vec3(0.25) }",
+        b"let b = true && false; if b { vec3(1.0) } else { vec3(0.5) }",
+        b"let b = true && true; if b { vec3(0.75) } else { vec3(0.0) }",
+        b"let b = true || false; if b { vec3(0.6) } else { vec3(0.0) }",
+        b"let b = false || true; if b { vec3(0.8) } else { vec3(0.0) }",
+        b"let b = false || false; if b { vec3(0.8) } else { vec3(0.15) }",
+        b"let b = (false && (if true { let x = 1.0; x > 0.0 } else { false })) || (front_facing && (if has_texture { let y = depth; y >= 0.0 } else { false })) || (if true { let z = alpha; z > 0.5 } else { false }); if b { vec3(0.9, 0.4, 0.2) } else { vec3(0.1, 0.2, 0.3) }",
+    ];
+    let mut i: usize = 0;
+    while i < cases.len() {
+        verify_shader(cases[i]);
+        i += 1;
+    }
 }
 
 #[test]

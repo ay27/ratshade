@@ -1,0 +1,341 @@
+from Prim.Native.Nat use suc, zero
+from Rattle.core.specs.Numbers.Elementary.Models.Power use powf
+from Rattle.core.specs.Numbers.F64.Plain use greatest, is_finite, least
+from Rattle.shader_dsl.types use
+    types-BinaryOp, types-Builtin1, types-Builtin2, types-Builtin3, types-Builtin4, types-Comp,
+    types-FragCtx, types-InputKind, types-Rgb, types-UnaryOp, types-Value
+from RattleGenerated.Prelude use
+    Bool, List, cond, false, not, true, ℕ, ℤ, ◌&&◌, ◌||◌
+from RattleIeee.Arithmetic use add, div, mul, sqrt, sub, to_whole, toward_negative
+from RattleIeee.Bits use of_bits
+from RattleIeee.Compare use eq, le, lt
+from RattleIeee.Convert use rounded
+from RattleIeee.Float use Float, binary32, canonicalize, is_nan, neg, with_sign
+
+abbrev pub f32_zero : Float
+f32_zero = of_bits binary32 0
+
+abbrev pub f32_one : Float
+f32_one = of_bits binary32 1065353216
+
+abbrev pub f32_two : Float
+f32_two = of_bits binary32 1073741824
+
+abbrev pub f32_three : Float
+f32_three = of_bits binary32 1077936128
+
+abbrev pub f32_wire_scale : Float
+f32_wire_scale = of_bits binary32 1017370378
+
+abbrev pub f32_nan : Float
+f32_nan = of_bits binary32 2143289344
+
+abbrev pub rgb_zero : types-Rgb
+rgb_zero = record { r = f32_zero; g = f32_zero; b = f32_zero }
+
+abbrev pub bool_eq : Bool → Bool → Bool
+bool_eq true true = true
+bool_eq false false = true
+bool_eq _ _ = false
+
+abbrev pub spec_mn_to_f32 : Float → Float
+spec_mn_to_f32 m = cond (is_nan m) f32_nan m
+
+abbrev pub spec_f32_add : Float → Float → Float
+spec_f32_add a b = spec_mn_to_f32 (add binary32 (canonicalize a) (canonicalize b))
+
+abbrev pub spec_f32_sub : Float → Float → Float
+spec_f32_sub a b = spec_mn_to_f32 (sub binary32 (canonicalize a) (canonicalize b))
+
+abbrev pub spec_f32_mul : Float → Float → Float
+spec_f32_mul a b = spec_mn_to_f32 (mul binary32 (canonicalize a) (canonicalize b))
+
+abbrev pub spec_f32_neg : Float → Float
+spec_f32_neg a = spec_mn_to_f32 (canonicalize (neg (canonicalize a)))
+
+abbrev pub spec_f32_abs : Float → Float
+spec_f32_abs a = spec_mn_to_f32 (with_sign false (canonicalize a))
+
+abbrev pub spec_f32_min : Float → Float → Float
+spec_f32_min a b = spec_mn_to_f32 (least (canonicalize a) (canonicalize b))
+
+abbrev pub spec_f32_max : Float → Float → Float
+spec_f32_max a b = spec_mn_to_f32 (greatest (canonicalize a) (canonicalize b))
+
+abbrev pub spec_f32_clamp : Float → Float → Float → Float
+spec_f32_clamp x lo hi =
+  cond (is_nan lo || is_nan hi) f32_zero
+    (cond (lt hi lo) hi (spec_f32_min (spec_f32_max x lo) hi))
+
+abbrev pub spec_safe_div : Float → Float → Float
+spec_safe_div a b =
+  cond (not (is_finite b) || eq b f32_zero) f32_zero
+    (spec_mn_to_f32 (div binary32 (canonicalize a) (canonicalize b)))
+
+abbrev pub spec_safe_sqrt : Float → Float
+spec_safe_sqrt a =
+  cond (not (is_finite a) || lt a f32_zero) f32_zero
+    (spec_mn_to_f32 (sqrt binary32 (canonicalize a)))
+
+abbrev pub spec_safe_floor : Float → Float
+spec_safe_floor a =
+  cond (not (is_finite a)) f32_zero
+    (spec_mn_to_f32 (to_whole toward_negative binary32 (canonicalize a)))
+
+abbrev pub spec_pow_fin : Float → Float → Float
+spec_pow_fin base exp =
+  let r = rounded binary32 (powf base exp) in
+  cond (is_finite r) r f32_zero
+
+abbrev pub spec_safe_pow : Float → Float → Float
+spec_safe_pow base exp =
+  cond (not (is_finite base) || not (is_finite exp)) f32_zero
+    (cond (lt base f32_zero)
+      (cond (eq (spec_safe_floor exp) exp) (spec_pow_fin base exp) f32_zero)
+      (cond (eq base f32_zero && le exp f32_zero) f32_zero (spec_pow_fin base exp)))
+
+abbrev pub spec_vec3_length : Float → Float → Float → Float
+spec_vec3_length x y z =
+  cond (not (is_finite x) || not (is_finite y) || not (is_finite z)) f32_zero
+    (spec_safe_sqrt
+      (spec_f32_add (spec_f32_add (spec_f32_mul x x) (spec_f32_mul y y)) (spec_f32_mul z z)))
+
+abbrev pub spec_safe_normalize : Float → Float → Float → Float × Float × Float
+spec_safe_normalize x y z =
+  let len = spec_vec3_length x y z in
+  cond (not (is_finite len) || eq len f32_zero)
+    (f32_zero, f32_zero, f32_zero)
+    (spec_safe_div x len, spec_safe_div y len, spec_safe_div z len)
+
+abbrev pub spec_f32_mix : Float → Float → Float → Float
+spec_f32_mix a b t =
+  spec_f32_add (spec_f32_mul a (spec_f32_sub f32_one t)) (spec_f32_mul b t)
+
+abbrev pub spec_smoothstep : Float → Float → Float → Float
+spec_smoothstep e0 e1 x =
+  cond (not (is_finite e0) || not (is_finite e1) || not (is_finite x)) f32_zero
+    (cond (eq e0 e1)
+      (cond (lt x e0) f32_zero f32_one)
+      (let t = spec_f32_clamp (spec_safe_div (spec_f32_sub x e0) (spec_f32_sub e1 e0)) f32_zero f32_one in
+       spec_f32_mul (spec_f32_mul t t) (spec_f32_sub f32_three (spec_f32_mul f32_two t))))
+
+abbrev pub spec_wireframe : Float → Float → Float → Float → Float
+spec_wireframe bx by bz width =
+  cond (not (is_finite bx) || not (is_finite by) || not (is_finite bz) || not (is_finite width)) f32_zero
+    (cond (le width f32_zero) f32_zero
+      (let band = spec_f32_mul width f32_wire_scale in
+       let min_b = spec_f32_min (spec_f32_min bx by) bz in
+       let mask = spec_f32_sub f32_one (spec_smoothstep f32_zero band min_b) in
+       spec_f32_clamp mask f32_zero f32_one))
+
+abbrev pub spec_sanitize_channel : Float → Float
+spec_sanitize_channel c =
+  cond (not (is_finite c)) f32_zero
+    (cond (le c f32_zero) f32_zero
+      (cond (le f32_one c) f32_one c))
+
+abbrev pub spec_sanitize_rgb : Float → Float → Float → types-Rgb
+spec_sanitize_rgb r g b =
+  record {
+    r = spec_sanitize_channel r;
+    g = spec_sanitize_channel g;
+    b = spec_sanitize_channel b;
+  }
+
+abbrev pub spec_as_bool : types-Value → Bool
+spec_as_bool (types-Value.Bool b) = b
+spec_as_bool _ = false
+
+abbrev pub spec_as_f32 : types-Value → Float
+spec_as_f32 (types-Value.Float x) = x
+spec_as_f32 _ = f32_zero
+
+abbrev pub spec_as_vec3 : types-Value → Float × Float × Float
+spec_as_vec3 (types-Value.Vec3 x y z) = (x, y, z)
+spec_as_vec3 _ = (f32_zero, f32_zero, f32_zero)
+
+abbrev pub spec_load_input : types-InputKind → types-FragCtx → types-Value
+spec_load_input types-InputKind.Pos ctx = types-Value.Vec3 ctx.pos_x ctx.pos_y ctx.pos_z
+spec_load_input types-InputKind.Normal ctx = types-Value.Vec3 ctx.normal_x ctx.normal_y ctx.normal_z
+spec_load_input types-InputKind.FaceNormal ctx = types-Value.Vec3 ctx.face_normal_x ctx.face_normal_y ctx.face_normal_z
+spec_load_input types-InputKind.ViewNormal ctx = types-Value.Vec3 ctx.view_normal_x ctx.view_normal_y ctx.view_normal_z
+spec_load_input types-InputKind.ViewFaceNormal ctx = types-Value.Vec3 ctx.view_face_normal_x ctx.view_face_normal_y ctx.view_face_normal_z
+spec_load_input types-InputKind.ViewDir ctx = types-Value.Vec3 ctx.view_dir_x ctx.view_dir_y ctx.view_dir_z
+spec_load_input types-InputKind.Uv ctx = types-Value.Vec2 ctx.uv_x ctx.uv_y
+spec_load_input types-InputKind.Bary ctx = types-Value.Vec3 ctx.bary_x ctx.bary_y ctx.bary_z
+spec_load_input types-InputKind.Depth ctx = types-Value.Float ctx.depth
+spec_load_input types-InputKind.FrontFacing ctx = types-Value.Bool ctx.front_facing
+spec_load_input types-InputKind.FaceId ctx = types-Value.Float ctx.face_id
+spec_load_input types-InputKind.TriQuality ctx = types-Value.Float ctx.tri_quality
+spec_load_input types-InputKind.Albedo ctx = types-Value.Vec3 ctx.albedo_r ctx.albedo_g ctx.albedo_b
+spec_load_input types-InputKind.Alpha ctx = types-Value.Float ctx.alpha
+spec_load_input types-InputKind.Metallic ctx = types-Value.Float ctx.metallic
+spec_load_input types-InputKind.Roughness ctx = types-Value.Float ctx.roughness
+spec_load_input types-InputKind.Ao ctx = types-Value.Float ctx.ao
+spec_load_input types-InputKind.Emissive ctx = types-Value.Vec3 ctx.emissive_r ctx.emissive_g ctx.emissive_b
+spec_load_input types-InputKind.HasTexture ctx = types-Value.Bool ctx.has_texture
+
+abbrev pub spec_eval_unary : types-UnaryOp → types-Value → types-Value
+spec_eval_unary types-UnaryOp.Neg (types-Value.Float x) = types-Value.Float (spec_f32_neg x)
+spec_eval_unary types-UnaryOp.Neg (types-Value.Vec2 x y) = types-Value.Vec2 (spec_f32_neg x) (spec_f32_neg y)
+spec_eval_unary types-UnaryOp.Neg (types-Value.Vec3 x y z) =
+  types-Value.Vec3 (spec_f32_neg x) (spec_f32_neg y) (spec_f32_neg z)
+spec_eval_unary types-UnaryOp.Neg (types-Value.Vec4 x y z w) =
+  types-Value.Vec4 (spec_f32_neg x) (spec_f32_neg y) (spec_f32_neg z) (spec_f32_neg w)
+spec_eval_unary types-UnaryOp.Neg (types-Value.Bool _) = types-Value.Float f32_zero
+spec_eval_unary types-UnaryOp.Not v = types-Value.Bool (not (spec_as_bool v))
+
+abbrev pub spec_apply_arith : types-BinaryOp → Float → Float → Float
+spec_apply_arith types-BinaryOp.Add a b = spec_f32_add a b
+spec_apply_arith types-BinaryOp.Sub a b = spec_f32_sub a b
+spec_apply_arith types-BinaryOp.Mul a b = spec_f32_mul a b
+spec_apply_arith types-BinaryOp.Div a b = spec_safe_div a b
+spec_apply_arith _ _ _ = f32_zero
+
+abbrev pub spec_f32_eq : Float → Float → Bool
+spec_f32_eq a b = eq (canonicalize a) (canonicalize b)
+
+abbrev pub spec_values_eq : types-Value → types-Value → Bool
+spec_values_eq (types-Value.Float a) (types-Value.Float b) = spec_f32_eq a b
+spec_values_eq (types-Value.Vec2 ax ay) (types-Value.Vec2 bx by) =
+  spec_f32_eq ax bx && spec_f32_eq ay by
+spec_values_eq (types-Value.Vec3 ax ay az) (types-Value.Vec3 bx by bz) =
+  spec_f32_eq ax bx && spec_f32_eq ay by && spec_f32_eq az bz
+spec_values_eq (types-Value.Vec4 ax ay az aw) (types-Value.Vec4 bx by bz bw) =
+  spec_f32_eq ax bx && spec_f32_eq ay by && spec_f32_eq az bz && spec_f32_eq aw bw
+spec_values_eq (types-Value.Bool a) (types-Value.Bool b) = bool_eq a b
+spec_values_eq _ _ = false
+
+abbrev pub spec_eval_arith_vals : types-BinaryOp → types-Value → types-Value → types-Value
+spec_eval_arith_vals op (types-Value.Float a) (types-Value.Float b) =
+  types-Value.Float (spec_apply_arith op a b)
+spec_eval_arith_vals op (types-Value.Vec2 ax ay) (types-Value.Vec2 bx by) =
+  types-Value.Vec2 (spec_apply_arith op ax bx) (spec_apply_arith op ay by)
+spec_eval_arith_vals op (types-Value.Vec2 ax ay) (types-Value.Float s) =
+  types-Value.Vec2 (spec_apply_arith op ax s) (spec_apply_arith op ay s)
+spec_eval_arith_vals op (types-Value.Float s) (types-Value.Vec2 bx by) =
+  types-Value.Vec2 (spec_apply_arith op s bx) (spec_apply_arith op s by)
+spec_eval_arith_vals op (types-Value.Vec3 ax ay az) (types-Value.Vec3 bx by bz) =
+  types-Value.Vec3 (spec_apply_arith op ax bx) (spec_apply_arith op ay by) (spec_apply_arith op az bz)
+spec_eval_arith_vals op (types-Value.Vec3 ax ay az) (types-Value.Float s) =
+  types-Value.Vec3 (spec_apply_arith op ax s) (spec_apply_arith op ay s) (spec_apply_arith op az s)
+spec_eval_arith_vals op (types-Value.Float s) (types-Value.Vec3 bx by bz) =
+  types-Value.Vec3 (spec_apply_arith op s bx) (spec_apply_arith op s by) (spec_apply_arith op s bz)
+spec_eval_arith_vals op (types-Value.Vec4 ax ay az aw) (types-Value.Vec4 bx by bz bw) =
+  types-Value.Vec4 (spec_apply_arith op ax bx) (spec_apply_arith op ay by) (spec_apply_arith op az bz) (spec_apply_arith op aw bw)
+spec_eval_arith_vals op (types-Value.Vec4 ax ay az aw) (types-Value.Float s) =
+  types-Value.Vec4 (spec_apply_arith op ax s) (spec_apply_arith op ay s) (spec_apply_arith op az s) (spec_apply_arith op aw s)
+spec_eval_arith_vals op (types-Value.Float s) (types-Value.Vec4 bx by bz bw) =
+  types-Value.Vec4 (spec_apply_arith op s bx) (spec_apply_arith op s by) (spec_apply_arith op s bz) (spec_apply_arith op s bw)
+spec_eval_arith_vals _ _ _ = types-Value.Float f32_zero
+
+abbrev pub spec_eval_binary : types-BinaryOp → types-Value → types-Value → types-Value
+spec_eval_binary types-BinaryOp.Add l r = spec_eval_arith_vals types-BinaryOp.Add l r
+spec_eval_binary types-BinaryOp.Sub l r = spec_eval_arith_vals types-BinaryOp.Sub l r
+spec_eval_binary types-BinaryOp.Mul l r = spec_eval_arith_vals types-BinaryOp.Mul l r
+spec_eval_binary types-BinaryOp.Div l r = spec_eval_arith_vals types-BinaryOp.Div l r
+spec_eval_binary types-BinaryOp.Lt l r =
+  types-Value.Bool (lt (canonicalize (spec_as_f32 l)) (canonicalize (spec_as_f32 r)))
+spec_eval_binary types-BinaryOp.Le l r =
+  types-Value.Bool (le (canonicalize (spec_as_f32 l)) (canonicalize (spec_as_f32 r)))
+spec_eval_binary types-BinaryOp.Gt l r =
+  types-Value.Bool (lt (canonicalize (spec_as_f32 r)) (canonicalize (spec_as_f32 l)))
+spec_eval_binary types-BinaryOp.Ge l r =
+  types-Value.Bool (le (canonicalize (spec_as_f32 r)) (canonicalize (spec_as_f32 l)))
+spec_eval_binary types-BinaryOp.Eq l r = types-Value.Bool (spec_values_eq l r)
+spec_eval_binary types-BinaryOp.Ne l r = types-Value.Bool (not (spec_values_eq l r))
+spec_eval_binary types-BinaryOp.And l r = types-Value.Bool (spec_as_bool l && spec_as_bool r)
+spec_eval_binary types-BinaryOp.Or l r = types-Value.Bool (spec_as_bool l || spec_as_bool r)
+
+abbrev pub spec_eval_swizzle : types-Value → types-Comp → types-Value
+spec_eval_swizzle (types-Value.Vec2 x _) types-Comp.X = types-Value.Float x
+spec_eval_swizzle (types-Value.Vec2 _ y) types-Comp.Y = types-Value.Float y
+spec_eval_swizzle (types-Value.Vec3 x _ _) types-Comp.X = types-Value.Float x
+spec_eval_swizzle (types-Value.Vec3 _ y _) types-Comp.Y = types-Value.Float y
+spec_eval_swizzle (types-Value.Vec3 _ _ z) types-Comp.Z = types-Value.Float z
+spec_eval_swizzle (types-Value.Vec4 x _ _ _) types-Comp.X = types-Value.Float x
+spec_eval_swizzle (types-Value.Vec4 _ y _ _) types-Comp.Y = types-Value.Float y
+spec_eval_swizzle (types-Value.Vec4 _ _ z _) types-Comp.Z = types-Value.Float z
+spec_eval_swizzle (types-Value.Vec4 _ _ _ w) types-Comp.W = types-Value.Float w
+spec_eval_swizzle _ _ = types-Value.Float f32_zero
+
+abbrev pub spec_eval_builtin1 : types-Builtin1 → types-Value → types-Value
+spec_eval_builtin1 types-Builtin1.Vec3Splat a =
+  let x = spec_as_f32 a in
+  types-Value.Vec3 x x x
+spec_eval_builtin1 types-Builtin1.Vec4Splat a =
+  let x = spec_as_f32 a in
+  types-Value.Vec4 x x x x
+spec_eval_builtin1 types-Builtin1.Length a =
+  let v = spec_as_vec3 a in
+  types-Value.Float (spec_vec3_length v.0 v.1 v.2)
+spec_eval_builtin1 types-Builtin1.Normalize a =
+  let v = spec_as_vec3 a in
+  let n = spec_safe_normalize v.0 v.1 v.2 in
+  types-Value.Vec3 n.0 n.1 n.2
+spec_eval_builtin1 types-Builtin1.AbsF32 a =
+  types-Value.Float (spec_f32_abs (spec_as_f32 a))
+spec_eval_builtin1 types-Builtin1.AbsVec3 a =
+  let v = spec_as_vec3 a in
+  types-Value.Vec3 (spec_f32_abs v.0) (spec_f32_abs v.1) (spec_f32_abs v.2)
+spec_eval_builtin1 types-Builtin1.Floor a =
+  types-Value.Float (spec_safe_floor (spec_as_f32 a))
+
+abbrev pub spec_eval_builtin2 : types-Builtin2 → types-Value → types-Value → types-Value
+spec_eval_builtin2 types-Builtin2.Vec2 a b =
+  types-Value.Vec2 (spec_as_f32 a) (spec_as_f32 b)
+spec_eval_builtin2 types-Builtin2.Dot a b =
+  let va = spec_as_vec3 a in
+  let vb = spec_as_vec3 b in
+  types-Value.Float
+    (spec_f32_add
+      (spec_f32_add (spec_f32_mul va.0 vb.0) (spec_f32_mul va.1 vb.1))
+      (spec_f32_mul va.2 vb.2))
+spec_eval_builtin2 types-Builtin2.Cross a b =
+  let va = spec_as_vec3 a in
+  let vb = spec_as_vec3 b in
+  types-Value.Vec3
+    (spec_f32_sub (spec_f32_mul va.1 vb.2) (spec_f32_mul va.2 vb.1))
+    (spec_f32_sub (spec_f32_mul va.2 vb.0) (spec_f32_mul va.0 vb.2))
+    (spec_f32_sub (spec_f32_mul va.0 vb.1) (spec_f32_mul va.1 vb.0))
+spec_eval_builtin2 types-Builtin2.MinF32 a b =
+  types-Value.Float (spec_f32_min (spec_as_f32 a) (spec_as_f32 b))
+spec_eval_builtin2 types-Builtin2.MinVec3 a b =
+  let va = spec_as_vec3 a in
+  let vb = spec_as_vec3 b in
+  types-Value.Vec3 (spec_f32_min va.0 vb.0) (spec_f32_min va.1 vb.1) (spec_f32_min va.2 vb.2)
+spec_eval_builtin2 types-Builtin2.MaxF32 a b =
+  types-Value.Float (spec_f32_max (spec_as_f32 a) (spec_as_f32 b))
+spec_eval_builtin2 types-Builtin2.MaxVec3 a b =
+  let va = spec_as_vec3 a in
+  let vb = spec_as_vec3 b in
+  types-Value.Vec3 (spec_f32_max va.0 vb.0) (spec_f32_max va.1 vb.1) (spec_f32_max va.2 vb.2)
+spec_eval_builtin2 types-Builtin2.Pow a b =
+  types-Value.Float (spec_safe_pow (spec_as_f32 a) (spec_as_f32 b))
+spec_eval_builtin2 types-Builtin2.Wireframe a b =
+  let va = spec_as_vec3 a in
+  types-Value.Float (spec_wireframe va.0 va.1 va.2 (spec_as_f32 b))
+
+abbrev pub spec_eval_builtin3 : types-Builtin3 → types-Value → types-Value → types-Value → types-Value
+spec_eval_builtin3 types-Builtin3.Vec3 a b c =
+  types-Value.Vec3 (spec_as_f32 a) (spec_as_f32 b) (spec_as_f32 c)
+spec_eval_builtin3 types-Builtin3.ClampF32 a b c =
+  types-Value.Float (spec_f32_clamp (spec_as_f32 a) (spec_as_f32 b) (spec_as_f32 c))
+spec_eval_builtin3 types-Builtin3.ClampVec3 a b c =
+  let va = spec_as_vec3 a in
+  let lo = spec_as_f32 b in
+  let hi = spec_as_f32 c in
+  types-Value.Vec3 (spec_f32_clamp va.0 lo hi) (spec_f32_clamp va.1 lo hi) (spec_f32_clamp va.2 lo hi)
+spec_eval_builtin3 types-Builtin3.MixF32 a b c =
+  types-Value.Float (spec_f32_mix (spec_as_f32 a) (spec_as_f32 b) (spec_as_f32 c))
+spec_eval_builtin3 types-Builtin3.MixVec3 a b c =
+  let va = spec_as_vec3 a in
+  let vb = spec_as_vec3 b in
+  let t = spec_as_f32 c in
+  types-Value.Vec3 (spec_f32_mix va.0 vb.0 t) (spec_f32_mix va.1 vb.1 t) (spec_f32_mix va.2 vb.2 t)
+spec_eval_builtin3 types-Builtin3.Smoothstep a b c =
+  types-Value.Float (spec_smoothstep (spec_as_f32 a) (spec_as_f32 b) (spec_as_f32 c))
+
+abbrev pub spec_eval_builtin4 : types-Builtin4 → types-Value → types-Value → types-Value → types-Value → types-Value
+spec_eval_builtin4 types-Builtin4.Vec4 a b c d =
+  types-Value.Vec4 (spec_as_f32 a) (spec_as_f32 b) (spec_as_f32 c) (spec_as_f32 d)

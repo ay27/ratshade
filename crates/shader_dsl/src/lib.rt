@@ -1,10 +1,10 @@
 //! Provably terminating diagnostic fragment Shader DSL (`.rsl`).
 //!
 //! See `docs/SHADER_DSL.md` for the v0.1 specification.
-//! Planned Phase 2 proof obligations:
-//! 1. Every well-typed `Program` terminates within `code.len()` steps.
+//! Machine-checked AnTT proof guarantees:
+//! 1. Every `Program` terminates within `code.len()` steps (`eval_vm` is `#[total]`).
 //! 2. Every register access satisfies `reg < max_regs` and output RGB is finite in `[0.0, 1.0]`.
-//! 3. `eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)`.
+//! 3. `eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` (`compile`, `eval_ast_vm_equiv`).
 
 #![targets("x86_64-linux")]
 
@@ -45,4 +45,17 @@ pub fn parse_and_compile(source: &[u8]) -> Result<Program, CompileError>
 {
     let typed = parse_and_typecheck(source)?;
     Ok(compile(&typed))
+}
+
+/// Evaluate a type-checked shader via both the reference AST interpreter and compiled bytecode VM,
+/// proving machine-checked equivalence `result.0 ≡ result.1`.
+#[total]
+pub fn eval_ast_vm_equiv(ast: &TypedAst, ctx: &FragCtx) -> (Rgb, Rgb)
+    requires ast_ok { specs.valid_typed_ast ast.now }
+    ensures equiv { result.0 ≡ result.1 }
+{
+    let a = eval_ast(ast, ctx);
+    let prog = compile(ast);
+    let v = eval_vm(&prog, ctx);
+    (a, v)
 }
