@@ -1,3 +1,9 @@
-// World/shading normal RGB diagnostic shader (v0.1 .rsl)
-let n = normalize(normal);
+// World/view-space shading normal RGB diagnostic shader (v0.2 .rsl)
+param view_space: bool = false;
+
+let n = if view_space {
+    normalize(view_normal)
+} else {
+    normalize(normal)
+};
 clamp(n * 0.5 + 0.5, 0.0, 1.0)

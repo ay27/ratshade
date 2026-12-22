@@ -41,6 +41,8 @@ from Rattle.shader_dsl.crate.needs use
     typecheck-impl-Checker-a-check_node-loop-lets-init-goal,
     typecheck-impl-Checker-a-check_node-loop-lets-preserved-goal,
     typecheck-impl-Checker-a-check_node-loop-node_id-preserved-goal,
+    typecheck-impl-Checker-a-check_program_with_params-loop-i-preserved-goal,
+    typecheck-impl-Checker-a-check_program_with_params-loop-param_lets-preserved-goal,
     typecheck-impl-Checker-a-check_node-returns-in-Err-2-clause-scope_ok-goal,
     typecheck-impl-Checker-a-check_node-returns-in-Err-3-clause-scope_ok-goal,
     typecheck-impl-Checker-a-check_node-returns-in-Err-clause-scope_ok-goal,
@@ -408,5 +410,47 @@ typecheck-impl-Checker-a-check_node-loop-lets-preserved known =
         valid_lets-take known.loop-lets.self.max_locals (length known.loop-lets.self.nodes) (length known.loop-lets.lets - 1) known.loop-lets.lets known.loop-lets.invariant.7 i l hg2 in
       ( grind (known.push_typed-body_id.ensures.max_same, h1.0)
       , omega (h1.1, known.push_typed-body_id.ensures.nodes_grow)
+      )
+  )
+
+pub typecheck-impl-Checker-a-check_program_with_params-loop-i-preserved {𝓁} : typecheck-impl-Checker-a-check_program_with_params-loop-i-preserved-goal {𝓁}
+typecheck-impl-Checker-a-check_program_with_params-loop-i-preserved known =
+  let hnodes_same : known.borrow-push_local.new.nodes ≡ known.borrow-check_param_init.new.nodes =
+    known.push_local-slot.ensures.nodes_same in
+  let hnodes_grow : length known.loop-i.self.nodes ≤ length known.borrow-push_local.new.nodes =
+    grind (known.check_param_init-init_id.ensures.nodes_grow, hnodes_same) in
+  ( known.push_local-slot.ensures.locals_ok known.check_param_init-init_id.ensures.locals_ok
+  , known.push_local-slot.ensures.scope_ok
+  , λ i n hget.
+      valid_typed_kind-mono known.borrow-check_param_init.new.max_locals known.borrow-push_local.new.max_locals i n.kind
+        known.push_local-slot.ensures.max_grows
+        (known.check_param_init-init_id.ensures.nodes_ok i n (grind (hnodes_same, hget)))
+  , λ i x hget.
+      valid_lets-push known.borrow-push_local.new.max_locals (length known.borrow-push_local.new.nodes) known.loop-i.param_lets
+        (record { slot = known.in_ok-slot.field-0; init = known.in_ok-init_id.field-0 })
+        (λ j y hg.
+          let h1 : (y.slot < known.loop-i.self.max_locals) × (y.init < length known.loop-i.self.nodes) =
+            known.loop-i.invariant.3 j y hg in
+          ( omega (h1.0, known.check_param_init-init_id.ensures.max_grows, known.push_local-slot.ensures.max_grows)
+          , omega (h1.1, hnodes_grow)
+          ))
+        ( known.push_local-slot.ensures.slot_ok known.in_ok-slot.field-0 known.in_ok-slot.is
+        , grind (hnodes_same, known.check_param_init-init_id.ensures.id_lt known.in_ok-init_id.field-0 known.in_ok-init_id.is)
+        )
+        i x (grind (known.push.ensures.value, hget))
+  )
+
+pub typecheck-impl-Checker-a-check_program_with_params-loop-param_lets-preserved {𝓁} : typecheck-impl-Checker-a-check_program_with_params-loop-param_lets-preserved-goal {𝓁}
+typecheck-impl-Checker-a-check_program_with_params-loop-param_lets-preserved known =
+  ( grind (known.loop-param_lets.invariant.0, known.push_typed-root.ensures.max_same)
+  , known.push_typed-root.ensures.id_lt known.in_ok-root-2.field-0 known.in_ok-root-2.is
+  , known.push_typed-root.ensures.nodes_ok
+  , λ i l hg.
+      let hg2 : get_elem? (take (length known.loop-param_lets.param_lets - 1) known.loop-param_lets.param_lets) i ≡ Some l =
+        grind (known.pop.ensures.rest, hg) in
+      let h1 : (l.slot < known.loop-param_lets.self.max_locals) × (l.init < length known.loop-param_lets.self.nodes) =
+        valid_lets-take known.loop-param_lets.self.max_locals (length known.loop-param_lets.self.nodes) (length known.loop-param_lets.param_lets - 1) known.loop-param_lets.param_lets known.loop-param_lets.invariant.3 i l hg2 in
+      ( grind (known.push_typed-root.ensures.max_same, h1.0)
+      , omega (h1.1, known.push_typed-root.ensures.nodes_grow)
       )
   )

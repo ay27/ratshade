@@ -1,7 +1,10 @@
-// Unlit baseColor albedo inspection shader in sRGB space (v0.1 .rsl)
-let c = clamp(albedo, 0.0, 1.0);
+// Unlit baseColor albedo inspection shader in sRGB space (v0.2 .rsl)
+param exposure: f32 = 1.0;
+param gamma: f32 = 0.454545;
+
+let c = clamp(albedo * exposure, 0.0, 1.0);
 vec3(
-    pow(c.x, 0.454545),
-    pow(c.y, 0.454545),
-    pow(c.z, 0.454545)
+    pow(c.x, gamma),
+    pow(c.y, gamma),
+    pow(c.z, gamma)
 )

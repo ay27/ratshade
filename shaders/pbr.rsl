@@ -1,4 +1,10 @@
-// Cook-Torrance GGX PBR shader with camera-relative studio lighting & ACES tone mapping (v0.1 .rsl)
+// Cook-Torrance GGX PBR shader with camera-relative studio lighting & ACES tone mapping (v0.2 .rsl)
+param key_dir: vec3 = vec3(0.55, 0.72, 0.58);
+param fill_dir: vec3 = vec3(-0.72, 0.25, 0.52);
+param rim_dir: vec3 = vec3(-0.22, 0.55, -0.80);
+param ambient: f32 = 1.0;
+param exposure: f32 = 1.0;
+
 let pi = 3.14159265;
 let n = normalize(view_normal);
 let v = vec3(0.0, 0.0, 1.0);
@@ -15,7 +21,7 @@ let g_v = ndv / (ndv * (1.0 - k_dir) + k_dir);
 let f0 = mix(vec3(0.04), base_color, met);
 
 // Key light (warm studio softbox)
-let l1 = normalize(vec3(0.55, 0.72, 0.58));
+let l1 = normalize(key_dir);
 let h1 = normalize(l1 + v);
 let ndl1 = clamp(dot(n, l1), 0.0, 1.0);
 let ndh1 = clamp(dot(n, h1), 0.0, 1.0);
@@ -29,7 +35,7 @@ let diff1 = (vec3(1.0) - f1) * (1.0 - met) * base_color / pi;
 let lo1 = (diff1 + spec1) * vec3(2.40, 2.34, 2.24) * ndl1;
 
 // Fill light (cool softbox)
-let l2 = normalize(vec3(-0.72, 0.25, 0.52));
+let l2 = normalize(fill_dir);
 let h2 = normalize(l2 + v);
 let ndl2 = clamp(dot(n, l2), 0.0, 1.0);
 let ndh2 = clamp(dot(n, h2), 0.0, 1.0);
@@ -43,7 +49,7 @@ let diff2 = (vec3(1.0) - f2) * (1.0 - met) * base_color / pi;
 let lo2 = (diff2 + spec2) * vec3(0.78, 0.88, 1.05) * ndl2;
 
 // Rim light (back accent)
-let l3 = normalize(vec3(-0.22, 0.55, -0.80));
+let l3 = normalize(rim_dir);
 let h3 = normalize(l3 + v);
 let ndl3 = clamp(dot(n, l3), 0.0, 1.0);
 let ndh3 = clamp(dot(n, h3), 0.0, 1.0);
@@ -69,10 +75,10 @@ let env_spec = env_base
     + vec3(0.18, 0.20, 0.24) * horizon * (1.0 - rough * 0.5);
 let env_diff = mix(vec3(0.12, 0.13, 0.15), vec3(0.42, 0.45, 0.50), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
 let f_env = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
-let ambient = ((vec3(1.0) - f_env) * (1.0 - met) * base_color * env_diff + f_env * env_spec) * ao_val;
+let ibl = ((vec3(1.0) - f_env) * (1.0 - met) * base_color * env_diff + f_env * env_spec) * ao_val * ambient;
 
 // Combine and ACES Filmic tone map -> sRGB gamma
-let hdr = max(ambient + lo1 + lo2 + lo3 + emissive, vec3(0.0));
+let hdr = max((ibl + lo1 + lo2 + lo3 + emissive) * exposure, vec3(0.0));
 let tr = (hdr.x * (2.51 * hdr.x + 0.03)) / (hdr.x * (2.43 * hdr.x + 0.59) + 0.14);
 let tg = (hdr.y * (2.51 * hdr.y + 0.03)) / (hdr.y * (2.43 * hdr.y + 0.59) + 0.14);
 let tb = (hdr.z * (2.51 * hdr.z + 0.03)) / (hdr.z * (2.43 * hdr.z + 0.59) + 0.14);

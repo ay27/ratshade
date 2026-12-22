@@ -1,10 +1,15 @@
-// Clay shading with anti-aliased barycentric wireframe overlay (v0.1 .rsl)
-let key_dir = normalize(vec3(0.55, 0.78, 0.45));
+// Clay shading with anti-aliased barycentric wireframe overlay (v0.2 .rsl)
+param key_dir: vec3 = vec3(0.55, 0.78, 0.45);
+param wire_width: f32 = 1.25;
+param wire_color: vec3 = vec3(0.08, 0.11, 0.16);
+param wire_opacity: f32 = 0.78;
+param exposure: f32 = 1.0;
+
+let key_n = normalize(key_dir);
 let n = normalize(view_normal);
-let ndl = clamp(dot(n, key_dir), 0.0, 1.0);
+let ndl = clamp(dot(n, key_n), 0.0, 1.0);
 
-let clay = vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl);
-let edge = wireframe(bary, 1.25);
-let line_color = vec3(0.08, 0.11, 0.16);
+let clay = clamp(vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl) * exposure, 0.0, 1.0);
+let edge = wireframe(bary, wire_width);
 
-mix(clay, line_color, edge * 0.78)
+clamp(mix(clay, wire_color, clamp(edge * wire_opacity, 0.0, 1.0)), 0.0, 1.0)

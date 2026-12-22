@@ -1,7 +1,10 @@
-// Procedural UV checkerboard with out-of-[0,1] range highlight (v0.1 .rsl)
+// Procedural UV checkerboard with out-of-[0,1] range highlight (v0.2 .rsl)
+param tiles: f32 = 16.0;
+param key_dir: vec3 = vec3(0.45, 0.70, 0.55);
+param highlight_oob: bool = true;
+
 let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
 
-let tiles = 16.0;
 let cx = floor(uv.x * tiles);
 let cy = floor(uv.y * tiles);
 let sum = cx + cy;
@@ -13,11 +16,11 @@ let checker = if is_even {
     vec3(0.20, 0.22, 0.26)
 };
 
-let key_dir = normalize(vec3(0.45, 0.70, 0.55));
-let ndl = clamp(dot(normalize(view_normal), key_dir), 0.0, 1.0);
+let key_n = normalize(key_dir);
+let ndl = clamp(dot(normalize(view_normal), key_n), 0.0, 1.0);
 let lit = checker * (0.40 + 0.60 * ndl);
 
-if out_of_range {
+if highlight_oob && out_of_range {
     mix(lit, vec3(0.95, 0.48, 0.10), 0.55)
 } else {
     lit

@@ -195,6 +195,21 @@ pub enum CompileError {
     LexError,
     ParseError,
     TypeError,
+    ParamError,
+}
+
+/// Declared shader uniform metadata returned by `list_params` / `inspect_params`.
+#[derive(Drop)]
+pub struct ParamSpec {
+    pub name: String,
+    pub ty: Ty,
+}
+
+/// Concrete override value bound to a declared shader `param` during specialization.
+#[derive(Drop)]
+pub struct ParamBinding {
+    pub name: String,
+    pub value: Value,
 }
 
 /// Look up a `FragCtx` input by identifier bytes.

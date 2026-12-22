@@ -1,13 +1,20 @@
-//! Unit tests for `shader_dsl` covering all 8 `.rsl` presets, bytecode invariants,
-//! `eval_ast == eval_vm` bit-for-bit equivalence, safe float behavior, and error rejection.
+//! Unit tests for `shader_dsl` covering all 8 `.rsl` v0.2 presets (plus v0.1 backwards
+//! compatibility and default-render equivalence), `param` uniforms, overrides, bytecode
+//! invariants, `eval_ast == eval_vm` bit-for-bit equivalence, safe float behavior, and error rejection.
 
 use crate::bytecode::{Instr, Program, compile};
 use crate::eval_ast::eval_ast;
 use crate::eval_vm::eval_vm;
-use crate::types::{CompileError, FragCtx, Rgb, safe_div, safe_pow, safe_sqrt, sanitize_rgb, smoothstep};
-use crate::{eval_ast_vm_equiv, parse_and_compile, parse_and_typecheck};
+use crate::types::{
+    CompileError, FragCtx, ParamBinding, Rgb, Ty, Value, bytes_eq, safe_div, safe_pow, safe_sqrt,
+    sanitize_rgb, smoothstep,
+};
+use crate::{
+    eval_ast_vm_equiv, inspect_params, list_params, parse, parse_and_compile,
+    parse_and_compile_with_params, parse_and_typecheck_with_params, typecheck_with_params,
+};
 
-const CLAY_RSL: &[u8] = b"\
+const CLAY_V01_RSL: &[u8] = b"\
 // Studio three-point clay diagnostic shader (v0.1 .rsl)
 let key_dir = normalize(vec3(0.55, 0.78, 0.45));
 let fill_dir = normalize(vec3(-0.70, 0.25, 0.55));
@@ -25,7 +32,7 @@ let base = vec3(0.76, 0.77, 0.79);
 let shaded = base * (0.18 + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;
 clamp(shaded, 0.0, 1.0)\n";
 
-const WIREFRAME_RSL: &[u8] = b"\
+const WIREFRAME_V01_RSL: &[u8] = b"\
 // Clay shading with anti-aliased barycentric wireframe overlay (v0.1 .rsl)
 let key_dir = normalize(vec3(0.55, 0.78, 0.45));
 let n = normalize(view_normal);
@@ -37,7 +44,7 @@ let line_color = vec3(0.08, 0.11, 0.16);
 
 mix(clay, line_color, edge * 0.78)\n";
 
-const BACKFACE_RSL: &[u8] = b"\
+const BACKFACE_V01_RSL: &[u8] = b"\
 // Winding / backface orientation diagnostic shader (v0.1 .rsl)
 let key_dir = normalize(vec3(0.50, 0.75, 0.60));
 let n = normalize(view_face_normal);
@@ -52,12 +59,12 @@ let tone = if front_facing {
 
 mix(tone, vec3(0.05, 0.06, 0.08), edge * 0.35)\n";
 
-const NORMAL_RSL: &[u8] = b"\
+const NORMAL_V01_RSL: &[u8] = b"\
 // World/shading normal RGB diagnostic shader (v0.1 .rsl)
 let n = normalize(normal);
 clamp(n * 0.5 + 0.5, 0.0, 1.0)\n";
 
-const UV_CHECKER_RSL: &[u8] = b"\
+const UV_CHECKER_V01_RSL: &[u8] = b"\
 // Procedural UV checkerboard with out-of-[0,1] range highlight (v0.1 .rsl)
 let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
 
@@ -83,14 +90,14 @@ if out_of_range {
     lit
 }\n";
 
-const DEPTH_RSL: &[u8] = b"\
+const DEPTH_V01_RSL: &[u8] = b"\
 // Normalized linear depth diagnostic shader (near bright, far dark) (v0.1 .rsl)
 let d = clamp(1.0 - depth, 0.0, 1.0);
 let edge = wireframe(bary, 0.75);
 let base = vec3(d, d, d);
 mix(base, vec3(0.10, 0.35, 0.65), edge * 0.20)\n";
 
-const PBR_RSL: &[u8] = b"\
+const PBR_V01_RSL: &[u8] = b"\
 // Cook-Torrance GGX PBR shader with camera-relative studio lighting & ACES tone mapping (v0.1 .rsl)
 let pi = 3.14159265;
 let n = normalize(view_normal);
@@ -175,13 +182,232 @@ vec3(
     pow(clamp(tb, 0.0, 1.0), 0.454545)
 )\n";
 
-const ALBEDO_RSL: &[u8] = b"\
+const ALBEDO_V01_RSL: &[u8] = b"\
 // Unlit baseColor albedo inspection shader in sRGB space (v0.1 .rsl)
 let c = clamp(albedo, 0.0, 1.0);
 vec3(
     pow(c.x, 0.454545),
     pow(c.y, 0.454545),
     pow(c.z, 0.454545)
+)\n";
+
+const CLAY_RSL: &[u8] = b"\
+// Studio three-point clay diagnostic shader (v0.2 .rsl)
+param key_dir: vec3 = vec3(0.55, 0.78, 0.45);
+param fill_dir: vec3 = vec3(-0.70, 0.25, 0.55);
+param rim_dir: vec3 = vec3(-0.20, 0.45, -0.85);
+param base_color: vec3 = vec3(0.76, 0.77, 0.79);
+param ambient: f32 = 0.18;
+param exposure: f32 = 1.0;
+
+let key_n = normalize(key_dir);
+let fill_n = normalize(fill_dir);
+let rim_n = normalize(rim_dir);
+
+let n = normalize(view_normal);
+let wn = normalize(normal);
+let v = normalize(view_dir);
+
+let key = clamp(dot(n, key_n), 0.0, 1.0);
+let fill = clamp(dot(n, fill_n), 0.0, 1.0);
+let rim = pow(clamp(1.0 - abs(dot(wn, v)), 0.0, 1.0), 3.0) * clamp(dot(n, rim_n) * 0.5 + 0.5, 0.0, 1.0);
+
+let shaded = base_color * (ambient + 0.78 * key + 0.24 * fill) + vec3(0.28, 0.30, 0.34) * rim;
+clamp(shaded * exposure, 0.0, 1.0)\n";
+
+const WIREFRAME_RSL: &[u8] = b"\
+// Clay shading with anti-aliased barycentric wireframe overlay (v0.2 .rsl)
+param key_dir: vec3 = vec3(0.55, 0.78, 0.45);
+param wire_width: f32 = 1.25;
+param wire_color: vec3 = vec3(0.08, 0.11, 0.16);
+param wire_opacity: f32 = 0.78;
+param exposure: f32 = 1.0;
+
+let key_n = normalize(key_dir);
+let n = normalize(view_normal);
+let ndl = clamp(dot(n, key_n), 0.0, 1.0);
+
+let clay = clamp(vec3(0.80, 0.81, 0.83) * (0.28 + 0.68 * ndl) * exposure, 0.0, 1.0);
+let edge = wireframe(bary, wire_width);
+
+clamp(mix(clay, wire_color, clamp(edge * wire_opacity, 0.0, 1.0)), 0.0, 1.0)\n";
+
+const BACKFACE_RSL: &[u8] = b"\
+// Winding / backface orientation diagnostic shader (v0.2 .rsl)
+param key_dir: vec3 = vec3(0.50, 0.75, 0.60);
+param wire_width: f32 = 0.9;
+param front_color: vec3 = vec3(0.24, 0.56, 0.86);
+param back_color: vec3 = vec3(0.92, 0.18, 0.16);
+
+let key_n = normalize(key_dir);
+let n = normalize(view_face_normal);
+let ndl = clamp(abs(dot(n, key_n)), 0.0, 1.0);
+let edge = wireframe(bary, wire_width);
+
+let tone = if front_facing {
+    front_color * (0.35 + 0.65 * ndl)
+} else {
+    back_color * (0.45 + 0.55 * ndl)
+};
+
+mix(tone, vec3(0.05, 0.06, 0.08), edge * 0.35)\n";
+
+const NORMAL_RSL: &[u8] = b"\
+// World/view-space shading normal RGB diagnostic shader (v0.2 .rsl)
+param view_space: bool = false;
+
+let n = if view_space {
+    normalize(view_normal)
+} else {
+    normalize(normal)
+};
+clamp(n * 0.5 + 0.5, 0.0, 1.0)\n";
+
+const UV_CHECKER_RSL: &[u8] = b"\
+// Procedural UV checkerboard with out-of-[0,1] range highlight (v0.2 .rsl)
+param tiles: f32 = 16.0;
+param key_dir: vec3 = vec3(0.45, 0.70, 0.55);
+param highlight_oob: bool = true;
+
+let out_of_range = uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0;
+
+let cx = floor(uv.x * tiles);
+let cy = floor(uv.y * tiles);
+let sum = cx + cy;
+let is_even = (sum - floor(sum * 0.5) * 2.0) < 0.5;
+
+let checker = if is_even {
+    vec3(0.86, 0.86, 0.88)
+} else {
+    vec3(0.20, 0.22, 0.26)
+};
+
+let key_n = normalize(key_dir);
+let ndl = clamp(dot(normalize(view_normal), key_n), 0.0, 1.0);
+let lit = checker * (0.40 + 0.60 * ndl);
+
+if highlight_oob && out_of_range {
+    mix(lit, vec3(0.95, 0.48, 0.10), 0.55)
+} else {
+    lit
+}\n";
+
+const DEPTH_RSL: &[u8] = b"\
+// Normalized linear depth diagnostic shader (near bright, far dark) (v0.2 .rsl)
+param wire_width: f32 = 0.75;
+param wire_opacity: f32 = 0.20;
+param invert: bool = false;
+
+let d = if invert {
+    clamp(depth, 0.0, 1.0)
+} else {
+    clamp(1.0 - depth, 0.0, 1.0)
+};
+let edge = wireframe(bary, wire_width);
+let base = vec3(d, d, d);
+mix(base, vec3(0.10, 0.35, 0.65), clamp(edge * wire_opacity, 0.0, 1.0))\n";
+
+const PBR_RSL: &[u8] = b"\
+// Cook-Torrance GGX PBR shader with camera-relative studio lighting & ACES tone mapping (v0.2 .rsl)
+param key_dir: vec3 = vec3(0.55, 0.72, 0.58);
+param fill_dir: vec3 = vec3(-0.72, 0.25, 0.52);
+param rim_dir: vec3 = vec3(-0.22, 0.55, -0.80);
+param ambient: f32 = 1.0;
+param exposure: f32 = 1.0;
+
+let pi = 3.14159265;
+let n = normalize(view_normal);
+let v = vec3(0.0, 0.0, 1.0);
+let ndv = max(dot(n, v), 0.001);
+
+let base_color = clamp(albedo, 0.0, 1.0);
+let met = clamp(metallic, 0.0, 1.0);
+let rough = clamp(roughness, 0.045, 1.0);
+let ao_val = clamp(ao, 0.0, 1.0);
+let a = rough * rough;
+let a2 = a * a;
+let k_dir = ((rough + 1.0) * (rough + 1.0)) * 0.125;
+let g_v = ndv / (ndv * (1.0 - k_dir) + k_dir);
+let f0 = mix(vec3(0.04), base_color, met);
+
+// Key light (warm studio softbox)
+let l1 = normalize(key_dir);
+let h1 = normalize(l1 + v);
+let ndl1 = clamp(dot(n, l1), 0.0, 1.0);
+let ndh1 = clamp(dot(n, h1), 0.0, 1.0);
+let hdv1 = clamp(dot(h1, v), 0.0, 1.0);
+let d1_den = ndh1 * ndh1 * (a2 - 1.0) + 1.0;
+let d1 = a2 / max(pi * d1_den * d1_den, 0.0001);
+let g1 = g_v * (ndl1 / (ndl1 * (1.0 - k_dir) + k_dir));
+let f1 = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv1, 0.0, 1.0), 5.0);
+let spec1 = (f1 * (d1 * g1)) / max(4.0 * ndv * ndl1, 0.001);
+let diff1 = (vec3(1.0) - f1) * (1.0 - met) * base_color / pi;
+let lo1 = (diff1 + spec1) * vec3(2.40, 2.34, 2.24) * ndl1;
+
+// Fill light (cool softbox)
+let l2 = normalize(fill_dir);
+let h2 = normalize(l2 + v);
+let ndl2 = clamp(dot(n, l2), 0.0, 1.0);
+let ndh2 = clamp(dot(n, h2), 0.0, 1.0);
+let hdv2 = clamp(dot(h2, v), 0.0, 1.0);
+let d2_den = ndh2 * ndh2 * (a2 - 1.0) + 1.0;
+let d2 = a2 / max(pi * d2_den * d2_den, 0.0001);
+let g2 = g_v * (ndl2 / (ndl2 * (1.0 - k_dir) + k_dir));
+let f2 = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv2, 0.0, 1.0), 5.0);
+let spec2 = (f2 * (d2 * g2)) / max(4.0 * ndv * ndl2, 0.001);
+let diff2 = (vec3(1.0) - f2) * (1.0 - met) * base_color / pi;
+let lo2 = (diff2 + spec2) * vec3(0.78, 0.88, 1.05) * ndl2;
+
+// Rim light (back accent)
+let l3 = normalize(rim_dir);
+let h3 = normalize(l3 + v);
+let ndl3 = clamp(dot(n, l3), 0.0, 1.0);
+let ndh3 = clamp(dot(n, h3), 0.0, 1.0);
+let hdv3 = clamp(dot(h3, v), 0.0, 1.0);
+let d3_den = ndh3 * ndh3 * (a2 - 1.0) + 1.0;
+let d3 = a2 / max(pi * d3_den * d3_den, 0.0001);
+let g3 = g_v * (ndl3 / (ndl3 * (1.0 - k_dir) + k_dir));
+let f3 = f0 + (vec3(1.0) - f0) * pow(clamp(1.0 - hdv3, 0.0, 1.0), 5.0);
+let spec3 = (f3 * (d3 * g3)) / max(4.0 * ndv * ndl3, 0.001);
+let diff3 = (vec3(1.0) - f3) * (1.0 - met) * base_color / pi;
+let lo3 = (diff3 + spec3) * vec3(0.95, 1.00, 1.12) * ndl3;
+
+// Procedural view-space studio IBL approximation
+let r = n * (2.0 * ndv) - v;
+let sky_t = clamp(r.y * 0.5 + 0.5, 0.0, 1.0);
+let env_base = mix(vec3(0.14, 0.15, 0.17), vec3(0.62, 0.68, 0.78), sky_t);
+let sb1 = pow(clamp(dot(r, l1), 0.0, 1.0), mix(48.0, 2.0, rough));
+let sb2 = pow(clamp(dot(r, l2), 0.0, 1.0), mix(24.0, 1.5, rough));
+let horizon = pow(clamp(1.0 - abs(r.y), 0.0, 1.0), 4.0);
+let env_spec = env_base
+    + vec3(1.15, 1.12, 1.08) * sb1 * (1.0 - rough * 0.75)
+    + vec3(0.35, 0.42, 0.52) * sb2 * (1.0 - rough * 0.65)
+    + vec3(0.18, 0.20, 0.24) * horizon * (1.0 - rough * 0.5);
+let env_diff = mix(vec3(0.12, 0.13, 0.15), vec3(0.42, 0.45, 0.50), clamp(n.y * 0.5 + 0.5, 0.0, 1.0));
+let f_env = f0 + (max(vec3(1.0 - rough), f0) - f0) * pow(clamp(1.0 - ndv, 0.0, 1.0), 5.0);
+let ibl = ((vec3(1.0) - f_env) * (1.0 - met) * base_color * env_diff + f_env * env_spec) * ao_val * ambient;
+
+// Combine and ACES Filmic tone map -> sRGB gamma
+let hdr = max((ibl + lo1 + lo2 + lo3 + emissive) * exposure, vec3(0.0));
+let tr = (hdr.x * (2.51 * hdr.x + 0.03)) / (hdr.x * (2.43 * hdr.x + 0.59) + 0.14);
+let tg = (hdr.y * (2.51 * hdr.y + 0.03)) / (hdr.y * (2.43 * hdr.y + 0.59) + 0.14);
+let tb = (hdr.z * (2.51 * hdr.z + 0.03)) / (hdr.z * (2.43 * hdr.z + 0.59) + 0.14);
+vec3(
+    pow(clamp(tr, 0.0, 1.0), 0.454545),
+    pow(clamp(tg, 0.0, 1.0), 0.454545),
+    pow(clamp(tb, 0.0, 1.0), 0.454545)
+)\n";
+
+const ALBEDO_RSL: &[u8] = b"\
+// Unlit baseColor albedo inspection shader in sRGB space (v0.2 .rsl)
+param exposure: f32 = 1.0;
+param gamma: f32 = 0.454545;
+
+let c = clamp(albedo * exposure, 0.0, 1.0);
+vec3(
+    pow(c.x, gamma),
+    pow(c.y, gamma),
+    pow(c.z, gamma)
 )\n";
 
 fn sample_front_ctx() -> FragCtx {
@@ -313,6 +539,13 @@ fn sample_degenerate_ctx() -> FragCtx {
     }
 }
 
+fn binding(name: &str, value: Value) -> ParamBinding {
+    ParamBinding {
+        name: String::from(name),
+        value,
+    }
+}
+
 fn assert_rgb_clamped(c: Rgb) {
     assert!(c.r.is_finite() && c.r >= 0.0 && c.r <= 1.0);
     assert!(c.g.is_finite() && c.g >= 0.0 && c.g <= 1.0);
@@ -323,6 +556,13 @@ fn assert_rgb_bits_eq(a: Rgb, b: Rgb) {
     assert_eq!(a.r.to_bits(), b.r.to_bits());
     assert_eq!(a.g.to_bits(), b.g.to_bits());
     assert_eq!(a.b.to_bits(), b.b.to_bits());
+}
+
+fn assert_rgb_differs(a: Rgb, b: Rgb) {
+    let same = a.r.to_bits() == b.r.to_bits()
+        && a.g.to_bits() == b.g.to_bits()
+        && a.b.to_bits() == b.b.to_bits();
+    assert!(!same);
 }
 
 fn assert_program_invariants(prog: &Program) {
@@ -363,39 +603,407 @@ fn assert_program_invariants(prog: &Program) {
     assert!(matches!(prog.code[code_len - 1], Instr::Return(_)));
 }
 
-fn verify_shader(src: &[u8]) {
-    let typed = match parse_and_typecheck(src) {
+fn verify_shader_with_params(src: &[u8], overrides: &[ParamBinding]) {
+    let typed = match parse_and_typecheck_with_params(src, overrides) {
         Ok(t) => t,
         Err(_) => panic!("expected shader to compile"),
     };
     let prog = compile(&typed);
     assert_program_invariants(&prog);
 
+    let compiled_direct = match parse_and_compile_with_params(src, overrides) {
+        Ok(p) => p,
+        Err(_) => panic!("expected parse_and_compile_with_params to succeed"),
+    };
+    assert_program_invariants(&compiled_direct);
+
     let ctxs = [sample_front_ctx(), sample_edge_back_ctx(), sample_degenerate_ctx()];
     let mut i: usize = 0;
     while i < ctxs.len() {
         let a = eval_ast(&typed, &ctxs[i]);
         let v = eval_vm(&prog, &ctxs[i]);
+        let vd = eval_vm(&compiled_direct, &ctxs[i]);
         let (ea, ev) = eval_ast_vm_equiv(&typed, &ctxs[i]);
         assert_rgb_clamped(a);
         assert_rgb_clamped(v);
         assert_rgb_bits_eq(a, v);
+        assert_rgb_bits_eq(a, vd);
         assert_rgb_bits_eq(a, ea);
         assert_rgb_bits_eq(ea, ev);
         i += 1;
     }
 }
 
+fn verify_shader(src: &[u8]) {
+    verify_shader_with_params(src, &[]);
+}
+
+fn verify_v02_matches_v01_default(v01_src: &[u8], v02_src: &[u8]) {
+    let p01 = match parse_and_compile(v01_src) {
+        Ok(p) => p,
+        Err(_) => panic!("expected v0.1 shader to compile"),
+    };
+    let p02 = match parse_and_compile(v02_src) {
+        Ok(p) => p,
+        Err(_) => panic!("expected v0.2 shader to compile"),
+    };
+    let ctxs = [sample_front_ctx(), sample_edge_back_ctx(), sample_degenerate_ctx()];
+    let mut i: usize = 0;
+    while i < ctxs.len() {
+        let r01 = eval_vm(&p01, &ctxs[i]);
+        let r02 = eval_vm(&p02, &ctxs[i]);
+        assert_rgb_bits_eq(r01, r02);
+        i += 1;
+    }
+}
+
 #[test]
-fn presets_compile_and_match_ast_vm() {
-    verify_shader(CLAY_RSL);
-    verify_shader(WIREFRAME_RSL);
-    verify_shader(BACKFACE_RSL);
-    verify_shader(NORMAL_RSL);
-    verify_shader(UV_CHECKER_RSL);
-    verify_shader(DEPTH_RSL);
-    verify_shader(PBR_RSL);
-    verify_shader(ALBEDO_RSL);
+fn presets_v02_compile_match_v01_defaults_and_ast_vm() {
+    let v01_all: [&[u8]; 8] = [
+        CLAY_V01_RSL,
+        WIREFRAME_V01_RSL,
+        BACKFACE_V01_RSL,
+        NORMAL_V01_RSL,
+        UV_CHECKER_V01_RSL,
+        DEPTH_V01_RSL,
+        PBR_V01_RSL,
+        ALBEDO_V01_RSL,
+    ];
+    let v02_all: [&[u8]; 8] = [
+        CLAY_RSL,
+        WIREFRAME_RSL,
+        BACKFACE_RSL,
+        NORMAL_RSL,
+        UV_CHECKER_RSL,
+        DEPTH_RSL,
+        PBR_RSL,
+        ALBEDO_RSL,
+    ];
+    let mut i: usize = 0;
+    while i < 8 {
+        verify_shader(v01_all[i]);
+        verify_shader(v02_all[i]);
+        verify_v02_matches_v01_default(v01_all[i], v02_all[i]);
+        let v01_params = match inspect_params(v01_all[i]) {
+            Ok(p) => p,
+            Err(_) => panic!("expected v0.1 inspect_params to succeed"),
+        };
+        assert_eq!(v01_params.len(), 0);
+        i += 1;
+    }
+}
+
+fn must_compile(src: &[u8]) -> Program
+    ensures valid { specs.valid_program result }
+{
+    match parse_and_compile(src) {
+        Ok(p) => p,
+        Err(_) => panic!("expected shader to compile"),
+    }
+}
+
+fn must_compile_with_params(src: &[u8], overrides: &[ParamBinding]) -> Program
+    ensures valid { specs.valid_program result }
+{
+    match parse_and_compile_with_params(src, overrides) {
+        Ok(p) => p,
+        Err(_) => panic!("expected shader with params to compile"),
+    }
+}
+
+fn assert_param(spec: &crate::ParamSpec, expected_name: &[u8], expected_ty: Ty) {
+    assert!(bytes_eq(spec.name.as_str().as_bytes(), expected_name));
+    assert!(spec.ty == expected_ty);
+}
+
+#[test]
+fn preset_param_metadata_and_overrides() {
+    let clay_params = match inspect_params(CLAY_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("clay inspect_params failed"),
+    };
+    assert!(clay_params.len() == 6);
+    assert_param(&clay_params[0], b"key_dir", Ty::Vec3);
+    assert_param(&clay_params[1], b"fill_dir", Ty::Vec3);
+    assert_param(&clay_params[2], b"rim_dir", Ty::Vec3);
+    assert_param(&clay_params[3], b"base_color", Ty::Vec3);
+    assert_param(&clay_params[4], b"ambient", Ty::F32);
+    assert_param(&clay_params[5], b"exposure", Ty::F32);
+
+    let pbr_params = match inspect_params(PBR_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("pbr inspect_params failed"),
+    };
+    assert!(pbr_params.len() == 5);
+    assert_param(&pbr_params[0], b"key_dir", Ty::Vec3);
+    assert_param(&pbr_params[3], b"ambient", Ty::F32);
+    assert_param(&pbr_params[4], b"exposure", Ty::F32);
+
+    let wire_params = match inspect_params(WIREFRAME_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("wireframe inspect_params failed"),
+    };
+    assert!(wire_params.len() == 5);
+    assert_param(&wire_params[1], b"wire_width", Ty::F32);
+    assert_param(&wire_params[2], b"wire_color", Ty::Vec3);
+
+    let back_params = match inspect_params(BACKFACE_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("backface inspect_params failed"),
+    };
+    assert!(back_params.len() == 4);
+
+    let norm_params = match inspect_params(NORMAL_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("normal inspect_params failed"),
+    };
+    assert!(norm_params.len() == 1);
+    assert_param(&norm_params[0], b"view_space", Ty::Bool);
+
+    let uv_params = match inspect_params(UV_CHECKER_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("uv_checker inspect_params failed"),
+    };
+    assert!(uv_params.len() == 3);
+
+    let depth_params = match inspect_params(DEPTH_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("depth inspect_params failed"),
+    };
+    assert!(depth_params.len() == 3);
+
+    let albedo_params = match inspect_params(ALBEDO_RSL) {
+        Ok(p) => p,
+        Err(_) => panic!("albedo inspect_params failed"),
+    };
+    assert!(albedo_params.len() == 2);
+
+    // Override each preset and verify AST==VM equivalence and observable output change.
+    let front = sample_front_ctx();
+    let edge = sample_edge_back_ctx();
+
+    let clay_ovs = [
+        binding("key_dir", Value::Vec3(-0.65, 0.75, 0.55)),
+        binding("exposure", Value::Float(1.25)),
+        binding("ambient", Value::Float(0.35)),
+    ];
+    verify_shader_with_params(CLAY_RSL, &clay_ovs);
+    let clay_def = eval_vm(&must_compile(CLAY_RSL), &front);
+    let clay_mod = eval_vm(&must_compile_with_params(CLAY_RSL, &clay_ovs), &front);
+    assert_rgb_differs(clay_def, clay_mod);
+
+    let pbr_ovs = [
+        binding("key_dir", Value::Vec3(-0.65, 0.75, 0.55)),
+        binding("ambient", Value::Float(0.4)),
+        binding("exposure", Value::Float(1.3)),
+    ];
+    verify_shader_with_params(PBR_RSL, &pbr_ovs);
+    let pbr_def = eval_vm(&must_compile(PBR_RSL), &front);
+    let pbr_mod = eval_vm(&must_compile_with_params(PBR_RSL, &pbr_ovs), &front);
+    assert_rgb_differs(pbr_def, pbr_mod);
+
+    let wire_ovs = [
+        binding("wire_color", Value::Vec3(0.784, 0.157, 0.157)),
+        binding("wire_width", Value::Float(1.8)),
+        binding("wire_opacity", Value::Float(0.95)),
+    ];
+    verify_shader_with_params(WIREFRAME_RSL, &wire_ovs);
+    let wire_def = eval_vm(&must_compile(WIREFRAME_RSL), &edge);
+    let wire_mod = eval_vm(&must_compile_with_params(WIREFRAME_RSL, &wire_ovs), &edge);
+    assert_rgb_differs(wire_def, wire_mod);
+
+    let back_ovs = [
+        binding("front_color", Value::Vec3(0.1, 0.8, 0.2)),
+        binding("back_color", Value::Vec3(0.9, 0.8, 0.1)),
+    ];
+    verify_shader_with_params(BACKFACE_RSL, &back_ovs);
+
+    let norm_ovs = [binding("view_space", Value::Bool(true))];
+    verify_shader_with_params(NORMAL_RSL, &norm_ovs);
+    let norm_def = eval_vm(&must_compile(NORMAL_RSL), &front);
+    let norm_vs = eval_vm(&must_compile_with_params(NORMAL_RSL, &norm_ovs), &front);
+    assert_rgb_differs(norm_def, norm_vs);
+
+    let uv_ovs = [
+        binding("tiles", Value::Float(8.0)),
+        binding("highlight_oob", Value::Bool(false)),
+    ];
+    verify_shader_with_params(UV_CHECKER_RSL, &uv_ovs);
+    let uv_def = eval_vm(&must_compile(UV_CHECKER_RSL), &edge);
+    let uv_mod = eval_vm(&must_compile_with_params(UV_CHECKER_RSL, &uv_ovs), &edge);
+    assert_rgb_differs(uv_def, uv_mod);
+
+    let depth_ovs = [binding("invert", Value::Bool(true))];
+    verify_shader_with_params(DEPTH_RSL, &depth_ovs);
+    let depth_def = eval_vm(&must_compile(DEPTH_RSL), &front);
+    let depth_inv = eval_vm(&must_compile_with_params(DEPTH_RSL, &depth_ovs), &front);
+    assert_rgb_differs(depth_def, depth_inv);
+
+    let albedo_ovs = [
+        binding("exposure", Value::Float(0.5)),
+        binding("gamma", Value::Float(1.0)),
+    ];
+    verify_shader_with_params(ALBEDO_RSL, &albedo_ovs);
+    let alb_def = eval_vm(&must_compile(ALBEDO_RSL), &front);
+    let alb_mod = eval_vm(&must_compile_with_params(ALBEDO_RSL, &albedo_ovs), &front);
+    assert_rgb_differs(alb_def, alb_mod);
+}
+
+#[test]
+fn params_all_five_types_defaults_overrides_and_chaining() {
+    let src = b"
+        param gain: f32 = 0.5;
+        param offset2: vec2 = vec2(gain, 0.25);
+        param tint: vec3 = vec3(offset2.x, offset2.y, 0.75);
+        param weights: vec4 = vec4(0.2, 0.4, 0.6, 0.8);
+        param use_weights: bool = false;
+
+        let base = if use_weights {
+            vec3(weights.x, weights.y, weights.z) * weights.w
+        } else {
+            tint
+        };
+        clamp(base, 0.0, 1.0)
+    ";
+
+    let ast = match parse(src) {
+        Ok(a) => a,
+        Err(_) => panic!("expected parse to succeed"),
+    };
+    let listed = list_params(&ast);
+    assert!(listed.len() == 5);
+    assert_param(&listed[0], b"gain", Ty::F32);
+    assert_param(&listed[1], b"offset2", Ty::Vec2);
+    assert_param(&listed[2], b"tint", Ty::Vec3);
+    assert_param(&listed[3], b"weights", Ty::Vec4);
+    assert_param(&listed[4], b"use_weights", Ty::Bool);
+
+    let ctx = sample_front_ctx();
+
+    // Default evaluation: gain = 0.5 -> offset2 = (0.5, 0.25) -> tint = (0.5, 0.25, 0.75).
+    verify_shader(src);
+    let def_prog = must_compile(src);
+    let def_rgb = eval_vm(&def_prog, &ctx);
+    assert_eq!(def_rgb.r.to_bits(), 0.5_f32.to_bits());
+    assert_eq!(def_rgb.g.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(def_rgb.b.to_bits(), 0.75_f32.to_bits());
+
+    // Override earlier param `gain`: downstream defaults `offset2` and `tint` pick up new `gain`.
+    let chain_ovs = [binding("gain", Value::Float(0.25))];
+    verify_shader_with_params(src, &chain_ovs);
+    let chain_typed = match typecheck_with_params(&ast, &chain_ovs) {
+        Ok(t) => t,
+        Err(_) => panic!("expected typecheck_with_params to succeed"),
+    };
+    let (ea, ev) = eval_ast_vm_equiv(&chain_typed, &ctx);
+    assert_rgb_bits_eq(ea, ev);
+    assert_eq!(ev.r.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(ev.g.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(ev.b.to_bits(), 0.75_f32.to_bits());
+
+    // Override `offset2` directly (vec2).
+    let v2_ovs = [binding("offset2", Value::Vec2(0.125, 0.625))];
+    verify_shader_with_params(src, &v2_ovs);
+    let v2_rgb = eval_vm(&must_compile_with_params(src, &v2_ovs), &ctx);
+    assert_eq!(v2_rgb.r.to_bits(), 0.125_f32.to_bits());
+    assert_eq!(v2_rgb.g.to_bits(), 0.625_f32.to_bits());
+    assert_eq!(v2_rgb.b.to_bits(), 0.75_f32.to_bits());
+
+    // Override `weights` (vec4) + `use_weights` (bool), with repeated override (last wins).
+    let multi_ovs = [
+        binding("use_weights", Value::Bool(false)),
+        binding("weights", Value::Vec4(0.5, 0.25, 0.75, 0.5)),
+        binding("use_weights", Value::Bool(true)),
+    ];
+    verify_shader_with_params(src, &multi_ovs);
+    let multi_rgb = eval_vm(&must_compile_with_params(src, &multi_ovs), &ctx);
+    assert_eq!(multi_rgb.r.to_bits(), 0.25_f32.to_bits());
+    assert_eq!(multi_rgb.g.to_bits(), 0.125_f32.to_bits());
+    assert_eq!(multi_rgb.b.to_bits(), 0.375_f32.to_bits());
+}
+
+#[test]
+fn rejects_invalid_params_and_overrides() {
+    let valid_src = b"
+        param gain: f32 = 1.0;
+        param tint: vec3 = vec3(0.5, 0.5, 0.5);
+        param flag: bool = false;
+        if flag { tint * gain } else { tint }
+    ";
+
+    // Unknown override parameter name -> ParamError.
+    let unknown_ov = [binding("no_such_param", Value::Float(1.0))];
+    assert!(matches!(
+        parse_and_compile_with_params(valid_src, &unknown_ov),
+        Err(CompileError::ParamError)
+    ));
+
+    // Unknown override on v0.1 shader with no params -> ParamError.
+    assert!(matches!(
+        parse_and_compile_with_params(NORMAL_V01_RSL, &unknown_ov),
+        Err(CompileError::ParamError)
+    ));
+
+    // Type mismatch on override value -> ParamError.
+    let bad_f32_ov = [binding("gain", Value::Bool(true))];
+    assert!(matches!(
+        parse_and_compile_with_params(valid_src, &bad_f32_ov),
+        Err(CompileError::ParamError)
+    ));
+    let bad_vec3_ov = [binding("tint", Value::Vec2(0.5, 0.5))];
+    assert!(matches!(
+        parse_and_compile_with_params(valid_src, &bad_vec3_ov),
+        Err(CompileError::ParamError)
+    ));
+    let bad_bool_ov = [binding("flag", Value::Float(1.0))];
+    assert!(matches!(
+        parse_and_compile_with_params(valid_src, &bad_bool_ov),
+        Err(CompileError::ParamError)
+    ));
+
+    // Duplicate param declaration -> TypeError.
+    let dup_src = b"
+        param x: f32 = 1.0;
+        param x: f32 = 2.0;
+        vec3(x)
+    ";
+    assert!(matches!(parse_and_compile(dup_src), Err(CompileError::TypeError)));
+    assert!(matches!(inspect_params(dup_src), Err(CompileError::TypeError)));
+
+    // Broken default type must be rejected even when overridden -> TypeError.
+    let bad_def_src = b"
+        param x: f32 = true;
+        vec3(x)
+    ";
+    let good_ov = [binding("x", Value::Float(0.5))];
+    assert!(matches!(
+        parse_and_compile_with_params(bad_def_src, &good_ov),
+        Err(CompileError::TypeError)
+    ));
+
+    // Forward reference to a later param in default -> TypeError.
+    let fwd_ref_src = b"
+        param a: f32 = b;
+        param b: f32 = 1.0;
+        vec3(a)
+    ";
+    assert!(matches!(parse_and_compile(fwd_ref_src), Err(CompileError::TypeError)));
+
+    // Unknown type name in param declaration -> ParseError.
+    assert!(matches!(
+        parse_and_compile(b"param x: mat4 = 1.0; vec3(0.0)"),
+        Err(CompileError::ParseError)
+    ));
+
+    // Param after `let` or inside `if` branch -> ParseError.
+    assert!(matches!(
+        parse_and_compile(b"let a = 1.0; param x: f32 = 1.0; vec3(a)"),
+        Err(CompileError::ParseError)
+    ));
+    assert!(matches!(
+        parse_and_compile(b"if true { param x: f32 = 1.0; vec3(x) } else { vec3(0.0) }"),
+        Err(CompileError::ParseError)
+    ));
 }
 
 #[test]

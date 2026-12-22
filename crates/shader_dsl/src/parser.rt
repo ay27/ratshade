@@ -4,9 +4,9 @@
 //! `{ let_stmt }` sequences are parsed iteratively so long `let` chains do not consume
 //! recursion depth; expression nesting is bounded by `MAX_DEPTH`.
 
-use crate::ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES};
+use crate::ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES, ParamDecl};
 use crate::lexer::{Token, TokenKind, tokenize};
-use crate::types::{BinaryOp, Comp, CompileError, UnaryOp, bytes_eq};
+use crate::types::{BinaryOp, Comp, CompileError, Ty, UnaryOp, bytes_eq};
 use std::str::from_utf8;
 
 #[derive(Clone, Copy, Drop)]
@@ -71,6 +71,49 @@ impl<'a> Parser<'a> {
         let id = self.nodes.len();
         self.nodes.push(node);
         Ok(id)
+    }
+
+    fn parse_type_name(&mut self) -> Result<Ty, CompileError> {
+        let tok = self.expect(TokenKind::Ident)?;
+        let slice = self.slice_token(tok)?;
+        if bytes_eq(slice, b"f32") {
+            Ok(Ty::F32)
+        } else if bytes_eq(slice, b"vec2") {
+            Ok(Ty::Vec2)
+        } else if bytes_eq(slice, b"vec3") {
+            Ok(Ty::Vec3)
+        } else if bytes_eq(slice, b"vec4") {
+            Ok(Ty::Vec4)
+        } else if bytes_eq(slice, b"bool") {
+            Ok(Ty::Bool)
+        } else {
+            Err(CompileError::ParseError)
+        }
+    }
+
+    /// Optional top-level `{ param_decl }` before `{ let_stmt } expr`:
+    /// `param_decl = "param" ident ":" ( "f32" | "vec2" | "vec3" | "vec4" | "bool" ) "=" expr ";" ;`
+    fn parse_params(&mut self) -> Result<Vec<ParamDecl>, CompileError> {
+        let mut params: Vec<ParamDecl> = Vec::new();
+        while self.peek().kind == TokenKind::Param {
+            if params.len() >= MAX_NODES {
+                return Err(CompileError::ParseError);
+            }
+            self.advance();
+            let name = self.expect(TokenKind::Ident)?;
+            self.expect(TokenKind::Colon)?;
+            let ty = self.parse_type_name()?;
+            self.expect(TokenKind::Eq)?;
+            let default_expr = self.parse_expr(1)?;
+            self.expect(TokenKind::Semi)?;
+            params.push(ParamDecl {
+                name_start: name.start,
+                name_end: name.end,
+                ty,
+                default_expr,
+            });
+        }
+        Ok(params)
     }
 
     /// `program = { let_stmt } expr ;`
@@ -421,6 +464,19 @@ impl<'a> Parser<'a> {
 pub fn parse(source: &[u8]) -> Result<Ast, CompileError> {
     let tokens = tokenize(source)?;
     let mut parser = Parser::new(source, tokens);
+    let params = match parser.parse_params() {
+        Ok(p) => p,
+        Err(e) => {
+            let Parser {
+                src: _,
+                tokens: _,
+                pos: _,
+                nodes: _,
+                args: _,
+            } = parser;
+            return Err(e);
+        }
+    };
     let root = match parser.parse_program(0) {
         Ok(r) => r,
         Err(e) => {
@@ -459,6 +515,7 @@ pub fn parse(source: &[u8]) -> Result<Ast, CompileError> {
     }
     Ok(Ast {
         source: src_copy,
+        params,
         nodes,
         args,
         root,

@@ -1,10 +1,11 @@
 //! Provably terminating diagnostic fragment Shader DSL (`.rsl`).
 //!
-//! See `docs/SHADER_DSL.md` for the v0.1 specification.
+//! See `docs/SHADER_DSL.md` for the v0.2 specification.
 //! Machine-checked AnTT proof guarantees:
 //! 1. Every `Program` terminates within `code.len()` steps (`eval_vm` is `#[total]`).
 //! 2. Every register access satisfies `reg < max_regs` and output RGB is finite in `[0.0, 1.0]`.
-//! 3. `eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` (`compile`, `eval_ast_vm_equiv`).
+//! 3. `eval_vm(compile(ast), ctx) ≡ eval_ast(ast, ctx)` (`compile`, `eval_ast_vm_equiv`),
+//!    automatically covering all v0.2 `param` uniform declarations and overrides.
 
 #![targets("x86_64-linux")]
 
@@ -20,31 +21,60 @@ pub mod types;
 #[cfg(test)]
 mod tests;
 
-pub use ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES};
+pub use ast::{Ast, ExprNode, MAX_DEPTH, MAX_NODES, ParamDecl};
 pub use bytecode::{Instr, Program, compile};
 pub use eval_ast::eval_ast;
 pub use eval_vm::eval_vm;
 pub use parser::parse;
-pub use typecheck::{TypedAst, TypedKind, TypedNode, typecheck};
+pub use typecheck::{
+    TypedAst, TypedKind, TypedNode, list_params, typecheck, typecheck_with_params,
+};
 pub use types::{
-    BinaryOp, Builtin1, Builtin2, Builtin3, Builtin4, Comp, CompileError, FragCtx, InputKind, Rgb,
-    Ty, UnaryOp, Value,
+    BinaryOp, Builtin1, Builtin2, Builtin3, Builtin4, Comp, CompileError, FragCtx, InputKind,
+    ParamBinding, ParamSpec, Rgb, Ty, UnaryOp, Value,
 };
 
-/// Lex, parse, and statically type-check a `.rsl` shader source buffer.
-pub fn parse_and_typecheck(source: &[u8]) -> Result<TypedAst, CompileError>
+/// Lex, parse, and validate a `.rsl` shader source buffer, returning its declared `param` uniforms.
+pub fn inspect_params(source: &[u8]) -> Result<Vec<ParamSpec>, CompileError> {
+    let ast = parse(source)?;
+    let _ = typecheck(&ast)?;
+    Ok(list_params(&ast))
+}
+
+/// Lex, parse, and statically type-check a `.rsl` shader source buffer with parameter overrides.
+pub fn parse_and_typecheck_with_params(
+    source: &[u8],
+    overrides: &[ParamBinding],
+) -> Result<TypedAst, CompileError>
     ensures valid { (t : _) → result ≡ Ok t → specs.valid_typed_ast t }
 {
     let ast = parse(source)?;
-    typecheck(&ast)
+    typecheck_with_params(&ast, overrides)
 }
 
-/// Lex, parse, type-check, and compile a `.rsl` shader source buffer to flat bytecode.
+/// Lex, parse, and statically type-check a `.rsl` shader source buffer using parameter defaults.
+pub fn parse_and_typecheck(source: &[u8]) -> Result<TypedAst, CompileError>
+    ensures valid { (t : _) → result ≡ Ok t → specs.valid_typed_ast t }
+{
+    parse_and_typecheck_with_params(source, &[])
+}
+
+/// Lex, parse, type-check with parameter overrides, and compile a `.rsl` shader source buffer.
+pub fn parse_and_compile_with_params(
+    source: &[u8],
+    overrides: &[ParamBinding],
+) -> Result<Program, CompileError>
+    ensures valid { (p : _) → result ≡ Ok p → specs.valid_program p }
+{
+    let typed = parse_and_typecheck_with_params(source, overrides)?;
+    Ok(compile(&typed))
+}
+
+/// Lex, parse, type-check using parameter defaults, and compile a `.rsl` shader source buffer.
 pub fn parse_and_compile(source: &[u8]) -> Result<Program, CompileError>
     ensures valid { (p : _) → result ≡ Ok p → specs.valid_program p }
 {
-    let typed = parse_and_typecheck(source)?;
-    Ok(compile(&typed))
+    parse_and_compile_with_params(source, &[])
 }
 
 /// Evaluate a type-checked shader via both the reference AST interpreter and compiled bytecode VM,

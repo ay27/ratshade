@@ -12,7 +12,9 @@ from Rattle.shader_dsl.crate.given use
     parser-impl-Parser-a-parse_equality-given, parser-impl-Parser-a-parse_logic_and-given,
     parser-impl-Parser-a-parse_logic_or-given, parser-impl-Parser-a-parse_mult-given,
     parser-impl-Parser-a-parse_postfix-given, typecheck-impl-Checker-a-check_call-given,
-    typecheck-impl-Checker-a-check_node-given, typecheck-impl-Checker-a-lookup_local-given
+    typecheck-impl-Checker-a-check_node-given,
+    typecheck-impl-Checker-a-check_program_with_params-given,
+    typecheck-impl-Checker-a-lookup_local-given
 from native.List use get_elem?
 from Prim.Native.Nat use suc, zero
 from RattleGenerated.Prelude use
@@ -149,4 +151,18 @@ typecheck-impl-Checker-a-check_node = record {
     × (now.body_id < length now.self.old.nodes)
     × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals i n.kind)
     × ((i : ℕ) → (l : _) → get_elem? now.lets i ≡ Some l → (l.slot < now.self.old.max_locals) × (l.init < length now.self.old.nodes));
+}
+
+abbrev pub typecheck-impl-Checker-a-check_program_with_params {𝓁} : typecheck-impl-Checker-a-check_program_with_params-given {𝓁, _}
+typecheck-impl-Checker-a-check_program_with_params = record {
+  loop-i = λ now.
+    (now.self.old.max_locals ≤ 16384)
+    × ((i : ℕ) → (b : _) → get_elem? now.self.old.scope i ≡ Some b → b.slot < now.self.old.max_locals)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals i n.kind)
+    × ((i : ℕ) → (l : _) → get_elem? now.param_lets i ≡ Some l → (l.slot < now.self.old.max_locals) × (l.init < length now.self.old.nodes));
+  loop-param_lets = λ now.
+    (now.self.old.max_locals ≤ 16384)
+    × (now.root < length now.self.old.nodes)
+    × ((i : ℕ) → (n : _) → get_elem? now.self.old.nodes i ≡ Some n → valid_typed_kind now.self.old.max_locals i n.kind)
+    × ((i : ℕ) → (l : _) → get_elem? now.param_lets i ≡ Some l → (l.slot < now.self.old.max_locals) × (l.init < length now.self.old.nodes));
 }
