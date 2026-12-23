@@ -29,6 +29,9 @@ Download the single proved static `x86_64-linux` binary from [Releases](https://
 # One-line installer (downloads latest release & verifies SHA-256)
 curl -fsSL https://raw.githubusercontent.com/ay27/ratshade/main/install.sh | sh
 
+# Or run directly via ~1.7 MiB FROM scratch Docker image (Linux / macOS / ARM):
+docker run --rm -v "$PWD:/work" ghcr.io/ay27/ratshade scene.blend -o pbr.png
+
 # Or render right away:
 ./ratshade scene.blend --out pbr.png
 ./ratshade model.fbx --bg transparent --ortho --size 1200x900 --out cutout.png
@@ -38,6 +41,8 @@ curl -fsSL https://raw.githubusercontent.com/ay27/ratshade/main/install.sh | sh
 ./ratshade scene.obj --list-objects --stats-json -
 ./ratshade mesh.obj -s wireframe --stats-json stats.json --out wire.png
 ```
+
+![ratshade 360 turntable cycling through pbr, wireframe, normal, and island_id presets on DamagedHelmet.glb](docs/images/demo_turntable.gif)
 
 | `DamagedHelmet` (Blender 5.2 `.blend`, PBR 4-view `2048×2048`) | `DamagedHelmet` (Blender 5.2 `.blend`, PBR `1600×1200 --ssaa 2`) |
 | :---: | :---: |
@@ -219,11 +224,12 @@ Exit codes: `0` ok, `1` error, `2` quality/diff gate failed.
 
 ### GitHub Action (`action.yml`)
 
-Use [`action.yml`](action.yml) (backed by zero-dependency `scripts/action_mesh_check.py`) to run topology gates and base-vs-head `ratshade diff` triptychs on `.obj`/`.ply`/`.stl`/`.glb`/`.gltf`/`.blend`/`.fbx` changes in CI. See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for a copy-paste workflow snippet.
+Use [`uses: ay27/ratshade@v1`](action.yml) (backed by zero-dependency `scripts/action_mesh_check.py`) to run topology gates and base-vs-head `ratshade diff` triptychs on `.obj`/`.ply`/`.stl`/`.glb`/`.gltf`/`.blend`/`.fbx` changes in CI. See [`docs/SHOWCASE.md`](docs/SHOWCASE.md) for a copy-paste workflow snippet.
 
 ### AI Agent & MCP Integration
 
 - **MCP Server (zero-dependency Python 3 stdlib, v1.1.0, persistent `--serve-jsonl` daemon)**: [`integrations/mcp/README.md`](integrations/mcp/README.md) (`ratshade_render`, `ratshade_inspect`, `ratshade_list_objects`, `ratshade_diff`, `ratshade_batch`, `ratshade_list_params`)
+  - One-line `uvx` launch (auto-downloads & SHA-256-verifies `ratshade-linux-x86_64` on `x86_64` Linux): `uvx --from git+https://github.com/ay27/ratshade.git#subdirectory=integrations/mcp ratshade-mcp`
 - **Agent Skill**: [`integrations/skill/SKILL.md`](integrations/skill/SKILL.md)
 
 ### Standalone Bazel Crates (`MODULE.bazel` `1.1.0`)

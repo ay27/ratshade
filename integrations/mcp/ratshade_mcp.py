@@ -6,9 +6,11 @@ from __future__ import annotations
 import atexit
 import base64
 import collections
+import hashlib
 import json
 import math
 import os
+import platform
 import queue
 import shutil
 import subprocess
@@ -16,6 +18,7 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from pathlib import Path
 from typing import Any, Deque, Dict, List, Optional, Tuple, Union
 
@@ -737,8 +740,92 @@ def is_executable_file(path: str) -> bool:
     return os.path.isfile(path) and os.access(path, os.X_OK)
 
 
+def _parse_sha256sums(text: str, filename: str) -> Optional[str]:
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        digest, name = parts[0].lower(), parts[-1].lstrip("*")
+        if name == filename and len(digest) == 64 and all(c in "0123456789abcdef" for c in digest):
+            return digest
+    return None
+
+
+def _auto_download_ratshade_bin() -> Optional[str]:
+    """Download & SHA-256-verify the prebuilt x86_64-linux release binary into XDG cache."""
+    cache_root = Path(os.environ.get("XDG_CACHE_HOME", "") or (Path.home() / ".cache"))
+    cache_dir = cache_root / "ratshade" / f"v{SERVER_VERSION}"
+    cached_bin = cache_dir / "ratshade"
+    if is_executable_file(str(cached_bin)):
+        return str(cached_bin)
+
+    flag = os.environ.get("RATSHADE_AUTO_DOWNLOAD", "1").strip().lower()
+    if flag in ("0", "false", "no", "off"):
+        return None
+
+    if platform.system() != "Linux" or platform.machine().lower() not in ("x86_64", "amd64"):
+        return None
+
+    asset_name = "ratshade-linux-x86_64"
+    base_url = os.environ.get(
+        "RATSHADE_RELEASE_BASE_URL",
+        f"https://github.com/ay27/ratshade/releases/download/v{SERVER_VERSION}",
+    ).rstrip("/")
+    sums_url = f"{base_url}/SHA256SUMS.txt"
+    bin_url = f"{base_url}/{asset_name}"
+
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    log_stderr(f"downloading {bin_url} into {cached_bin}")
+    try:
+        with urllib.request.urlopen(sums_url, timeout=30) as resp:
+            sums_text = resp.read().decode("utf-8")
+    except Exception as exc:
+        raise McpToolError(
+            f"failed to download checksums from {sums_url}: {exc}"
+        ) from exc
+
+    expected_sha = _parse_sha256sums(sums_text, asset_name)
+    if expected_sha is None:
+        raise McpToolError(
+            f"SHA256SUMS.txt from {sums_url} is missing a valid digest for {asset_name}"
+        )
+
+    fd, tmp_name = tempfile.mkstemp(prefix=".ratshade_", dir=str(cache_dir))
+    try:
+        hasher = hashlib.sha256()
+        with os.fdopen(fd, "wb") as fh:
+            with urllib.request.urlopen(bin_url, timeout=120) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    hasher.update(chunk)
+                    fh.write(chunk)
+        actual_sha = hasher.hexdigest().lower()
+        if actual_sha != expected_sha:
+            raise McpToolError(
+                f"SHA-256 mismatch for {asset_name}: expected {expected_sha}, got {actual_sha}"
+            )
+        os.chmod(tmp_name, 0o755)
+        os.replace(tmp_name, cached_bin)
+        return str(cached_bin)
+    except McpToolError:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise
+    except Exception as exc:
+        if os.path.exists(tmp_name):
+            os.unlink(tmp_name)
+        raise McpToolError(
+            f"failed to download {bin_url}: {exc}"
+        ) from exc
+
+
 def resolve_ratshade_bin() -> str:
-    """Resolve binary: RATSHADE_BIN -> PATH 'ratshade' -> bazel-bin/.../ratshade_o3."""
+    """Resolve binary: RATSHADE_BIN -> PATH 'ratshade' -> bazel-bin -> XDG cache/auto-download."""
     env_bin = os.environ.get("RATSHADE_BIN")
     if env_bin is not None and env_bin.strip() != "":
         candidate = env_bin.strip()
@@ -752,14 +839,20 @@ def resolve_ratshade_bin() -> str:
     if path_bin and is_executable_file(path_bin):
         return path_bin
 
-    repo_root = Path(__file__).resolve().parents[2]
-    bazel_bin = repo_root / "bazel-bin" / "crates" / "cli" / "ratshade_o3"
-    if is_executable_file(str(bazel_bin)):
-        return str(bazel_bin)
+    parents = Path(__file__).resolve().parents
+    if len(parents) > 2:
+        bazel_bin = parents[2] / "bazel-bin" / "crates" / "cli" / "ratshade_o3"
+        if is_executable_file(str(bazel_bin)):
+            return str(bazel_bin)
+
+    cached_bin = _auto_download_ratshade_bin()
+    if cached_bin is not None:
+        return cached_bin
 
     raise McpToolError(
         "ratshade binary not found. Set RATSHADE_BIN, place 'ratshade' on PATH, "
-        "or build bazel-bin/crates/cli/ratshade_o3."
+        "build bazel-bin/crates/cli/ratshade_o3, or run via ghcr.io/ay27/ratshade "
+        "(auto-download is available on x86_64 Linux unless RATSHADE_AUTO_DOWNLOAD=0)."
     )
 
 

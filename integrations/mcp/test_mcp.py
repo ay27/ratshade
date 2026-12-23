@@ -1663,6 +1663,97 @@ class RatshadeMcpTests(unittest.TestCase):
             fallback_client.close()
 
 
+class ResolveBinaryAutoDownloadTests(unittest.TestCase):
+    """Tests for XDG cache reuse and SHA-256-verified auto-download."""
+
+    def _load_module(self):
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location("ratshade_mcp_under_test", str(SERVER_SCRIPT))
+        assert spec and spec.loader
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    def test_cache_hit_and_auto_download_verification(self) -> None:
+        import hashlib
+        from unittest import mock
+
+        mod = self._load_module()
+        with tempfile.TemporaryDirectory(prefix="ratshade_dl_test_") as td:
+            root = Path(td)
+            cache_home = root / "cache"
+            mirror = root / "mirror"
+            mirror.mkdir()
+            payload = b"#!/bin/sh\necho mock-ratshade\n"
+            good_sha = hashlib.sha256(payload).hexdigest()
+            (mirror / "ratshade-linux-x86_64").write_bytes(payload)
+            (mirror / "SHA256SUMS.txt").write_text(
+                f"{good_sha}  ratshade-linux-x86_64\n", encoding="utf-8"
+            )
+
+            # 1) Disabled auto-download raises McpToolError cleanly.
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CACHE_HOME": str(cache_home),
+                    "RATSHADE_AUTO_DOWNLOAD": "0",
+                    "RATSHADE_BIN": "",
+                },
+                clear=False,
+            ), mock.patch.object(mod.shutil, "which", return_value=None), mock.patch.object(
+                mod, "is_executable_file", return_value=False
+            ):
+                with self.assertRaises(mod.McpToolError):
+                    mod.resolve_ratshade_bin()
+
+            # 2) Good SHA-256 downloads, verifies, marks executable, and caches.
+            orig_is_exec = mod.is_executable_file
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CACHE_HOME": str(cache_home),
+                    "RATSHADE_AUTO_DOWNLOAD": "1",
+                    "RATSHADE_RELEASE_BASE_URL": mirror.as_uri(),
+                },
+                clear=False,
+            ), mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(
+                mod.platform, "machine", return_value="x86_64"
+            ):
+                os.environ.pop("RATSHADE_BIN", None)
+                got = mod._auto_download_ratshade_bin()
+                self.assertIsNotNone(got)
+                assert got is not None
+                self.assertTrue(orig_is_exec(got))
+                self.assertEqual(Path(got).read_bytes(), payload)
+
+                # Subsequent lookup hits cache without touching network/mirror.
+                with mock.patch.object(mod.urllib.request, "urlopen", side_effect=AssertionError("should not download")):
+                    self.assertEqual(mod._auto_download_ratshade_bin(), got)
+
+            # 3) Bad SHA-256 fails and leaves no corrupt cached binary.
+            bad_cache = root / "bad_cache"
+            (mirror / "SHA256SUMS.txt").write_text(
+                f"{'0' * 64}  ratshade-linux-x86_64\n", encoding="utf-8"
+            )
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "XDG_CACHE_HOME": str(bad_cache),
+                    "RATSHADE_AUTO_DOWNLOAD": "1",
+                    "RATSHADE_RELEASE_BASE_URL": mirror.as_uri(),
+                },
+                clear=False,
+            ), mock.patch.object(mod.platform, "system", return_value="Linux"), mock.patch.object(
+                mod.platform, "machine", return_value="x86_64"
+            ):
+                with self.assertRaises(mod.McpToolError) as ctx:
+                    mod._auto_download_ratshade_bin()
+                self.assertIn("SHA-256 mismatch", str(ctx.exception))
+                expected_cached = bad_cache / "ratshade" / f"v{mod.SERVER_VERSION}" / "ratshade"
+                self.assertFalse(expected_cached.exists())
+
+
 def main() -> int:
     global LIVE_RATSHADE_BIN
     parser = argparse.ArgumentParser(add_help=True)
