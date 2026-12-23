@@ -10,9 +10,9 @@
 
 ![ratshade diagnostic render modes: PBR, wireframe, island ID, and UV layout](docs/images/hero_banner.jpg)
 
-| Binary Footprint | Runtime Deps | Cold-Start (`stanford-bunny`) | Formal Proof |
+| Binary Footprint | Runtime Deps | Speed & Peak RAM (`stanford-bunny`) | Formal Proof |
 | :---: | :---: | :---: | :---: |
-| **`1.69 MiB`** (`1,772,496` B)<br>**815× smaller** than Blender `1.3 GiB` | **`0 DT_NEEDED`**<br>No Blender, Mesa, glibc, or GPU | **`119.8 ms`** vs `722.7 ms`<br>**6.0× faster** than Cycles CPU 1spp (`v1.1.0`) | **7/7 crates AnTT `proved = True`**<br>`308 #[total]` · `0 axioms` · `AST ≡ VM` |
+| **`1.69 MiB`** (`1,772,496` B)<br>**815× smaller** than Blender `1.3 GiB` | **`0 DT_NEEDED`**<br>No Blender, Mesa, glibc, or GPU | **`119.8 ms`** vs `722.7 ms` (**6.0× faster**)<br>**`95.3 MiB`** vs `410.7 MiB` (**76.8% less RAM**) | **7/7 crates AnTT `proved = True`**<br>`308 #[total]` · `0 axioms` · `AST ≡ VM` |
 
 `ratshade` targets headless servers, CI asset pipelines, and AI coding agents that need fast, deterministic, crash-free diagnostic renders of `.obj`, `.ply`, `.stl`, `.glb`, `.gltf`, `.blend` (Blender 2.8–3.6, 4.5, and 5.x — uncompressed, Gzip, or seekable Zstd), and **Binary FBX 7.1–7.7 (`.fbx`)** meshes — with packed or external PNG/JPEG/BMP/TGA/**Radiance `.hdr` (RGBE)** textures, PBR materials, `ALPHA_BLEND` transparency, RGBA8 transparent PNG output, orthographic & explicit camera framing, 4-view/6-view/turntable/UV-atlas layouts, per-object inspection/filtering, depth-buffer SSAO, and 11 built-in Shader DSL v0.2 presets — without installing Blender, Mesa, or GPU drivers.
 
@@ -126,6 +126,26 @@ All 7 crates, all 7 test suites (**113 unit tests**), and `//bench:crate_bench` 
 | `complex_52` | 0.57 MiB | 5.2 dual parented | 229.0 ms | **80.2 ms** | — | — |
 
 > Seekable parallel Zstd adds only **9.8–11.2 ms** over uncompressed `.blend` reads. Rendered `DamagedHelmet_36_{raw,zst,gz}` PNGs are SHA-256 identical, and `DamagedHelmet_{45_zst,52_raw,52_zst}` PNGs are SHA-256 identical. At HD `1600×1200 --ssaa 2` (`1w+3r` median): `DamagedHelmet_52_zst` **1.47 s**, `BoomBox_52_zst` **1.09 s**, `BoxTextured_52_ext` **1.12 s**, `complex_52` **444.8 ms**, and `DamagedHelmet_52_zst` `2048×2048 --views 4 --ssaa 2` **3.60 s**.
+
+- **Peak RSS memory vs Headless Blender 3.6.23 Cycles CPU** (`v1.1.0` `ratshade_o3`, `800×600`, `--threads 0`, `os.wait4` `ru_maxrss`, `1w+3r` median; full 13-model table in [`docs/SHOWCASE.md`](docs/SHOWCASE.md)):
+
+| Model | Kind | `ratshade` Peak RSS | Blender Peak RSS | Memory Saved |
+| --- | --- | ---: | ---: | ---: |
+| `BoxTextured.glb` | `.glb` PBR | **64.2 MiB** | 420.0 MiB | **-84.7% (6.55×)** |
+| `BoxTextured_36_ext.blend` | `.blend` Zstd | **70.0 MiB** | 396.0 MiB | **-82.3% (5.66×)** |
+| `stanford-bunny.obj` | `.obj` clay | **95.3 MiB** | 410.7 MiB | **-76.8% (4.31×)** |
+| `armadillo.obj` | `.obj` clay | **105.8 MiB** | 421.9 MiB | **-74.9% (3.99×)** |
+| `nefertiti.obj` | `.obj` clay | **104.7 MiB** | 413.7 MiB | **-74.7% (3.95×)** |
+| `Avocado.glb` | `.glb` PBR | **155.2 MiB** | 594.0 MiB | **-73.9% (3.83×)** |
+| `BoomBox.glb` | `.glb` PBR | **179.9 MiB** | 662.9 MiB | **-72.9% (3.69×)** |
+| `xyzrgb_dragon.obj` | `.obj` clay | **167.0 MiB** | 491.2 MiB | **-66.0% (2.94×)** |
+| `DamagedHelmet.glb` | `.glb` PBR | **235.4 MiB** | 606.6 MiB | **-61.2% (2.58×)** |
+| `DamagedHelmet_36_raw.blend` | `.blend` raw | **250.1 MiB** | 595.2 MiB | **-58.0% (2.38×)** |
+| `DamagedHelmet_36_zst.blend` | `.blend` Zstd | **259.1 MiB** | 600.9 MiB | **-56.9% (2.32×)** |
+| `torus_500k.ply` | `.ply` clay (500k tris) | **272.3 MiB** | 600.4 MiB | **-54.6% (2.21×)** |
+| `torus_2m.ply` *(synthetic)* | `.ply` clay (2M tris) | **870.8 MiB** | 931.9 MiB | **-6.6% (1.07×)** |
+
+> Across all 12 standard public assets, `ratshade` uses **54.6%–84.7% less peak RAM (2.21×–6.55×)** than headless Blender 3.6.23 Cycles CPU; on the 2M-triangle synthetic `torus_2m.ply` (generated via `bench/gen_mesh.py`), it still uses less RAM (`870.8` vs `931.9 MiB`) while rendering **2.29×** faster (`1.22 s` vs `2.80 s`).
 
 Reproduce the benchmark:
 

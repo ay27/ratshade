@@ -165,6 +165,24 @@ Measured in-process with `//bench:crate_bench` `v1.1.0` (**`442,928` B**, O3, st
 | `DamagedHelmet_52_zst.blend` PBR `1200×900` (`-t 0`) | 816.22 ms (`v1.0.0`) | **785.57 ms** | **-3.8% (1.04×)** |
 | `torus_500k` clay `1200×900` (`-t 0`) | 419.68 ms (`v1.0.0`) | **408.08 ms** | **-2.8% (1.03×)** |
 
+### Peak RSS Memory vs Headless Blender 3.6.23 Cycles CPU (`v1.1.0`, `800×600`, `--threads 0`, `os.wait4` `ru_maxrss`, `1w+3r` median)
+
+| Model | Kind | `ratshade` Time | `ratshade` Peak RSS | Blender Time | Blender Peak RSS | Speedup | Memory Saved |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BoxTextured.glb` | `.glb` PBR | 137.4 ms | **64.2 MiB** | 752.0 ms | 420.0 MiB | **5.47×** | **-84.7% (6.55×)** |
+| `BoxTextured_36_ext.blend` | `.blend` Zstd | 140.3 ms | **70.0 MiB** | 613.0 ms | 396.0 MiB | **4.37×** | **-82.3% (5.66×)** |
+| `stanford-bunny.obj` | `.obj` clay | 120.9 ms | **95.3 MiB** | 720.4 ms | 410.7 MiB | **5.96×** | **-76.8% (4.31×)** |
+| `armadillo.obj` | `.obj` clay | 150.1 ms | **105.8 MiB** | 759.1 ms | 421.9 MiB | **5.06×** | **-74.9% (3.99×)** |
+| `nefertiti.obj` | `.obj` clay | 146.2 ms | **104.7 MiB** | 757.5 ms | 413.7 MiB | **5.18×** | **-74.7% (3.95×)** |
+| `Avocado.glb` | `.glb` PBR | 270.2 ms | **155.2 MiB** | 831.5 ms | 594.0 MiB | **3.08×** | **-73.9% (3.83×)** |
+| `BoomBox.glb` | `.glb` PBR | 323.7 ms | **179.9 MiB** | 871.3 ms | 662.9 MiB | **2.69×** | **-72.9% (3.69×)** |
+| `xyzrgb_dragon.obj` | `.obj` clay | 272.0 ms | **167.0 MiB** | 950.6 ms | 491.2 MiB | **3.49×** | **-66.0% (2.94×)** |
+| `DamagedHelmet.glb` | `.glb` PBR | 668.7 ms | **235.4 MiB** | 919.1 ms | 606.6 MiB | **1.37×** | **-61.2% (2.58×)** |
+| `DamagedHelmet_36_raw.blend` | `.blend` raw | 686.8 ms | **250.1 MiB** | 740.8 ms | 595.2 MiB | **1.08×** | **-58.0% (2.38×)** |
+| `DamagedHelmet_36_zst.blend` | `.blend` Zstd | 705.4 ms | **259.1 MiB** | 747.6 ms | 600.9 MiB | **1.06×** | **-56.9% (2.32×)** |
+| `torus_500k.ply` | `.ply` clay (500k tris) | 364.1 ms | **272.3 MiB** | 1,178.2 ms | 600.4 MiB | **3.24×** | **-54.6% (2.21×)** |
+| `torus_2m.ply` *(synthetic)* | `.ply` clay (2M tris) | 1,220.1 ms | **870.8 MiB** | 2,795.4 ms | 931.9 MiB | **2.29×** | **-6.6% (1.07×)** |
+
 ---
 
 ## 4. Shader DSL (`.rsl` v0.2) Recipes
