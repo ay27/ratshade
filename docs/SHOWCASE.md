@@ -14,9 +14,15 @@ Every figure and measurement on this page comes directly from repository documen
 
 ## 1. Binary Footprint & Cold-Start Comparison vs Headless Blender 3.6.23
 
-![Cold-start render time comparison: ratshade vs Headless Blender 3.6.23 Cycles CPU](images/bench_blender_compare.svg)
+![Cold-start render time comparison: ratshade vs Headless Blender 3.6.23 (Workbench, EEVEE, Cycles CPU)](images/bench_blender_compare.svg)
 
-All Blender comparisons measure **cold-start wall-clock time** (process launch to PNG written on disk) using the **single proved `v1.1.0` static ELF (`1.69 MiB` / `1,772,496` B, `0 DT_NEEDED`)**, **`1 warmup + 5 timed runs (median reported)`**, on Linux `x86_64` with **AMD EPYC 7K62** (`32` vCPUs / `16` physical cores). Because `BLENDER_WORKBENCH` failed headless on the host due to missing `libEGL.so.1`, headless Blender runs use **Cycles CPU** (`use_denoising = False`, `threads_mode = 'AUTO'`, `800×600` RGB PNG; `max_bounces = 1` for clay OBJ/PLY, `max_bounces = 2, glossy_bounces = 2` for PBR `.glb`/`.blend`).
+All Blender comparisons measure **cold-start wall-clock time** (process launch to PNG written on disk) and **Peak RSS** (`os.wait4` `ru_maxrss`) using the **single proved `v1.1.0` static ELF (`1.69 MiB` / `1,772,496` B, `0 DT_NEEDED`)**, **`1 warmup + 5 timed runs (median)`** (`1w+3r` for secondary `AA=8`, `EEVEE`, and `torus_1m`/`torus_2m` `16spp+OIDN`), on Linux `x86_64` with **AMD EPYC 7K62** (`32` vCPUs / `16` physical cores).
+
+**Fairness fix & multi-engine setup**:
+- `bench/blender_render.py` uses native `obj.data.shade_smooth()` (`0.4 ms` setup even at 2M tris), fixing an earlier Python `for poly` loop that unfairly inflated high-poly OBJ/PLY Blender timings (up to `1.85 s` extra on `torus_2m`).
+- **Workbench** (`AA=OFF` and `AA=8`, `show_cavity = False`) and **EEVEE** (`1spp` and `16spp`, `use_shadow = False`, `use_gtao = False`) run via `Xvfb` + Mesa `llvmpipe (LLVM 17.0.6, 256 bits)` OpenGL 4.5.
+- **Cycles CPU** runs both minimal `1spp` (`max_bounces = 1` clay / `2` PBR, `use_denoising = False`) and realistic `16spp` (`max_bounces = 4`, OIDN enabled).
+- **Persistent GPU check**: Blender 5.2.6 LTS headless NVIDIA EGL runs directly on **Tesla T4** (no `Xvfb`), verifying real-world steady-state Frame 2 times vs single-shot cold-start overhead.
 
 ### Static Binary Footprint vs Headless Blender (`1,445,122,303` B / `1.3 GiB`)
 
@@ -31,45 +37,66 @@ All Blender comparisons measure **cold-start wall-clock time** (process launch t
 | v1.0.0 (`param` uniforms, bg/light, 16K cap) | `1,404,928` B (`1.34 MiB`) | 1,028× smaller | 7/7 crates + `crate_bench` (89/89 + 9/9 MCP) |
 | **v1.1.0 (FBX, `.hdr`, RGBA PNG, views/ortho, `serve-jsonl`, totality, Action)** | **`1,772,496` B (`1.69 MiB`)** | **815× smaller** | **7/7 crates + `crate_bench` (113/113 + 11/11 MCP, 308 `#[total]`)** |
 
-### OBJ / PLY Clay Models (`v1.1.0` `ratshade_o3`, `1,772,496` B)
+### OBJ / PLY Clay Models (`v1.1.0` `ratshade_o3`, `1,772,496` B, `800×600` Cold-Start)
 
-> Render-only `clay auto` omits `--stats-json` to match `1t` and Blender. With `--stats-json` (full edge-sort topology diagnostics): `stanford-bunny` `164.6 ms`, `nefertiti` `212.7 ms`, `armadillo` `224.3 ms`, `xyzrgb_dragon` `477.9 ms`, `torus_500k` `682.5 ms`.
+> Render-only `ratshade` omits `--stats-json` to match `1t` and Blender. Separate prior single-mode runs for reference: `1t` (`bunny` `214.3`, `nefertiti` `254.3`, `armadillo` `247.9`, `dragon` `386.3`, `torus_500k` `582.6 ms`), `wire auto` (`92.2 / 121.8 / 121.8 / 246.8 / 338.8 ms`), `4-view 800×800` (`294.4 / 354.5 / 379.3 / 690.0 ms / 1.19 s`), and with `--stats-json` (`164.6 / 212.7 / 224.3 / 477.9 / 682.5 ms`).
 
-| Model | File | Tris | `ratshade` clay 1t | `ratshade` clay auto | `ratshade` wire auto | `ratshade` 4-view (`800×800`) | Blender Cycles 1spp | Blender Cycles 4spp | Speedup vs 1spp |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `stanford-bunny` | 2.3 MiB | 69,451 | 214.3 ms | **119.8 ms** | 92.2 ms | 294.4 ms | 722.7 ms | 743.3 ms | **6.0×** |
-| `nefertiti` | 3.5 MiB | 99,938 | 254.3 ms | **146.9 ms** | 121.8 ms | 354.5 ms | 755.7 ms | 778.6 ms | **5.1×** |
-| `armadillo` | 4.4 MiB | 99,976 | 247.9 ms | **147.5 ms** | 121.8 ms | 379.3 ms | 758.8 ms | 781.2 ms | **5.1×** |
-| `xyzrgb_dragon` | 11.3 MiB | 249,882 | 386.3 ms | **273.7 ms** | 246.8 ms | 690.0 ms | 947.2 ms | 965.6 ms | **3.5×** |
-| `torus_500k` | 11.0 MiB | 500,556 | 582.6 ms | **362.6 ms** | 338.8 ms | 1.19 s | 1.18 s | 1.20 s | **3.3×** |
+| Model | Tris | `ratshade` auto | WB `AA=OFF` | WB `AA=8` | EEVEE `1spp` (no-shadow) | EEVEE `16spp` (no-shadow) | Cycles `1spp` | Cycles `16spp+OIDN` | vs WB | vs Cycles `1spp` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `stanford-bunny` | 69,451 | **119.0 ms** | 777.9 ms | 974.1 ms | 1.58 s | 2.71 s | 662.3 ms | 1.11 s | **6.54×** | **5.57×** |
+| `nefertiti` | 99,938 | **147.8 ms** | 797.4 ms | 1.06 s | 1.60 s | 2.96 s | 670.9 ms | 1.11 s | **5.39×** | **4.54×** |
+| `armadillo` | 99,976 | **149.6 ms** | 805.0 ms | 1.07 s | 1.60 s | 2.90 s | 674.1 ms | 1.11 s | **5.38×** | **4.51×** |
+| `xyzrgb_dragon` | 249,882 | **273.0 ms** | 883.7 ms | 1.40 s | 1.72 s | 3.98 s | 732.8 ms | 1.16 s | **3.24×** | **2.68×** |
+| `torus_500k` | 500,556 | **363.5 ms** | 920.7 ms | 1.86 s | 1.84 s | 6.23 s | 743.5 ms | 1.19 s | **2.53×** | **2.05×** |
+| `torus_1m` *(synth)* | 1,000,000 | **648.5 ms** | 1.11 s | 3.06 s | 2.06 s | 9.47 s | 839.8 ms | 1.29 s | **1.72×** | **1.30×** |
+| `torus_2m` *(synth)* | 1,999,396 | **1.22 s** | 1.49 s | 5.30 s | 2.65 s | 17.39 s | **1.03 s** | 1.49 s | **1.22×** | **0.84×** |
 
-### Khronos glTF 2.0 `.glb` PBR Models (`v1.1.0` `ratshade_o3`, `1,772,496` B)
+### Khronos glTF 2.0 `.glb` PBR Models (`v1.1.0` `ratshade_o3`, `1,772,496` B, `800×600` Cold-Start)
 
-| Model | File | Tris | Embedded Textures | `ratshade` pbr 1t | `ratshade` pbr auto | `ratshade` 4-view (`800×800`) | Blender Cycles 1spp | Blender Cycles 4spp | Speedup vs 1spp |
-| --- | ---: | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BoxTextured` | 5.8 KiB | 12 | 1× 256×256 PNG (`ct=3`) | 873.9 ms | **136.0 ms** | 289.6 ms | 751.1 ms | 785.3 ms | **5.5×** |
-| `DamagedHelmet` | 3.6 MiB | 15,452 | 5× 2048×2048 JPEG (`SOF0`+`SOF2`) | 2.17 s | **673.7 ms** | 856.6 ms | 921.2 ms | 958.3 ms | **1.4×** |
-| `Avocado` | 7.7 MiB | 682 | 3× 2048×2048 PNG (`ct=2`) | 869.1 ms | **278.8 ms** | 404.7 ms | 831.5 ms | 855.2 ms | **3.0×** |
-| `BoomBox` | 10.1 MiB | 6,036 | 4× 2048×2048 PNG (`ct=2`) | 1.04 s | **320.1 ms** | 476.5 ms | 873.8 ms | 910.2 ms | **2.7×** |
+| Model | Tris | Embedded Textures | `ratshade` auto | WB `AA=OFF` (TEX)* | WB `AA=8` (TEX)* | EEVEE `1spp` | EEVEE `16spp` | Cycles `1spp` | Cycles `16spp+OIDN` | vs WB | vs Cycles `1spp` |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BoxTextured` | 12 | 1× 256×256 PNG (`ct=3`) | **132.3 ms** | 967.1 ms | 1.02 s | 1.71 s | 1.91 s | 753.3 ms | 1.26 s | **7.31×** | **5.69×** |
+| `Avocado` | 682 | 3× 2048×2048 PNG (`ct=2`) | **277.2 ms** | 1.05 s | 1.11 s | 2.00 s | 2.27 s | 831.6 ms | 1.28 s | **3.80×** | **3.00×** |
+| `BoomBox` | 6,036 | 4× 2048×2048 PNG (`ct=2`) | **325.0 ms** | 1.03 s | 1.10 s | 2.09 s | 2.46 s | 876.9 ms | 1.38 s | **3.17×** | **2.70×** |
+| `DamagedHelmet` | 15,452 | 5× 2048×2048 JPG (`SOF0`+`SOF2`) | **671.7 ms** | 1.05 s | 1.14 s | 2.04 s | 2.53 s | 923.9 ms | 1.45 s | **1.56×** | **1.38×** |
 
-Parallel texture decoding via `std::thread::join` cuts `DamagedHelmet` `pbr` from **2.17 s → 673.7 ms** (**3.2× faster**), `Avocado` from **869.1 → 278.8 ms**, and `BoomBox` from **1.04 s → 320.1 ms**. At `1600×1200 --ssaa 2` (`1w+3r` median): `BoxTextured` **1.05 s**, `Avocado` **903.6 ms**, `BoomBox` **1.06 s**, `DamagedHelmet` **1.41 s** (`wireframe` **812.3 ms**), and `DamagedHelmet` `2048×2048 --views 4 --ssaa 2` **3.55 s**.
+\*Blender Workbench `TEXTURE` mode displays only one active texture slot on multi-texture glTF `Principled BSDF` graphs (e.g. dark/emissive visor on `DamagedHelmet.glb`), whereas EEVEE and Cycles render full PBR. Parallel texture decoding via `std::thread::join` cuts `DamagedHelmet` `pbr` from **2.17 s → 671.7 ms** (**3.2× faster**). Prior single-thread / 4-view references: `1t` (`873.9 ms / 869.1 ms / 1.04 s / 2.17 s`), `4-view 800×800` (`289.6 / 404.7 / 476.5 / 856.6 ms`). At `1600×1200 --ssaa 2` (`1w+3r` median): `BoxTextured` **1.05 s**, `Avocado` **903.6 ms**, `BoomBox` **1.06 s**, `DamagedHelmet` **1.41 s** (`wireframe` **812.3 ms**), and `DamagedHelmet` `2048×2048 --views 4 --ssaa 2` **3.55 s**.
 
 ### Blender `.blend` (3.6.23 / 4.5.5 LTS / 5.2.6 LTS, `v1.1.0` `ratshade_o3`, `1,772,496` B)
 
-| Model | File | Format | `ratshade` 1t | `ratshade` auto | Blender 3.6 Cycles 1spp | Speedup vs 1spp |
-| --- | ---: | --- | ---: | ---: | ---: | ---: |
-| `DamagedHelmet_36_raw` | 5.50 MiB | 3.6 uncompressed | 2.18 s | **688.1 ms** | 749.4 ms | **1.09×** |
-| `DamagedHelmet_36_zst` | 3.56 MiB | 3.6 seekable Zstd | 2.19 s | **699.3 ms** | 749.7 ms | **1.07×** |
-| `DamagedHelmet_36_gz` | 3.56 MiB | 3.6 Gzip | 2.28 s | **795.5 ms** | — | — |
-| `DamagedHelmet_45_zst` | 3.52 MiB | 4.5 seekable Zstd | 2.19 s | **701.6 ms** | — | — |
-| `DamagedHelmet_52_raw` | 5.07 MiB | 5.2 `LargeBHead8` raw | 2.17 s | **691.4 ms** | — | — |
-| `DamagedHelmet_52_zst` | 3.52 MiB | 5.2 `LargeBHead8` Zstd | 2.19 s | **701.2 ms** | — | — |
-| `BoomBox_52_zst` | 10.18 MiB | 5.2 `LargeBHead8` Zstd | 1.06 s | **342.8 ms** | — | — |
-| `BoxTextured_36_ext` | 0.08 MiB | 3.6 Zstd + `//textures/` | 870.7 ms | **134.6 ms** | 611.3 ms | **4.54×** |
-| `BoxTextured_52_ext` | 0.09 MiB | 5.2 Zstd + `//textures/` | 869.9 ms | **137.9 ms** | — | — |
-| `complex_52` | 0.57 MiB | 5.2 dual parented | 229.0 ms | **80.2 ms** | — | — |
+| Model | File | Format | `ratshade` auto | WB `AA=OFF` | EEVEE `1spp` | Cycles `1spp` | Cycles `16spp+OIDN` | vs WB | vs Cycles `1spp` |
+| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `DamagedHelmet_36_raw` | 5.50 MiB | 3.6 uncompressed | **688.1 ms** | — | — | 749.4 ms | — | — | **1.09×** |
+| `DamagedHelmet_36_zst` | 3.56 MiB | 3.6 seekable Zstd | **699.7 ms** | 884.2 ms | 1.87 s | 756.0 ms | 1.28 s | **1.26×** | **1.08×** |
+| `DamagedHelmet_36_gz` | 3.56 MiB | 3.6 Gzip | **795.5 ms** | — | — | — | — | — | — |
+| `DamagedHelmet_45_zst` | 3.52 MiB | 4.5 seekable Zstd | **701.6 ms** | — | — | — | — | — | — |
+| `DamagedHelmet_52_raw` | 5.07 MiB | 5.2 `LargeBHead8` raw | **691.4 ms** | — | — | — | — | — | — |
+| `DamagedHelmet_52_zst` | 3.52 MiB | 5.2 `LargeBHead8` Zstd | **701.2 ms** | — | — | — | — | — | — |
+| `BoomBox_52_zst` | 10.18 MiB | 5.2 `LargeBHead8` Zstd | **342.8 ms** | — | — | — | — | — | — |
+| `BoxTextured_36_ext` | 0.08 MiB | 3.6 Zstd + `//textures/` | **141.0 ms** | 838.0 ms | 1.57 s | 613.6 ms | 1.11 s | **5.94×** | **4.35×** |
+| `BoxTextured_52_ext` | 0.09 MiB | 5.2 Zstd + `//textures/` | **137.9 ms** | — | — | — | — | — | — |
+| `complex_52` | 0.57 MiB | 5.2 dual parented | **80.2 ms** | — | — | — | — | — | — |
 
 Seekable parallel Zstd adds only **9.8–11.2 ms** over uncompressed `.blend` reads. Rendered `DamagedHelmet_36_{raw,zst,gz}` and `DamagedHelmet_{45_zst,52_raw,52_zst}` PNGs are SHA-256 identical. At `1600×1200 --ssaa 2` (`1w+3r` median): `DamagedHelmet_52_zst` **1.47 s**, `BoomBox_52_zst` **1.09 s**, `BoxTextured_52_ext` **1.12 s**, `complex_52` **444.8 ms**, and `DamagedHelmet_52_zst` `2048×2048 --views 4 --ssaa 2` **3.60 s**. Adaptive PNG filtering + LZ77/Fixed-Huffman DEFLATE shrinks `DamagedHelmet.glb` `1600×1200 --ssaa 2` output to **596.4 KiB (`610,691` B)** (~9.4× smaller than uncompressed RGB).
+
+### Persistent Process (Frame 2) & Discrete GPU (Tesla T4) Reality Check
+
+Measured with `--second-frame` inside a single Blender process (`800×600`, `1w+3r`, `1w+1r` for `torus_2m` CPU `eevee_16`; Blender 5.2.6 LTS uses native headless NVIDIA EGL with zero `Xvfb`). All `b52_t4_*` runs verified `RENDERER=Tesla T4/PCIe/SSE2`; all CPU Workbench/EEVEE runs verified `llvmpipe`.
+
+| Mode (Frame 2 / Cold-Start Wall) | `stanford-bunny` | `xyzrgb_dragon` | `torus_500k` | `torus_2m` | `DamagedHelmet.glb` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| B5.2 Tesla T4 GPU · WB `AA=OFF` | **39.5** / 3,477 ms | **40.3** / 3,547 ms | **46.1** / 3,540 ms | **72.9** / 3,872 ms | **38.8** / 3,638 ms |
+| B5.2 Tesla T4 GPU · WB `AA=8` | **42.5** / 3,481 ms | **42.5** / 3,560 ms | **48.7** / 3,550 ms | **84.3** / 3,888 ms | **40.2** / 3,625 ms |
+| B5.2 Tesla T4 GPU · EEVEE `1spp` (no-shadow) | **63.4** / 3,693 ms | **67.6** / 3,808 ms | **71.9** / 3,798 ms | **100.9** / 4,108 ms | **66.6** / 3,977 ms |
+| B5.2 Tesla T4 GPU · EEVEE `16spp` + shadows | **106.8** / 3,788 ms | **114.7** / 3,855 ms | **122.6** / 3,887 ms | **178.4** / 4,217 ms | **110.7** / 4,026 ms |
+| B3.6 CPU `llvmpipe` · WB `AA=OFF` | **62.1** / 839 ms | **111.5** / 993 ms | **178.8** / 1,105 ms | **633.1** / 2,133 ms | **51.7** / 1,096 ms |
+| B3.6 CPU `llvmpipe` · EEVEE `1spp` (no-shadow) | **588.0** / 2,171 ms | **664.6** / 2,390 ms | **827.4** / 2,672 ms | **1,497.0** / 4,152 ms | **558.5** / 2,610 ms |
+| B3.6 CPU `llvmpipe` · EEVEE `16spp` (no-shadow) | **1,749.5** / 4,447 ms | **2,973.4** / 6,868 ms | **5,235.2** / 11,527 ms | **16,392.6** / 33,989 ms | **1,055.2** / 3,586 ms |
+| B3.6 CPU · Cycles `1spp` | **68.9** / 731 ms | **81.7** / 818 ms | **114.9** / 857 ms | **268.2** / 1,307 ms | **224.7** / 1,150 ms |
+| B3.6 CPU · Cycles `16spp+OIDN` | **505.1** / 1,614 ms | **492.9** / 1,651 ms | **546.2** / 1,743 ms | **713.0** / 2,212 ms | **739.2** / 2,191 ms |
+| B3.6 Tesla T4 CUDA · Cycles `16spp+OIDN` | **722.7** / 4,324 ms | — | — | **1,371.4** / 5,769 ms | **887.9** / 4,768 ms |
+
+Note: Blender 3.6 Cycles CUDA `16spp+OIDN` is slower than CPU here because OIDN runs on CPU in Blender 3.6 plus device transfer overhead. On Tesla T4 GPU, Frame 2 Workbench/EEVEE clearly dominate steady-state rendering (`39–178 ms`), while headless EGL cold start carries `~2.3–2.6 s` of Frame 1 GL/shader initialization (`3.5–4.2 s` total wall clock per process).
 
 ---
 
@@ -165,23 +192,23 @@ Measured in-process with `//bench:crate_bench` `v1.1.0` (**`442,928` B**, O3, st
 | `DamagedHelmet_52_zst.blend` PBR `1200×900` (`-t 0`) | 816.22 ms (`v1.0.0`) | **785.57 ms** | **-3.8% (1.04×)** |
 | `torus_500k` clay `1200×900` (`-t 0`) | 419.68 ms (`v1.0.0`) | **408.08 ms** | **-2.8% (1.03×)** |
 
-### Peak RSS Memory vs Headless Blender 3.6.23 Cycles CPU (`v1.1.0`, `800×600`, `--threads 0`, `os.wait4` `ru_maxrss`, `1w+3r` median)
+### Peak RSS Memory vs Headless Blender 3.6.23 (`v1.1.0`, `800×600`, `--threads 0`, `os.wait4` `ru_maxrss`, median)
 
-| Model | Kind | `ratshade` Time | `ratshade` Peak RSS | Blender Time | Blender Peak RSS | Speedup | Memory Saved |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `BoxTextured.glb` | `.glb` PBR | 137.4 ms | **64.2 MiB** | 752.0 ms | 420.0 MiB | **5.47×** | **-84.7% (6.55×)** |
-| `BoxTextured_36_ext.blend` | `.blend` Zstd | 140.3 ms | **70.0 MiB** | 613.0 ms | 396.0 MiB | **4.37×** | **-82.3% (5.66×)** |
-| `stanford-bunny.obj` | `.obj` clay | 120.9 ms | **95.3 MiB** | 720.4 ms | 410.7 MiB | **5.96×** | **-76.8% (4.31×)** |
-| `armadillo.obj` | `.obj` clay | 150.1 ms | **105.8 MiB** | 759.1 ms | 421.9 MiB | **5.06×** | **-74.9% (3.99×)** |
-| `nefertiti.obj` | `.obj` clay | 146.2 ms | **104.7 MiB** | 757.5 ms | 413.7 MiB | **5.18×** | **-74.7% (3.95×)** |
-| `Avocado.glb` | `.glb` PBR | 270.2 ms | **155.2 MiB** | 831.5 ms | 594.0 MiB | **3.08×** | **-73.9% (3.83×)** |
-| `BoomBox.glb` | `.glb` PBR | 323.7 ms | **179.9 MiB** | 871.3 ms | 662.9 MiB | **2.69×** | **-72.9% (3.69×)** |
-| `xyzrgb_dragon.obj` | `.obj` clay | 272.0 ms | **167.0 MiB** | 950.6 ms | 491.2 MiB | **3.49×** | **-66.0% (2.94×)** |
-| `DamagedHelmet.glb` | `.glb` PBR | 668.7 ms | **235.4 MiB** | 919.1 ms | 606.6 MiB | **1.37×** | **-61.2% (2.58×)** |
-| `DamagedHelmet_36_raw.blend` | `.blend` raw | 686.8 ms | **250.1 MiB** | 740.8 ms | 595.2 MiB | **1.08×** | **-58.0% (2.38×)** |
-| `DamagedHelmet_36_zst.blend` | `.blend` Zstd | 705.4 ms | **259.1 MiB** | 747.6 ms | 600.9 MiB | **1.06×** | **-56.9% (2.32×)** |
-| `torus_500k.ply` | `.ply` clay (500k tris) | 364.1 ms | **272.3 MiB** | 1,178.2 ms | 600.4 MiB | **3.24×** | **-54.6% (2.21×)** |
-| `torus_2m.ply` *(synthetic)* | `.ply` clay (2M tris) | 1,220.1 ms | **870.8 MiB** | 2,795.4 ms | 931.9 MiB | **2.29×** | **-6.6% (1.07×)** |
+| Model | Kind | `ratshade` | WB `AA=OFF` | WB `AA=8` | EEVEE `1spp` | EEVEE `16spp` | Cycles `1spp` | Cycles `16spp+OIDN` | Saved vs WB | Saved vs C1 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `BoxTextured.glb` | `.glb` PBR | **67.2 MiB** | 578.9 MiB | 585.7 MiB | 632.8 MiB | 632.2 MiB | 418.9 MiB | 710.7 MiB | **-88.4%** | **-84.0%** |
+| `BoxTextured_36_ext.blend` | `.blend` Zstd | **67.9 MiB** | 549.7 MiB | 561.6 MiB | 597.5 MiB | 601.9 MiB | 398.7 MiB | 692.3 MiB | **-87.6%** | **-83.0%** |
+| `stanford-bunny` | `.obj` clay | **93.0 MiB** | 549.8 MiB | 563.3 MiB | 643.0 MiB | 632.2 MiB | 412.8 MiB | 711.8 MiB | **-83.1%** | **-77.5%** |
+| `nefertiti` | `.obj` clay | **102.6 MiB** | 569.1 MiB | 574.6 MiB | 666.6 MiB | 668.5 MiB | 417.7 MiB | 710.9 MiB | **-82.0%** | **-75.4%** |
+| `armadillo` | `.obj` clay | **113.0 MiB** | 567.6 MiB | 576.6 MiB | 673.6 MiB | 675.5 MiB | 418.3 MiB | 718.5 MiB | **-80.1%** | **-73.0%** |
+| `Avocado.glb` | `.glb` PBR | **160.3 MiB** | 730.0 MiB | 747.9 MiB | 866.5 MiB | 877.0 MiB | 598.4 MiB | 891.8 MiB | **-78.0%** | **-73.2%** |
+| `BoomBox.glb` | `.glb` PBR | **183.1 MiB** | 741.8 MiB | 757.5 MiB | 916.0 MiB | 922.0 MiB | 658.3 MiB | 921.5 MiB | **-75.3%** | **-72.2%** |
+| `xyzrgb_dragon` | `.obj` clay | **172.7 MiB** | 688.8 MiB | 711.6 MiB | 763.9 MiB | 776.3 MiB | 498.6 MiB | 789.7 MiB | **-74.9%** | **-65.4%** |
+| `DamagedHelmet.glb` | `.glb` PBR | **232.5 MiB** | 630.6 MiB | 645.1 MiB | 810.4 MiB | 813.2 MiB | 608.6 MiB | 811.1 MiB | **-63.1%** | **-61.8%** |
+| `DamagedHelmet_36_zst.blend` | `.blend` Zstd | **254.1 MiB** | 605.4 MiB | 620.3 MiB | 778.2 MiB | 793.4 MiB | 605.2 MiB | 788.1 MiB | **-58.0%** | **-58.0%** |
+| `torus_500k` | `.ply` clay (500k) | **269.4 MiB** | 764.9 MiB | 782.6 MiB | 898.9 MiB | 889.0 MiB | 597.9 MiB | 900.1 MiB | **-64.8%** | **-54.9%** |
+| `torus_1m` *(synth)* | `.ply` clay (1M) | **465.8 MiB** | 816.4 MiB | 826.8 MiB | 932.6 MiB | 940.4 MiB | 672.1 MiB | 968.3 MiB | **-42.9%** | **-30.7%** |
+| `torus_2m` *(synth)* | `.ply` clay (2M) | **873.1 MiB** | 1,020.9 MiB | 1,029.3 MiB | 1,078.7 MiB | 1,083.3 MiB | 930.1 MiB | 1,215.2 MiB | **-14.5%** | **-6.1%** |
 
 ---
 
@@ -260,8 +287,16 @@ bazel test --nocache_test_results //crates/...
 test -z "$(find bazel-bin/ -name '*.verdict.axioms' -size +0c)"
 ! readelf -d bazel-bin/crates/cli/ratshade_o3 | grep NEEDED
 
-# Reproduce Blender Cycles CPU comparison benchmark
+# Reproduce fair multi-engine benchmarks (Workbench / EEVEE / Cycles CPU + optional GPU)
 ./bench/fetch_models.sh bench/fixtures
+python3 bench/bench_engines.py \
+  --ratshade bazel-bin/crates/cli/ratshade_o3 \
+  --blender36 /usr/local/bin/blender \
+  --blender-script bench/blender_render.py \
+  --fixtures-dir bench/fixtures \
+  --out-dir out/bench_fair   # add --glb-dir / --blend-dir / --blender52 / --with-gpu as needed
+
+# Reproduce legacy Cycles CPU comparison benchmark
 python3 bench/bench_compare.py \
   --ratshade bazel-bin/crates/cli/ratshade_o3 \
   --blender /usr/local/bin/blender \
